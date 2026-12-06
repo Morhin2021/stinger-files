@@ -2576,4 +2576,12 @@ pub const EN: &[(&str, &str)] = &[
     ("Hedef daha yeniyse o kalır, değilse gelen ile değiştirilir", "The destination stays if it is newer; otherwise the incoming copy replaces it"),
     ("Gelen daha yeni olanlar değiştirilir, diğerleri atlanır", "The newer incoming copies replace; the rest are skipped"),
     ("Hedefteki daha yeni olanlar kalır, diğerleri değiştirilir", "The newer destination files stay; the rest are replaced"),
+    // SF-006: shell extensions arranged in Settings
+    ("Kabuk uzantıları", "Shell extensions"),
+    ("Windows uzantılarını gizleyin, sabitleyin, sıralayın ve gruplayın.", "Hide, pin, order and group Windows' extensions."),
+    ("Henüz kayıtlı uzantı yok", "No extensions yet"),
+    ("Bir klasöre sağ tıklayınca menüde görünen uzantılar buraya eklenir.", "Extensions that appear when you right-click a folder are added here."),
+    ("Örneğin: Arşiv araçları", "For example: Archive tools"),
+    ("Gruba taşı", "Move to group"),
+    ("Grup adı. Boş bırakırsanız uzantı ana menüde kalır.", "A group name. Leave it empty to keep the extension in the main menu."),
 ];

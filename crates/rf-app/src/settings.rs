@@ -525,6 +525,27 @@ pub struct MenuPrefs {
     pub refresh: bool,
     /// Show the "Show hidden items" item in the context menu.
     pub show_hidden: bool,
+    /// The shell's extensions in our own menus, each as the user arranged it (SF-006). Empty until a
+    /// menu is first built: the shell's own order stands, and every extension seen joins this list.
+    pub shell_exts: Vec<ShellExtPref>,
+}
+
+/// One entry of Windows' shell extensions in our menus ("7-Zip", "Scan with Defender"…): whether it
+/// is hidden, pinned above the others, and the submenu it is grouped into. The order inside the list
+/// is the order in the menu.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ShellExtPref {
+    /// Stable across languages and versions: the lowercase verb when the extension has one, else
+    /// `label:<normalized label>` (see `shell_exts::key_of`).
+    pub key: String,
+    /// The last label the shell gave, shown in Settings.
+    pub label: String,
+    pub hidden: bool,
+    /// Above the rest, before a separator.
+    pub pinned: bool,
+    /// A submenu's name; empty for no grouping.
+    pub group: String,
 }
 
 impl Default for MenuPrefs {
@@ -553,6 +574,7 @@ impl Default for MenuPrefs {
             properties: true,
             refresh: true,
             show_hidden: true,
+            shell_exts: Vec::new(),
         }
     }
 }

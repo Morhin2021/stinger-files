@@ -65,6 +65,7 @@ mod nav_touch;
 mod ui_stall;
 mod places;
 mod settings;
+mod shell_exts;
 mod settings_merge;
 mod shellless;
 pub mod shell;

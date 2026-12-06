@@ -1,0 +1,323 @@
+﻿//! SF-006: the user's arrangement of Windows' shell extensions in our context menus.
+//!
+//! The shell answers with its own list, in its own order, for every folder. This module applies the
+//! user's choices on top of it without touching anything else in the menu: an extension can be
+//! hidden, pinned above the rest, grouped into a submenu of its own, or moved with the up/down
+//! buttons (the position in the preference list is the order). Keys are stable across languages:
+//! the shell's verb when it has one, else a normalized label.
+
+use std::collections::HashMap;
+
+use gpui_kit::*;
+use rf_win::ctxmenu::ShellItem;
+
+use crate::settings::{Settings, ShellExtPref};
+
+/// The key an extension keeps in the settings: its lowercase verb, or `label:<normalized label>`
+/// for the extensions the shell gives no verb (a verb is language-independent; a label is not, and
+/// is only the fallback).
+pub fn key_of(it: &ShellItem) -> String {
+    let verb = it.verb.trim();
+    if !verb.is_empty() {
+        return verb.to_lowercase();
+    }
+    format!("label:{}", normalize(&it.label))
+}
+
+fn normalize(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    let mut space = false;
+    for c in label.chars() {
+        if c == '&' {
+            continue; // the accelerator marker
+        }
+        if c.is_whitespace() {
+            space = true;
+            continue;
+        }
+        if space && !out.is_empty() {
+            out.push(' ');
+        }
+        space = false;
+        out.extend(c.to_lowercase());
+    }
+    out
+}
+
+fn is_an_entry(it: &ShellItem) -> bool {
+    !it.separator && !it.label.trim().is_empty()
+}
+
+/// Adds the extensions in `items` that the list does not know yet (at its end, in the shell's order)
+/// and refreshes the labels of the known ones. Returns whether anything changed, so the caller only
+/// writes the settings file when a menu brought something new.
+pub fn remember(prefs: &mut Vec<ShellExtPref>, items: &[ShellItem]) -> bool {
+    let mut changed = false;
+    for it in items.iter().filter(|it| is_an_entry(it)) {
+        let key = key_of(it);
+        match prefs.iter_mut().find(|p| p.key == key) {
+            Some(p) => {
+                let label = it.label.trim();
+                if p.label != label {
+                    p.label = label.to_string();
+                    changed = true;
+                }
+            }
+            None => {
+                prefs.push(ShellExtPref { key, label: it.label.trim().to_string(), ..ShellExtPref::default() });
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// The shell's list as the user arranged it. Items the preferences do not know stay where the shell
+/// put them (at the end of their section), and separators keep the shell's sections. A pinned item
+/// goes above everything, before a separator; grouping is ignored for it.
+pub fn apply(items: Vec<ShellItem>, prefs: &[ShellExtPref]) -> Vec<ShellItem> {
+    if prefs.is_empty() {
+        return items;
+    }
+    let by_key: HashMap<&str, &ShellExtPref> = prefs.iter().map(|p| (p.key.as_str(), p)).collect();
+    let rank: HashMap<&str, usize> = prefs.iter().enumerate().map(|(i, p)| (p.key.as_str(), i)).collect();
+
+    // the shell's sections, without the hidden extensions
+    let mut sections: Vec<Vec<ShellItem>> = vec![Vec::new()];
+    for it in items {
+        if it.separator {
+            sections.push(Vec::new());
+            continue;
+        }
+        if is_an_entry(&it) && by_key.get(key_of(&it).as_str()).is_some_and(|p| p.hidden) {
+            continue;
+        }
+        sections.last_mut().expect("a section is always open").push(it);
+    }
+
+    // the user's order inside each section (unknown extensions keep the shell's, after the known)
+    for section in &mut sections {
+        let mut keyed: Vec<(usize, ShellItem)> = std::mem::take(section)
+            .into_iter()
+            .map(|it| {
+                let r = if is_an_entry(&it) { rank.get(key_of(&it).as_str()).copied().unwrap_or(usize::MAX) } else { usize::MAX };
+                (r, it)
+            })
+            .collect();
+        keyed.sort_by_key(|(r, _)| *r);
+        section.extend(keyed.into_iter().map(|(_, it)| it));
+    }
+
+    // the pinned ones come out of their sections and go to the top
+    let mut pinned = Vec::new();
+    for section in &mut sections {
+        let mut i = 0;
+        while i < section.len() {
+            let pin = is_an_entry(&section[i]) && by_key.get(key_of(&section[i]).as_str()).is_some_and(|p| p.pinned);
+            if pin {
+                pinned.push(section.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+    }
+    pinned.sort_by_key(|it| rank.get(key_of(it).as_str()).copied().unwrap_or(usize::MAX));
+
+    // a group becomes one submenu where its first member was
+    for section in &mut sections {
+        if section.iter().any(|it| group_of(it, &by_key).is_some_and(|g| !g.is_empty())) {
+            *section = grouped(std::mem::take(section), &by_key);
+        }
+    }
+
+    let mut out = Vec::new();
+    if !pinned.is_empty() {
+        out.extend(pinned);
+        if sections.iter().any(|s| !s.is_empty()) {
+            out.push(separator());
+        }
+    }
+    for section in sections {
+        if section.is_empty() {
+            continue;
+        }
+        if out.last().is_some_and(|it| !it.separator) {
+            out.push(separator());
+        }
+        out.extend(section);
+    }
+    out
+}
+
+fn group_of<'a>(it: &ShellItem, by_key: &'a HashMap<&str, &'a ShellExtPref>) -> Option<&'a str> {
+    if !is_an_entry(it) {
+        return None;
+    }
+    by_key.get(key_of(it).as_str()).map(|p| p.group.as_str()).filter(|g| !g.is_empty())
+}
+
+fn grouped(items: Vec<ShellItem>, by_key: &HashMap<&str, &ShellExtPref>) -> Vec<ShellItem> {
+    let mut slots: Vec<Option<ShellItem>> = items.into_iter().map(Some).collect();
+    let mut out = Vec::with_capacity(slots.len());
+    for i in 0..slots.len() {
+        let Some(group) = slots[i].as_ref().and_then(|it| group_of(it, by_key)).map(str::to_string) else {
+            if let Some(it) = slots[i].take() {
+                out.push(it);
+            }
+            continue;
+        };
+        let mut members = Vec::new();
+        for slot in &mut slots[i..] {
+            if slot.as_ref().is_some_and(|it| group_of(it, by_key) == Some(group.as_str())) {
+                if let Some(it) = slot.take() {
+                    members.push(it);
+                }
+            }
+        }
+        let icon = members.first().and_then(|m| m.icon.clone());
+        out.push(ShellItem {
+            id: 0,
+            label: group.into(),
+            hint: None,
+            mnemonic: None,
+            verb: String::new(),
+            icon,
+            enabled: true,
+            separator: false,
+            children: members,
+            deferred: None,
+        });
+    }
+    out
+}
+
+fn separator() -> ShellItem {
+    ShellItem { id: 0, label: String::new(), hint: None, mnemonic: None, verb: String::new(), icon: None, enabled: true, separator: true, children: Vec::new(), deferred: None }
+}
+
+/// Notes the extensions a menu is about to show. New keys join the settings after the user's own
+/// arrangement, and the file is written once the menu work settles (a menu that adds nothing writes
+/// nothing). Called from menu building, so it neither refreshes windows nor saves on the spot.
+pub fn note_in_app(cx: &mut App, items: &[ShellItem]) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let mut prefs = cx.global::<Settings>().menu.shell_exts.clone();
+    if !remember(&mut prefs, items) {
+        return;
+    }
+    cx.update_global::<Settings, _>(|s, _| s.menu.shell_exts = prefs);
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let mine = SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(std::time::Duration::from_millis(600)).await;
+        if SERIAL.load(Ordering::Relaxed) == mine {
+            cx.update(|cx| {
+                let snapshot = cx.global::<Settings>().clone();
+                std::thread::spawn(move || snapshot.save());
+            });
+        }
+    })
+    .detach();
+}
+
+/// The preferences of a menu, ready for [`apply`] after the menu's extensions were noted.
+pub fn current(cx: &mut App, items: &[ShellItem]) -> Vec<ShellExtPref> {
+    note_in_app(cx, items);
+    cx.global::<Settings>().menu.shell_exts.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{apply, key_of, remember, separator};
+    use crate::settings::ShellExtPref;
+    use rf_win::ctxmenu::ShellItem;
+
+    fn item(label: &str, verb: &str) -> ShellItem {
+        ShellItem { id: 0, label: label.into(), hint: None, mnemonic: None, verb: verb.into(), icon: None, enabled: true, separator: false, children: Vec::new(), deferred: None }
+    }
+
+    fn prefs(keys: &[(&str, bool, bool, &str)]) -> Vec<ShellExtPref> {
+        keys.iter()
+            .map(|(k, hidden, pinned, group)| ShellExtPref { key: (*k).into(), label: (*k).into(), hidden: *hidden, pinned: *pinned, group: (*group).into() })
+            .collect()
+    }
+
+    fn labels(items: &[ShellItem]) -> Vec<String> {
+        items.iter().map(|i| if i.separator { "---".to_string() } else { i.label.clone() }).collect()
+    }
+
+    #[test]
+    fn a_verb_is_the_key_in_every_language_and_a_label_is_normalized() {
+        assert_eq!(key_of(&item("Sıkıştır", "Compress")), "compress");
+        assert_eq!(key_of(&item("RAR ile &aç", "")), "label:rar ile aç");
+        assert_eq!(key_of(&item("  Aç   &&  Sonra  ", "")), "label:aç sonra");
+    }
+
+    #[test]
+    fn new_extensions_join_the_end_and_labels_are_refreshed() {
+        let mut p = prefs(&[("7zip", false, false, "")]);
+        assert!(remember(&mut p, &[item("7-Zip", "7zip"), item("Defender", "scan")]));
+        assert_eq!(p.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), ["7zip", "scan"]);
+        assert!(!remember(&mut p, &[item("7-Zip", "7zip")]), "the same label is not a change");
+        assert!(remember(&mut p, &[item("7-Zip 25", "7zip")]));
+        assert_eq!(p[0].label, "7-Zip 25");
+        assert!(!remember(&mut p, &[item("7-Zip 25", "7zip")]));
+    }
+
+    #[test]
+    fn hiding_takes_an_extension_out_and_pinning_puts_it_first_after_a_separator() {
+        let items = vec![item("A", "a"), item("B", "b"), item("C", "c")];
+        let p = prefs(&[("a", false, false, ""), ("b", true, false, ""), ("c", false, true, "")]);
+        assert_eq!(labels(&apply(items, &p)), ["C", "---", "A"]);
+    }
+
+    #[test]
+    fn the_position_in_the_list_is_the_order_and_unknown_items_stay_at_the_end() {
+        let items = vec![item("A", "a"), item("B", "b"), item("New", "new")];
+        let p = prefs(&[("b", false, false, ""), ("a", false, false, "")]);
+        assert_eq!(labels(&apply(items, &p)), ["B", "A", "New"]);
+    }
+
+    #[test]
+    fn a_group_becomes_one_submenu_where_its_first_member_was() {
+        let items = vec![item("A", "a"), item("B", "b"), item("C", "c"), item("D", "d")];
+        let p = prefs(&[("a", false, false, ""), ("b", false, false, "Tools"), ("c", false, false, ""), ("d", false, false, "Tools")]);
+        let out = apply(items, &p);
+        assert_eq!(labels(&out), ["A", "Tools", "C"]);
+        assert_eq!(labels(&out[1].children), ["B", "D"]);
+    }
+
+    #[test]
+    fn the_shells_sections_are_kept_when_nothing_is_customized() {
+        let mut items = vec![item("A", "a"), item("B", "b")];
+        items.push(separator());
+        items.push(item("C", "c"));
+        let p = prefs(&[("a", false, false, ""), ("b", false, false, ""), ("c", false, false, "")]);
+        assert_eq!(labels(&apply(items, &p)), ["A", "B", "---", "C"]);
+    }
+
+    #[test]
+    fn an_empty_preference_list_leaves_the_shells_menu_alone() {
+        let items = vec![item("A", "a"), item("B", "b")];
+        assert_eq!(labels(&apply(items, &[])), ["A", "B"]);
+    }
+
+    #[test]
+    fn everything_hidden_leaves_nothing() {
+        let items = vec![item("A", "a"), item("B", "b")];
+        assert!(apply(items, &prefs(&[("a", true, false, ""), ("b", true, false, "")])).is_empty());
+    }
+
+    #[test]
+    fn an_older_settings_file_without_the_key_still_loads_and_the_arrangement_survives_a_write() {
+        let old: crate::settings::MenuPrefs = toml::from_str("shell_submenu = false").unwrap();
+        assert!(old.shell_exts.is_empty(), "a file written before SF-006 has no extensions");
+        assert!(!old.shell_submenu);
+        let mut menu = old.clone();
+        remember(&mut menu.shell_exts, &[item("7-Zip", "7zip")]);
+        menu.shell_exts[0].pinned = true;
+        menu.shell_exts[0].group = "Tools".into();
+        let text = toml::to_string(&menu).unwrap();
+        let back: crate::settings::MenuPrefs = toml::from_str(&text).unwrap();
+        assert_eq!(back.shell_exts, menu.shell_exts);
+    }
+}

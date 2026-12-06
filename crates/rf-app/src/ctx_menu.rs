@@ -2005,7 +2005,8 @@ fn split_shell_items(me: &Me, session: u64, shell: Vec<ShellItem>, background: b
         }
         more_src.push(it);
     }
-    let more = to_items(me, session, &tidy(more_src), cx);
+    let more_prefs = crate::shell_exts::current(cx, &more_src);
+    let more_src = crate::shell_exts::apply(more_src, &more_prefs);    let more = to_items(me, session, &tidy(more_src), cx);
 
     let open_with = match open_with {
         Some(v) => Pending::Ready(Rc::new(to_items(me, session, &tidy(v), cx))),
@@ -2019,6 +2020,8 @@ fn split_shell_items(me: &Me, session: u64, shell: Vec<ShellItem>, background: b
                 .into_iter()
                 .filter(|c| !c.separator && !c.verb.eq_ignore_ascii_case("NewFolder") && !c.verb.eq_ignore_ascii_case(".txt"))
                 .collect();
+            let rest_prefs = crate::shell_exts::current(cx, &rest);
+            let mut rest = crate::shell_exts::apply(std::mem::take(&mut rest), &rest_prefs);
             let link = rest.iter().position(|c| c.verb.eq_ignore_ascii_case("NewLink")).map(|i| rest.remove(i));
             let mut items = vec![own_new_folder(me)];
             if let Some(link) = link {
@@ -2070,6 +2073,8 @@ pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTar
                 Ok((session, shell)) => {
                     let is_hidden = |it: &ShellItem| !it.verb.is_empty() && HIDDEN_VERBS.contains(&it.verb.to_ascii_lowercase().as_str());
                     let keep: Vec<ShellItem> = shell.into_iter().filter(|it| !is_hidden(it)).collect();
+                    let keep_prefs = crate::shell_exts::current(cx, &keep);
+                    let keep = crate::shell_exts::apply(keep, &keep_prefs);
                     Pending::Ready(Rc::new(to_items(&me, session, &tidy(keep), cx)))
                 }
                 Err(e) => {

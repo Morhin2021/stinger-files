@@ -15615,5 +15615,47 @@
   "key": "Hedefteki daha yeni olanlar kalır, diğerleri değiştirilir",
   "tr": "Hedefteki daha yeni olanlar kalır, diğerleri değiştirilir",
   "en": "The newer destination files stay; the rest are replaced"
+ },
+ {
+  "id": "4683bd4e",
+  "key": "Kabuk uzantıları",
+  "tr": "Kabuk uzantıları",
+  "en": "Shell extensions"
+ },
+ {
+  "id": "acdd0e59",
+  "key": "Windows uzantılarını gizleyin, sabitleyin, sıralayın ve gruplayın.",
+  "tr": "Windows uzantılarını gizleyin, sabitleyin, sıralayın ve gruplayın.",
+  "en": "Hide, pin, order and group Windows' extensions."
+ },
+ {
+  "id": "7bece4ee",
+  "key": "Henüz kayıtlı uzantı yok",
+  "tr": "Henüz kayıtlı uzantı yok",
+  "en": "No extensions yet"
+ },
+ {
+  "id": "ef925bfd",
+  "key": "Bir klasöre sağ tıklayınca menüde görünen uzantılar buraya eklenir.",
+  "tr": "Bir klasöre sağ tıklayınca menüde görünen uzantılar buraya eklenir.",
+  "en": "Extensions that appear when you right-click a folder are added here."
+ },
+ {
+  "id": "795abb95",
+  "key": "Örneğin: Arşiv araçları",
+  "tr": "Örneğin: Arşiv araçları",
+  "en": "For example: Archive tools"
+ },
+ {
+  "id": "cdaa0902",
+  "key": "Gruba taşı",
+  "tr": "Gruba taşı",
+  "en": "Move to group"
+ },
+ {
+  "id": "bde54b93",
+  "key": "Grup adı. Boş bırakırsanız uzantı ana menüde kalır.",
+  "tr": "Grup adı. Boş bırakırsanız uzantı ana menüde kalır.",
+  "en": "A group name. Leave it empty to keep the extension in the main menu."
  }
 ]

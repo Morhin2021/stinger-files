@@ -15,8 +15,8 @@ use crate::fluent_menu::{self, Item, Menu, MenuIcon};
 use crate::select_box::{Choice, select_box};
 use crate::i18n::Lang;
 use crate::settings::{
-    self, AnimPref, BackdropPref, ClickPref, DatePref, DefaultView, DeletePref, IconThemePref, IdePref, PlaceholderIconsPref, RendererPref, Settings, StartupPref,
-    ThemePref,
+    self, AnimPref, BackdropPref, ClickPref, DatePref, DefaultView, DeletePref, IconThemePref, IdePref, PlaceholderIconsPref, RendererPref, Settings, ShellExtPref,
+    StartupPref, ThemePref,
 };
 use crate::t;
 use crate::look::config::LookSettings;
@@ -677,6 +677,19 @@ fn expander(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&
 }
 
 /// A child row inside an expander (no icon, indented like Files).
+/// SF-006: moves an extension up or down in the user's list (that list is the menu order).
+fn shift_ext(list: &mut Vec<ShellExtPref>, key: &str, delta: isize) {
+    let Some(i) = list.iter().position(|e| e.key == key) else { return };
+    let to = i.saturating_add_signed(delta);
+    if to < list.len() && to != i {
+        list.swap(i, to);
+    }
+}
+
+fn group_of_pref(list: &[ShellExtPref], i: usize) -> String {
+    list.get(i).map(|e| e.group.clone()).unwrap_or_default()
+}
+
 fn sub(p: &Palette, title: &str, desc: Option<&str>, control: AnyElement) -> AnyElement {
     note_setting(title, desc);
     let row = h_flex()
@@ -1355,6 +1368,93 @@ fn general(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         t!("Kabuk uzantılarını alt menüye taşı"),
         Some(t!("Kapalıyken diğer uygulamaların öğeleri menünün sonunda listelenir.")),
         sw("shell-sub", p, s.menu.shell_submenu, |s, v| s.menu.shell_submenu = v),
+    ));
+    // SF-006: Windows' own extensions, arranged by the user (hidden / pinned / grouped / ordered)
+    let exts = m.shell_exts.clone();
+    v.push(expander(
+        "ctx-exts",
+        p,
+        L::Puzzle,
+        t!("Kabuk uzantıları"),
+        Some(t!("Windows uzantılarını gizleyin, sabitleyin, sıralayın ve gruplayın.")),
+        if exts.is_empty() { None } else { Some(icon_button(("exts-reset", 0usize), &pp, L::Undo2, t!("Sıfırla"), |_, cx| settings::update(cx, |s| s.menu.shell_exts.clear()))) },
+        move || {
+            if exts.is_empty() {
+                return vec![sub(
+                    &pp,
+                    t!("Henüz kayıtlı uzantı yok"),
+                    Some(t!("Bir klasöre sağ tıklayınca menüde görünen uzantılar buraya eklenir.")),
+                    div().into_any_element(),
+                )];
+            }
+            exts.iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    let key = e.key.clone();
+                    let shift = |delta: isize| {
+                        let key = key.clone();
+                        move |_: &mut Window, cx: &mut App| {
+                            let key = key.clone();
+                            settings::update(cx, move |s| shift_ext(&mut s.menu.shell_exts, &key, delta));
+                        }
+                    };
+                    let (hidden, pinned) = (e.hidden, e.pinned);
+                    let (hide_key, pin_key, group_key) = (e.key.clone(), e.key.clone(), e.key.clone());
+                    let group = if e.group.is_empty() { t!("Gruplama yok").to_string() } else { e.group.clone() };
+                    let buttons = h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(icon_button(("ext-up", i), &pp, L::ArrowUp, t!("Yukarı taşı"), shift(-1)))
+                        .child(icon_button(("ext-down", i), &pp, L::ArrowDown, t!("Aşağı taşı"), shift(1)))
+                        .child(icon_button(("ext-pin", i), &pp, L::Pin, if pinned { t!("Sabitlemeyi kaldır") } else { t!("Sabitle") }, move |_, cx| {
+                            let key = pin_key.clone();
+                            settings::update(cx, move |s| {
+                                if let Some(e) = s.menu.shell_exts.iter_mut().find(|e| e.key == key) {
+                                    e.pinned = !pinned;
+                                }
+                            });
+                        }))
+                        .child(icon_button(("ext-hide", i), &pp, if hidden { L::EyeOff } else { L::Eye }, if hidden { t!("Göster") } else { t!("Gizle") }, move |_, cx| {
+                            let key = hide_key.clone();
+                            settings::update(cx, move |s| {
+                                if let Some(e) = s.menu.shell_exts.iter_mut().find(|e| e.key == key) {
+                                    e.hidden = !hidden;
+                                }
+                            });
+                        }))
+                        .child(icon_button(("ext-group", i), &pp, L::Folder, t!("Gruba taşı"), {
+                            let current = group_of_pref(&exts, i);
+                            let key = group_key;
+                            move |window, cx| {
+                                let key = key.clone();
+                                crate::prompt::show(
+                                    t!("Gruba taşı"),
+                                    Some(t!("Grup adı. Boş bırakırsanız uzantı ana menüde kalır.").to_string()),
+                                    Some((current.clone(), t!("Örneğin: Arşiv araçları").to_string())),
+                                    vec![
+                                        crate::prompt::Button::new(t!("Kaydet"), crate::prompt::Kind::Primary, move |text, _, cx| {
+                                            let group = text.unwrap_or_default().trim().to_string();
+                                            let key = key.clone();
+                                            settings::update(cx, move |s| {
+                                                if let Some(e) = s.menu.shell_exts.iter_mut().find(|e| e.key == key) {
+                                                    e.group = group;
+                                                }
+                                            });
+                                            Ok(())
+                                        }),
+                                        crate::prompt::Button::cancel(),
+                                    ],
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }))
+                        .into_any_element();
+                    sub(&pp, &e.label, Some(&group), buttons)
+                })
+                .collect()
+        },
+        cx,
     ));
     // Windows' pictures in the menus without the rest of the Explorer look (issue 407); in that look they are there already
     if !s.windows_file_explorer_theme {
