@@ -1421,14 +1421,18 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
     start_with(cx, title, work, Some(done));
 }
 
-/// Creates an archive with options: a password, a 7z dictionary size, parts of a given size.
-pub fn compress_opts(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, format: rf_archive::Format, level: u32, opts: rf_archive::CompressOptions) {
-    let title = format!("{} {} → {}", t!("Sıkıştırılıyor:"), named(&sources), short(&dest));
+/// Creates `archives` independent archives with options: a password, a 7z dictionary size, parts of a given size.
+///
+/// Stinger Files change (see CUSTOMIZATIONS.md, "independent archives"): the selection is divided evenly across the
+/// archives; an uneven remainder goes into the last one. `archives == 1` is the plain upstream behaviour.
+pub fn compress_opts_split(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, format: rf_archive::Format, level: u32, opts: rf_archive::CompressOptions, archives: usize) {
+    let archives = archives.max(1).min(sources.len().max(1));
+    let title = archive_title(&sources, &dest, archives);
     start(cx, title, move |t| {
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
-        match rf_archive::compress_with(&sources, &dest, format, level, &opts, &mut prog, &|| cancel.load(Ordering::Relaxed)) {
-            Ok(_) => Ok(true),
+        match compress_many(&sources, &dest, format, level, &opts, archives, &mut prog, &|| cancel.load(Ordering::Relaxed)) {
+            Ok(()) => Ok(true),
             Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(false),
             Err(e) => Err(e),
         }
@@ -1437,16 +1441,87 @@ pub fn compress_opts(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::
 
 /// RAR through WinRAR's Rar.exe (`level` 0…9).
 pub fn compress_rar(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, level: u32, password: Option<String>) {
-    let title = format!("{} {} → {}", t!("Sıkıştırılıyor:"), named(&sources), short(&dest));
+    compress_rar_split(cx, sources, dest, level, password, 1)
+}
+
+/// RAR through WinRAR's Rar.exe: `archives` independent archives, divided as [`compress_opts_split`] does.
+pub fn compress_rar_split(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, level: u32, password: Option<String>, archives: usize) {
+    let archives = archives.max(1).min(sources.len().max(1));
+    let title = archive_title(&sources, &dest, archives);
     start(cx, title, move |t| {
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
-        match rf_archive::compress_rar(&sources, &dest, level, password.as_deref(), &mut prog, &|| cancel.load(Ordering::Relaxed)) {
-            Ok(_) => Ok(true),
-            Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(false),
-            Err(e) => Err(e),
+        for (i, &(start, end)) in archive_ranges(sources.len(), archives).iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
+            let part = archive_part_path(&dest, "rar", i, archives);
+            match rf_archive::compress_rar(&sources[start..end], &part, level, password.as_deref(), &mut prog, &|| cancel.load(Ordering::Relaxed)) {
+                Ok(_) => {}
+                Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => return Ok(false),
+                Err(e) => return Err(e),
+            }
         }
+        Ok(true)
     });
+}
+
+/// The status card's title for an archive run; " ×N" when there is more than one archive.
+fn archive_title(sources: &[std::path::PathBuf], dest: &Path, archives: usize) -> String {
+    if archives > 1 {
+        format!("{} {} → {} ×{archives}", t!("Sıkıştırılıyor:"), named(sources), short(dest))
+    } else {
+        format!("{} {} → {}", t!("Sıkıştırılıyor:"), named(sources), short(dest))
+    }
+}
+
+/// How the selection is cut into independent archives: equal first parts, the remainder in the last. Pure.
+fn archive_ranges(total: usize, archives: usize) -> Vec<(usize, usize)> {
+    let count = archives.max(1).min(total.max(1));
+    if count <= 1 {
+        return vec![(0, total)];
+    }
+    let base = total / count;
+    (0..count)
+        .map(|i| {
+            let start = i * base;
+            let end = if i + 1 == count { total } else { start + base };
+            (start, end)
+        })
+        .collect()
+}
+
+/// `dest` for part `index` of `count`: `name-1.zip`, `name-2.zip`, …; the plain name when there is one archive.
+fn archive_part_path(dest: &Path, extension: &str, index: usize, count: usize) -> std::path::PathBuf {
+    if count <= 1 {
+        return dest.to_path_buf();
+    }
+    let file = dest.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let suffix = format!(".{extension}");
+    let stem = file.strip_suffix(&suffix).unwrap_or(&file);
+    dest.parent().unwrap_or_else(|| Path::new("")).join(format!("{stem}-{}.{extension}", index + 1))
+}
+
+/// Writes the selection as `archives` independent archives through the normal archive core. No sources are deleted.
+fn compress_many(
+    sources: &[std::path::PathBuf],
+    dest: &Path,
+    format: rf_archive::Format,
+    level: u32,
+    opts: &rf_archive::CompressOptions,
+    archives: usize,
+    progress: &mut dyn FnMut(rf_archive::Progress),
+    cancelled: &dyn Fn() -> bool,
+) -> anyhow::Result<()> {
+    let ranges = archive_ranges(sources.len(), archives);
+    for (i, &(start, end)) in ranges.iter().enumerate() {
+        if cancelled() {
+            return Err(rf_archive::Cancelled.into());
+        }
+        let part = archive_part_path(dest, format.extension(), i, ranges.len());
+        rf_archive::compress_with(&sources[start..end], &part, format, level, opts, &mut *progress, cancelled)?;
+    }
+    Ok(())
 }
 
 pub fn compress(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, format: rf_archive::Format) {
@@ -1986,6 +2061,40 @@ mod tests {
         assert_eq!(long.chars().count(), 44);
         assert!(long.starts_with("a-very-long-name") && long.ends_with(".tar.gz") && long.contains('…'), "{long}");
         assert_eq!(super::short_name("kısa.txt", 44), "kısa.txt");
+    }
+
+    /// Stinger Files: how a selection is divided into independent archives.
+    #[test]
+    fn independent_archives_divide_the_selection_evenly() {
+        assert_eq!(super::archive_ranges(82_000, 4), vec![(0, 20_500), (20_500, 41_000), (41_000, 61_500), (61_500, 82_000)]);
+        assert_eq!(super::archive_ranges(82_001, 4).last(), Some(&(61_500, 82_001)), "the remainder is in the last archive");
+        assert_eq!(super::archive_ranges(2, 10), vec![(0, 1), (1, 2)], "never more archives than items");
+        assert_eq!(super::archive_ranges(0, 4), vec![(0, 0)], "nothing selected: one empty run");
+    }
+
+    /// Stinger Files: four independent archives are real ZIP files, each with its share; the last has the remainder.
+    #[test]
+    fn four_independent_archives_are_written_as_zip_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "rf-archive-split-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut sources = Vec::new();
+        for i in 0..10 {
+            let file = dir.join(format!("item-{i}.txt"));
+            std::fs::write(&file, format!("item {i}")).unwrap();
+            sources.push(file);
+        }
+        let dest = dir.join("result.zip");
+        let opts = rf_archive::CompressOptions::default();
+        let mut progress = |_: rf_archive::Progress| {};
+        super::compress_many(&sources, &dest, rf_archive::Format::Zip, 0, &opts, 4, &mut progress, &|| false).unwrap();
+        let counts: Vec<usize> = (1..=4).map(|i| rf_archive::list(&dir.join(format!("result-{i}.zip"))).unwrap().len()).collect();
+        assert_eq!(counts, vec![2, 2, 2, 4], "ten items in four archives: three pairs and the last four");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -15495,5 +15495,11 @@
   "key": "Nasıl çalışır?",
   "tr": "Nasıl çalışır?",
   "en": "How it works"
+ },
+ {
+  "id": "ff0e571b",
+  "key": "Bağımsız arşiv sayısı",
+  "tr": "Bağımsız arşiv sayısı",
+  "en": "Independent archives"
  }
 ]

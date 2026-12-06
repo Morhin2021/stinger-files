@@ -1394,6 +1394,7 @@ fn create_archive_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App)
     let level = std::rc::Rc::new(std::cell::Cell::new(2usize));
     let protect = std::rc::Rc::new(std::cell::Cell::new(0usize));
     let split = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let archives = std::rc::Rc::new(std::cell::Cell::new(0usize));
     let dict = std::rc::Rc::new(std::cell::Cell::new(0usize));
     // (None = RAR, WinRAR's format: offered only when its Rar.exe is installed)
     let mut formats = vec![
@@ -1421,6 +1422,12 @@ fn create_archive_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App)
             options: std::iter::once(SharedString::from(t!("Yok"))).chain(SPLIT_SIZES.iter().map(|(n, _)| SharedString::from(*n))).collect(),
             selected: split.clone(),
         },
+        // Stinger: how many independent archives one "Create archive" writes (see status_center::compress_opts_split)
+        Choice {
+            label: t!("Bağımsız arşiv sayısı").into(),
+            options: ARCHIVE_COUNTS.iter().map(|n| SharedString::from(n.to_string())).collect(),
+            selected: archives.clone(),
+        },
         Choice {
             label: t!("Sözlük boyutu (7z)").into(),
             options: std::iter::once(SharedString::from(t!("Otomatik"))).chain(DICT_SIZES.iter().map(|(n, _)| SharedString::from(*n))).collect(),
@@ -1440,6 +1447,7 @@ fn create_archive_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App)
         let fmt = formats.get(format.get()).and_then(|f| f.1);
         let volume_size = split.get().checked_sub(1).and_then(|i| SPLIT_SIZES.get(i)).map(|s| s.1);
         let dict_size = dict.get().checked_sub(1).and_then(|i| DICT_SIZES.get(i)).map(|s| s.1);
+        let archive_count = ARCHIVE_COUNTS[archives.get().min(ARCHIVE_COUNTS.len() - 1)];
         let Some(fmt) = fmt else {
             if volume_size.is_some() {
                 return Err(t!("RAR parçalara bölünemiyor; ZIP ya da 7z seçin").into());
@@ -1447,11 +1455,11 @@ fn create_archive_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App)
             let dest = dir.join(format!("{name}.rar"));
             let items = items.clone();
             if protect.get() == 1 {
-                let finish: Finish = Rc::new(move |cx, pw| crate::status_center::compress_rar(cx, items.clone(), dest.clone(), lvl, Some(pw)));
+                let finish: Finish = Rc::new(move |cx, pw| crate::status_center::compress_rar_split(cx, items.clone(), dest.clone(), lvl, Some(pw), archive_count));
                 let d = dir.join(format!("{name}.rar"));
                 window.defer(cx, move |window, cx| archive_password(d, finish, None, window, cx));
             } else {
-                crate::status_center::compress_rar(cx, items, dest, lvl, None);
+                crate::status_center::compress_rar_split(cx, items, dest, lvl, None, archive_count);
             }
             return Ok(());
         };
@@ -1466,12 +1474,12 @@ fn create_archive_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App)
             let d = dest.clone();
             let finish: Finish = Rc::new(move |cx, pw| {
                 let opts = rf_archive::CompressOptions { password: Some(pw), ..opts.clone() };
-                crate::status_center::compress_opts(cx, items.clone(), dest.clone(), fmt, lvl, opts)
+                crate::status_center::compress_opts_split(cx, items.clone(), dest.clone(), fmt, lvl, opts, archive_count)
             });
             window.defer(cx, move |window, cx| archive_password(d, finish, None, window, cx));
             return Ok(());
         }
-        crate::status_center::compress_opts(cx, items.clone(), dest, fmt, lvl, opts);
+        crate::status_center::compress_opts_split(cx, items.clone(), dest, fmt, lvl, opts, archive_count);
         Ok(())
     });
     crate::prompt::show_with(
@@ -1484,6 +1492,9 @@ fn create_archive_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App)
         cx,
     );
 }
+
+/// Stinger: how many independent archives one "Create archive" makes (index 0 = one, the default).
+const ARCHIVE_COUNTS: [usize; 8] = [1, 2, 3, 4, 5, 6, 8, 10];
 
 /// "Split into parts" sizes: e-mail attachments, a CD, FAT32's file limit (4 GB less 1 MB).
 const SPLIT_SIZES: &[(&str, u64)] = &[("25 MB", 25 << 20), ("100 MB", 100 << 20), ("700 MB", 700 << 20), ("1 GB", 1 << 30), ("4 GB", (4 << 30) - (1 << 20))];
