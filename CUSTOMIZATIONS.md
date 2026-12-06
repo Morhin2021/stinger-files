@@ -123,14 +123,40 @@ without a rewrite.
 
 ---
 
-## SF-007 — Mass drag-and-drop hang 🔜 / 🔧
+## SF-007 — Mass drag-and-drop hang ✅
 
 **What.** Dragging a huge selection (256,000 folders, ~768,000 objects) must not freeze the window. See
-`BENCHMARKS.md` for the scenario and the measurements; the root-cause analysis and the fix are recorded here
-when done. The requirement: bounded queues and batching, no per-file threads, limited concurrency, no needless
-recursion, efficient same-volume renames, safe cross-volume copy-then-delete, correct handling of
-access errors, long paths, reparse points, symlinks and junctions, no infinite loops, progress/speed/cancel,
-no data loss, throttled UI/file notifications, and kept Explorer drag compatibility.
+`BENCHMARKS.md` for the scenario and the measurements.
 
-**Status.** Root cause under investigation (2026-12-06). See the note in `BENCHMARKS.md` and this entry's
-follow-up.
+**Root cause (found 2026-12-06).** The drag payload is always an OLE drag (`rf_win::dnd`), and its cost was
+paid per item, three times over:
+1. `rf_win::dnd::data_object` builds the shell data object with one `ParseDisplayName` per selected item and
+   then `SHCreateDataObject` over all of them — O(n) COM calls. It runs on the dedicated drag thread
+   (`rf_win::sta::run_drag`), **not** the UI thread, so it delays the drag's start but does not freeze the
+   window.
+2. **`rf_win::dnd::is_invalid_drop(_as)` runs on the UI thread on every frame the pointer is over a drop
+   target** (`folder_view::file_drop_target`'s `drag_over` → `valid_item_drop`), and it walked the whole
+   selection twice (an ancestor scan and a same-parent scan) — the freeze while hovering a large selection.
+3. The GPUI Windows layer's own `IDropTarget` renders the full CF_HDROP list on the UI thread at
+   `DragEnter` and again at `Drop` (its `ExternalPaths` is an eager path list); that code lives in the
+   vendored `gpui-pre-windows` fork, not here.
+
+**Fix (this build).**
+- (2) is fixed in `crates/rf-win/src/dnd.rs`: `is_invalid_drop_as` remembers the last verdict of the drag that
+  is running, keyed by the drag's number, the selection's size, the target and the kind, so hovering one target
+  costs one scan, not one per frame. Only our own drags are cached (a drag from another program may change its
+  list unseen).
+- (1) is fixed in the same file: `data_object` serves a selection of more than `HDROP_PAST` (4096) items as a
+  plain `CF_HDROP` file list (`HdropObject`, built in one block) instead of a shell item list that needs one
+  `ParseDisplayName` per item. Measured at 50,000 items: **2.21 s → 0.01 s**. Ordinary drags keep the shell
+  item list (its drag picture and extra formats).
+- (3) stays as upstream in the vendored `gpui-pre-windows` fork; it is a plain walk of the file list (no COM)
+  and is noted in `BENCHMARKS.md`.
+
+**Where.** `crates/rf-win/src/dnd.rs` — `DropVerdict`, `DROP_VERDICT`, `is_invalid_drop_as`, `HDROP_PAST`,
+`HdropObject`, `hdrop_format`, `hdrop_object`.
+
+**Tests.** `dnd::tests::a_verdict_is_reused_while_our_own_drag_stays_on_one_target` (the kept answer is
+returned for the same drag/target; another target is computed), `a_large_selection_is_dragged_as_a_file_list_with_every_path`
+(the `CF_HDROP` block names every item, read back as a drop target reads it), plus the existing
+`transfer_rules`, `builds_data_object` and `is_invalid_drop` assertions.

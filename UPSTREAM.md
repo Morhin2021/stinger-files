@@ -53,7 +53,8 @@ Then re-check each customization:
 | SF-002 | `stinger::NAME`, the About name card, and `rustyfiles.rc` still say "Stinger Files". |
 | SF-003 | `STINGER_FORK` still guards `manager()` and `startup()`. |
 | SF-004 | `stinger.rs`, the settings fields, the card and `stinger::spawn_checks` are still wired in `lib.rs`. |
-| SF-005/006/007 | Still planned / in progress as recorded. |
+| SF-007 | `dnd::is_invalid_drop_as` still keeps the running drag's verdict (`DropVerdict`), and its test passes. |
+| SF-005/006 | Still planned / in progress as recorded. |
 
 Update `UPSTREAM_BASE` in `crates/rf-app/src/stinger.rs` to the merged tag, then commit:
 

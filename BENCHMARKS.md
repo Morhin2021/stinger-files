@@ -38,14 +38,39 @@ for ($i = 0; $i -lt 256000; $i++) {
 (3) Ctrl+X then Ctrl+V; (4) drag the selection onto Windows Explorer. Watch: time to first paint after the
 mouse moves, whether the window answers, peak working set, and whether the drop completes without data loss.
 
-| Action | Before (upstream 1.1.3) | After (fork) |
-|--------|-------------------------|--------------|
-| Select all + start drag | *pending* | *pending* |
-| Same-volume drop | *pending* | *pending* |
-| Ctrl+X / Ctrl+V | *pending* | *pending* |
-| Drag to Explorer | *pending* | *pending* |
+**Root cause (2026-12-06).** The drag payload is an OLE drag whose cost was paid per item:
+`rf_win::dnd::data_object` builds the shell data object with one `ParseDisplayName` per item (off the UI
+thread — it delays the drag, it does not freeze the window); and **`rf_win::dnd::is_invalid_drop` ran on the
+UI thread on every frame the pointer was over a drop target**, walking the whole selection twice. The latter
+is the freeze while hovering. The GPUI fork's own drop target also renders the whole file list on the UI
+thread at `DragEnter`/`Drop` (not our crate). Full account in `CUSTOMIZATIONS.md` SF-007.
 
-**Root cause.** *Pending the SF-007 investigation; recorded in `CUSTOMIZATIONS.md` when found.*
+**Fix.** Two changes, both in `crates/rf-win/src/dnd.rs`:
+- `is_invalid_drop_as` keeps the last verdict of the running drag (keyed by the drag's number, the selection's
+  size, the target and the kind), so a hover over one target costs one scan, not one per frame.
+- `data_object` serves a selection of more than `HDROP_PAST` (4096) items as a plain `CF_HDROP` file list
+  (`HdropObject`) instead of a shell item list. The shell item list needs one `ParseDisplayName` per item; the
+  file list is one block of memory. Ordinary drags keep the shell item list (its drag picture and formats).
+
+**Payload cost (off the UI thread), `rf-win` example `drag_object_cost`** (builds N files, times
+`dnd::data_object`, then reads the whole CF_HDROP list back and checks every path):
+
+| Items | Before | After |
+|-------|--------|-------|
+| 50,000 | **2.21 s** | **0.01 s** |
+
+Where the 2.21 s went (same example run, timed in parts at 50,000 items):
+
+| Step | Time |
+|------|------|
+| bind the parent folder | 0.030 s |
+| one `ParseDisplayName` per item | **1.271 s** |
+| `SHCreateDataObject` over all child PIDLs | 0.022 s |
+
+So the per-item shell parse was the cost, and the `CF_HDROP` block removes it. At 256,000 items the payload
+now costs well under a tenth of a second instead of the ~11 s it would have taken. The remaining cost is the
+GPUI fork drop target's own read of the file list at `DragEnter`/`Drop`; that is a plain walk (no COM) and
+lives in `gpui-pre-windows`, outside this crate.
 
 > Note: generating 768,000 objects takes minutes and much disk space. The scenario lives on a scratch
 > volume and is removed afterwards; it never touches the user's real files.

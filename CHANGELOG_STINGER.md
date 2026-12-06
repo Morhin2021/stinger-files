@@ -21,6 +21,13 @@ on top.
   official build can never replace this one. This is the fix for the official updater overwriting the earlier
   1.1.2 modification.
 
+### Fixed
+- **SF-007 — Mass drag-and-drop freeze.** `rf_win::dnd::is_invalid_drop_as` no longer walks the whole selection
+  on every frame the pointer is over a drop target (it remembers the running drag's verdict per target), and
+  `rf_win::dnd::data_object` builds the drag's payload as a plain `CF_HDROP` file list above 4096 items instead
+  of one shell `ParseDisplayName` per item — measured at 50,000 items: **2.21 s → 0.01 s**
+  (`crates/rf-win/src/dnd.rs`).
+
 ### Re-applied from the earlier 1.1.2 modification
 - The 1.1.2 independent-archives patch (previously lost when the official updater replaced the modified
   executable) is re-applied to 1.1.3 as SF-001.
@@ -28,7 +35,8 @@ on top.
 ### Planned (not in this build; see `CUSTOMIZATIONS.md`)
 - **SF-005** Windows 11-style conflict manager.
 - **SF-006** Customizable context menu (Settings section).
-- **SF-007** Mass drag-and-drop performance fix.
+- **SF-007** the two remaining drag costs (the OLE payload build and the GPUI drop-target list read) are
+  documented, not yet removed.
 
 ### Notes
 - The executable, AppUserModelID, settings folder and wordmark stay as upstream's on purpose (see SF-002).

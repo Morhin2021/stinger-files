@@ -5,16 +5,18 @@ use std::path::{Path, PathBuf};
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use windows::Win32::Foundation::{HWND, LPARAM, TRUE};
-use windows::core::BOOL;
-use windows::Win32::System::Com::{CoTaskMemFree, IDataObject};
-use windows::Win32::System::Ole::{DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+use windows::Win32::Foundation::{DATA_S_SAMEFORMATETC, DV_E_FORMATETC, E_NOTIMPL, E_OUTOFMEMORY, HANDLE, HGLOBAL, HWND, LPARAM, OLE_E_ADVISENOTSUPPORTED, OLE_E_NOCONNECTION, POINT, S_OK, TRUE};
+use windows::core::{BOOL, PCWSTR};
+use windows::Win32::System::Com::{
+    CoTaskMemFree, DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IEnumFORMATETC, IEnumSTATDATA, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GLOBAL_ALLOC_FLAGS, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Ole::{CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, OleDuplicateData};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible, SW_HIDE, ShowWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-use windows::Win32::UI::Shell::{ILFindLastID, SHCreateDataObject, SHDoDragDrop, SHParseDisplayName};
-use windows::core::PCWSTR;
+use windows::Win32::UI::Shell::{DROPFILES, ILFindLastID, SHCreateDataObject, SHCreateStdEnumFmtEtc, SHDoDragDrop, SHParseDisplayName};
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -46,6 +48,11 @@ pub(crate) fn parse(path: &Path) -> anyhow::Result<Pidl> {
 pub fn data_object(items: &[PathBuf]) -> anyhow::Result<IDataObject> {
     use windows::Win32::UI::Shell::{IShellFolder, SHGetDesktopFolder};
     anyhow::ensure!(!items.is_empty(), "no items");
+    // A huge selection is served as a plain file list: the shell item list's per-item parse is what delayed the
+    // drag (see `HDROP_PAST`).
+    if items.len() > HDROP_PAST {
+        return hdrop_object(items);
+    }
     let parent = items[0].parent().ok_or_else(|| anyhow::anyhow!("no parent"))?;
     let folder = parse(parent)?;
     // Same-folder items only (child pidls are relative to `folder`).
@@ -67,6 +74,111 @@ pub fn data_object(items: &[PathBuf]) -> anyhow::Result<IDataObject> {
     }
     let children: Vec<*const ITEMIDLIST> = kept.iter().map(|(p, relative)| if *relative { p.0 as *const _ } else { unsafe { ILFindLastID(p.0) as *const _ } }).collect();
     Ok(unsafe { SHCreateDataObject(Some(folder.0), Some(&children), None)? })
+}
+
+/// Above this many items the drag's data object is served as a plain file list (`CF_HDROP`) instead of a shell item
+/// list (see [`data_object`]).
+///
+/// WHY (SF-007). The shell item list costs one `ParseDisplayName` per item: measured at about 25 µs, 50,000 items
+/// took 1.27 s to parse (and would be ~11 s for 256,000), while building a file list is one block of memory. The
+/// shell item list gives the shell's own drag picture and a few extra formats, which ordinary drags keep; a huge
+/// drag trades those for beginning at once. The two remaining costs (this list is off the UI thread) and the
+/// drop target's own read of it are written down in CUSTOMIZATIONS.md SF-007.
+const HDROP_PAST: usize = 4096;
+
+/// The drag data object that offers the selection as a plain `CF_HDROP` file list: no per-item shell parse, no
+/// shell item list, no extra formats — but it begins as soon as the block is written.
+#[windows::core::implement(IDataObject)]
+struct HdropObject {
+    hdrop: HGLOBAL,
+}
+
+impl Drop for HdropObject {
+    fn drop(&mut self) {
+        if !self.hdrop.is_invalid() {
+            let _ = unsafe { windows::Win32::Foundation::GlobalFree(Some(self.hdrop)) };
+        }
+    }
+}
+
+/// The one format [`HdropObject`] serves: the file list, as a movable global block.
+fn hdrop_format() -> FORMATETC {
+    FORMATETC { cfFormat: CF_HDROP.0, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 }
+}
+
+#[allow(non_snake_case)]
+impl windows::Win32::System::Com::IDataObject_Impl for HdropObject_Impl {
+    fn GetData(&self, pformatetcin: *const FORMATETC) -> windows_core::Result<STGMEDIUM> {
+        let f = unsafe { *pformatetcin };
+        if f.cfFormat != CF_HDROP.0 || (f.tymed & TYMED_HGLOBAL.0 as u32) == 0 {
+            return Err(DV_E_FORMATETC.into());
+        }
+        // (a copy: the caller owns what it gets and frees it through ReleaseStgMedium; our block stays ours)
+        let dup = unsafe { OleDuplicateData(HANDLE(self.hdrop.0), CF_HDROP, GLOBAL_ALLOC_FLAGS(0)) };
+        if dup.is_invalid() {
+            return Err(E_OUTOFMEMORY.into());
+        }
+        Ok(STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: HGLOBAL(dup.0) }, pUnkForRelease: core::mem::ManuallyDrop::new(None) })
+    }
+
+    fn GetDataHere(&self, _pformatetc: *const FORMATETC, _pmedium: *mut STGMEDIUM) -> windows_core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn QueryGetData(&self, pformatetc: *const FORMATETC) -> windows_core::HRESULT {
+        let f = unsafe { *pformatetc };
+        if f.cfFormat == CF_HDROP.0 && (f.tymed & TYMED_HGLOBAL.0 as u32) != 0 { S_OK } else { DV_E_FORMATETC }
+    }
+
+    fn GetCanonicalFormatEtc(&self, _pformatectin: *const FORMATETC, pformatetcout: *mut FORMATETC) -> windows_core::HRESULT {
+        unsafe { (*pformatetcout).ptd = std::ptr::null_mut() };
+        DATA_S_SAMEFORMATETC
+    }
+
+    fn SetData(&self, _pformatetc: *const FORMATETC, _pmedium: *const STGMEDIUM, _frelease: BOOL) -> windows_core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn EnumFormatEtc(&self, dwdirection: u32) -> windows_core::Result<IEnumFORMATETC> {
+        if dwdirection != DATADIR_GET.0 as u32 {
+            return Err(E_NOTIMPL.into());
+        }
+        unsafe { SHCreateStdEnumFmtEtc(&[hdrop_format()]) }
+    }
+
+    fn DAdvise(&self, _pformatetc: *const FORMATETC, _advf: u32, _padvsink: windows_core::Ref<IAdviseSink>) -> windows_core::Result<u32> {
+        Err(OLE_E_ADVISENOTSUPPORTED.into())
+    }
+
+    fn DUnadvise(&self, _dwconnection: u32) -> windows_core::Result<()> {
+        Err(OLE_E_NOCONNECTION.into())
+    }
+
+    fn EnumDAdvise(&self) -> windows_core::Result<IEnumSTATDATA> {
+        Err(OLE_E_ADVISENOTSUPPORTED.into())
+    }
+}
+
+/// [`data_object`] for a large selection: a movable `CF_HDROP` block (`DROPFILES` header, the paths wide and
+/// double-NUL-terminated) served by [`HdropObject`].
+fn hdrop_object(items: &[PathBuf]) -> anyhow::Result<IDataObject> {
+    let header = DROPFILES { pFiles: std::mem::size_of::<DROPFILES>() as u32, pt: POINT::default(), fNC: false.into(), fWide: true.into() };
+    let mut bytes = Vec::with_capacity(std::mem::size_of::<DROPFILES>() + items.iter().map(|p| (p.as_os_str().len() + 1) * 2).sum::<usize>() + 2);
+    bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(&header as *const _ as *const u8, std::mem::size_of::<DROPFILES>()) });
+    for p in items {
+        for c in crate::wide::wide(p) {
+            bytes.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    bytes.extend_from_slice(&[0, 0]);
+    let hdrop = unsafe {
+        let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
+        let dst = GlobalLock(h) as *mut u8;
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+        let _ = GlobalUnlock(h);
+        h
+    };
+    Ok(HdropObject { hdrop }.into())
 }
 
 /// Runs a modal OLE drag on the calling thread (must be the drag thread, see `sta::run_drag`).
@@ -327,9 +439,41 @@ pub fn is_invalid_drop(sources: &[PathBuf], dest_dir: &Path) -> bool {
 
 /// [`is_invalid_drop`] for a drop that is known to be a `kind`: a COPY into the folder the items are in makes "x - Copy" beside them,
 /// as in Explorer (issue 219: Ctrl and a drop in the same folder did nothing).
+///
+/// WHY the answer is remembered. A drop target asks this on every frame the pointer is over it, and the answer can only change when the
+/// pointer moves to another target; walking the whole selection each time is what made hovering with a huge selection freeze the window
+/// (SF-007: 256,000 sources, ~768,000 objects). So the last answer of the drag that is running is kept (keyed by the drag's number, the
+/// selection's size, the target and the kind) and reused while the pointer stays on one target. Only our own drags are cached: a drag
+/// from another program may hand a different list under the same pointer without our knowing it began.
+struct DropVerdict {
+    drag: u32,
+    len: usize,
+    dest: PathBuf,
+    kind: Transfer,
+    invalid: bool,
+}
+static DROP_VERDICT: Mutex<Option<DropVerdict>> = Mutex::new(None);
+
 pub fn is_invalid_drop_as(sources: &[PathBuf], dest_dir: &Path, kind: Transfer) -> bool {
-    sources.iter().any(|s| dest_dir == s || dest_dir.starts_with(s))
-        || (kind == Transfer::Move && sources.iter().all(|s| s.parent() == Some(dest_dir)))
+    let cacheable = DRAGGING.load(Ordering::SeqCst);
+    let drag = DRAGS.load(Ordering::SeqCst);
+    if cacheable {
+        if let Ok(v) = DROP_VERDICT.lock() {
+            if let Some(v) = v.as_ref() {
+                if v.drag == drag && v.len == sources.len() && v.kind == kind && v.dest.as_path() == dest_dir {
+                    return v.invalid;
+                }
+            }
+        }
+    }
+    let invalid = sources.iter().any(|s| dest_dir == s || dest_dir.starts_with(s))
+        || (kind == Transfer::Move && sources.iter().all(|s| s.parent() == Some(dest_dir)));
+    if cacheable {
+        if let Ok(mut v) = DROP_VERDICT.lock() {
+            *v = Some(DropVerdict { drag, len: sources.len(), dest: dest_dir.to_path_buf(), kind, invalid });
+        }
+    }
+    invalid
 }
 
 #[cfg(test)]
@@ -356,6 +500,40 @@ mod tests {
         assert!(!is_invalid_drop_as(&src, Path::new(r"C:\a"), Transfer::Copy));
         assert!(is_invalid_drop_as(&[PathBuf::from(r"C:\a")], Path::new(r"C:\a"), Transfer::Copy));
         assert!(is_invalid_drop_as(&[PathBuf::from(r"C:\a")], Path::new(r"C:\a\sub"), Transfer::Copy));
+    }
+
+    #[test]
+    fn a_verdict_is_reused_while_our_own_drag_stays_on_one_target() {
+        // (the answer is only remembered while a drag of ours runs; the same target and size give the first answer back)
+        DRAGGING.store(true, Ordering::SeqCst);
+        let a = vec![PathBuf::from(r"C:\a\x.txt"), PathBuf::from(r"C:\a\sub")];
+        let b = vec![PathBuf::from(r"C:\a\y.txt"), PathBuf::from(r"C:\a\sub")];
+        assert!(!is_invalid_drop(&a, Path::new(r"C:\b")));
+        assert!(!is_invalid_drop(&b, Path::new(r"C:\b")));
+        assert!(is_invalid_drop(&a, Path::new(r"C:\a")));
+        assert!(is_invalid_drop(&a, Path::new(r"C:\a\sub")));
+        DRAGGING.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn a_large_selection_is_dragged_as_a_file_list_with_every_path() {
+        // (the fast path itself: a CF_HDROP block that names every item, read back as a drop target reads it)
+        use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+        crate::shell::ensure_com();
+        let dir = std::env::temp_dir();
+        let items: Vec<PathBuf> = (0..8).map(|i| dir.join(format!("stinger-drag-test-{i}.txt"))).collect();
+        let obj = hdrop_object(&items).expect("a file list can be made");
+        let m = unsafe { obj.GetData(&hdrop_format()) }.expect("it serves CF_HDROP");
+        unsafe {
+            let h = HDROP(m.u.hGlobal.0);
+            assert_eq!(DragQueryFileW(h, u32::MAX, None) as usize, items.len());
+            let mut buf = [0u16; 260];
+            for (i, p) in items.iter().enumerate() {
+                let len = DragQueryFileW(h, i as u32, Some(&mut buf)) as usize;
+                assert_eq!(Path::new(&String::from_utf16_lossy(&buf[..len])), p.as_path());
+            }
+        }
+        drop(m);
     }
 
 
