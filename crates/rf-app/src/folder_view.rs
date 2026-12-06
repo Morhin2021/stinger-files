@@ -6523,8 +6523,17 @@ impl FolderView {
 
     fn render_rows(&mut self, range: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let p = Palette::for_window(window);
-        // the items a copy or a move is still writing here (a folder copied in shows up before its files are all in)
-        let arriving = self.location().path().map(crate::status_center::arriving_names_in).unwrap_or_default();
+        // the items a copy or a move is still writing here (a folder copied in shows up before its files are all in).
+        // Lowercased once per call and looked up in a set: the per-row scan used to walk the whole (once 256,000-name)
+        // list for every row drawn (SF-008).
+        let arriving: std::collections::HashSet<String> = self
+            .location()
+            .path()
+            .map(crate::status_center::arriving_names_in)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|n| n.to_lowercase())
+            .collect();
         let list_text = crate::settings::list_text_px(window);
         let search_mode = self.is_search();
         let prefs = cx.global::<crate::settings::Settings>();
@@ -6797,7 +6806,7 @@ impl FolderView {
                         .when(dim, |d| d.opacity(0.6))
                         .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.name_hit = true))
                         .child(name);
-                    if arriving.iter().any(|n| n.eq_ignore_ascii_case(&e.name)) {
+                    if !arriving.is_empty() && arriving.contains(&e.name.to_lowercase()) {
                         // still being written into: an arrow that breathes beside the name, until the transfer is over
                         h_flex()
                             .min_w_0()
