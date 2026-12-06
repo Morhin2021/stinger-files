@@ -15,6 +15,12 @@ param(
     [switch]$KeepOpen
 )
 $ErrorActionPreference = 'Stop'
+# (physical pixels everywhere: the app is per-monitor DPI aware, so this script must be too, or its coordinates are scaled by 1.5)
+Add-Type @'
+using System; using System.Runtime.InteropServices;
+public class DpiAware { [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr c); }
+'@
+[DpiAware]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 Add-Type @'
 using System; using System.Text; using System.Runtime.InteropServices; using System.Collections.Generic;
@@ -28,7 +34,7 @@ public class U {
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
-  [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, IntPtr e);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, int d, IntPtr e);
   [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint f, IntPtr e);
   public delegate bool EnumProc(IntPtr h, IntPtr l);
   public static List<IntPtr> Top(uint pid, string cls) {
@@ -98,10 +104,17 @@ try {
     if (-not $h2) { throw 'no destination window' }
     [U]::ShowWindow($h2, 3) | Out-Null
     [U]::SetWindowPos($h2, [IntPtr]::Zero, $b.X + 15 + $w, $b.Y + 40, $w, $h, 0x0040) | Out-Null
+    # (a click gives the window and its listing the keyboard; an Alt tap is what lets SetForegroundWindow through)
+    [U]::keybd_event(0x12, 0, 0, [IntPtr]::Zero); [U]::keybd_event(0x12, 0, 2, [IntPtr]::Zero)
     [U]::SetForegroundWindow($h2) | Out-Null
     Start-Sleep -Milliseconds 600
+    Click ($b.X + 15 + $w + [int]($w / 2)) ($b.Y + 40 + 500)
+    Start-Sleep -Milliseconds 500
     Combo 0x11 0x56            # Ctrl+V
-    Start-Sleep -Seconds $KillAfter
+    Start-Sleep -Seconds 8
+    $jobs = Join-Path $cfg 'jobs'
+    "journals 8 s after the paste: $((Get-ChildItem $jobs -File -ErrorAction SilentlyContinue | Measure-Object).Count); destination items: $((Get-ChildItem $Dst -ErrorAction SilentlyContinue | Measure-Object).Count)"
+    Start-Sleep -Seconds ([Math]::Max(1, $KillAfter - 8))
     $jobs = Join-Path $cfg 'jobs'
     "journals during the copy: $((Get-ChildItem $jobs -File -ErrorAction SilentlyContinue | Measure-Object).Count)"
     $p2.Refresh()
