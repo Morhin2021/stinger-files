@@ -27,7 +27,7 @@ tests and the 28 conflict-engine tests, passes.
   resolve. Fails the same way on a clean upstream checkout here.
 - `rf-app` `transfer_view::tests::speeds_are_in_the_apps_own_sizes`: **flaky** — its own comment says another
   test walks through every interface language at the same time, and the speed's unit suffix follows the current
-  language (`/s`, `/sn`, `/วินาที`).
+  language (`/s`, `/sn`, `/วินาที`). It passed in the final run.
 - `rf-win` `default_fm::tests::enable_disable_in_scratch_key` (writes the real `HKCU` default-file-manager
   keys), `dock::island::tests::a_popup_..._has_no_frame_left` (depends on DWM rounding and the display
   configuration) and `look::pdf::tests::renders_a_page` (PDF/font rasterization). These modules are untouched by
