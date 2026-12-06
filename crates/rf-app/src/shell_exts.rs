@@ -330,6 +330,14 @@ mod tests {
 
     #[test]
     fn an_older_settings_file_without_the_key_still_loads_and_the_arrangement_survives_a_write() {
+        // the arrangement lives in the `menu` table of the fork's settings file, whose folder is `%APPDATA%\rustyfiles`
+        // (or `RUSTYFILES_CONFIG_DIR` for a test copy) - never a path of the official app
+        let path = crate::settings::path().expect("a settings path");
+        assert!(path.ends_with("settings.toml"));
+        // (the test runner may be handed `RUSTYFILES_CONFIG_DIR`; the name is the fork's, never the official app's)
+        if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none() {
+            assert_eq!(path.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()), Some("rustyfiles"));
+        }
         let old: crate::settings::MenuPrefs = toml::from_str("shell_submenu = false").unwrap();
         assert!(old.shell_exts.is_empty(), "a file written before SF-006 has no extensions");
         assert!(!old.shell_submenu);

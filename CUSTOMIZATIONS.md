@@ -133,11 +133,13 @@ was added.
 
 **Where.** `crates/rf-app/src/shell_exts.rs` (keys, remember, apply, grouping, the note-and-save hook),
 `crates/rf-app/src/settings.rs` (`MenuPrefs.shell_exts`, `ShellExtPref`), `crates/rf-app/src/ctx_menu.rs`
-(`split_shell_items`, `load_shell_more`, the "New" submenu), `crates/rf-app/src/settings_view.rs` (the card).
+(`split_shell_items`, `load_shell_more`, the "New" submenu), `crates/rf-app/src/settings_view.rs` (the card),
+`crates/rf-app/src/dock_page.rs` (the Dock page's source scan knows the list belongs to the context menu).
 
 **Tests.** `shell_exts::tests` (9): verb/label keys, registration and label refresh, hide + pin + separator,
 order and unknown items, one submenu per group, the shell's sections kept, an empty list left untouched,
-everything hidden, and an older settings file without the key that still round-trips an arrangement.
+everything hidden, and an older settings file without the key that still round-trips an arrangement. An
+ignored release measurement: **16.94 µs** to arrange a 60-extension menu (see `BENCHMARKS.md`).
 
 **Commit.** `Stinger: SF-006 shell extension customization (hide, pin, order, group) in Settings > context
 menu` (`ddff1444`).

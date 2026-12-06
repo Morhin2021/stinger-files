@@ -107,8 +107,17 @@ in the **last** archive; `archive_ranges(2, 10)` must not make more archives tha
 **Result.** Both tests pass (see the commit for SF-001). Cost per extra archive is one more pass of the
 normal archive core over its chunk; no extra threads and no whole-file buffering are added by the fork.
 
-## Upstream checker (SF-004)
+## Shell extension arrangement (SF-006)
 
+**Method.** A release-mode ignored test (`cargo test -p rf-app --release --lib shell_exts:: -- --ignored`)
+arranges a menu of **60 shell extensions**, one pinned, one hidden, a group of them, `apply` called 10,000
+times over clones of the list - the work every right click adds on top of the shell's own menu.
+
+**Result.** **16.94 µs per menu**. Registration (`remember`) of a known list is a linear pass with no
+allocation for known keys; the settings file is written only when a new extension appears, 600 ms after the
+menu work settles. Opening a menu costs the same as before the fork, to within microseconds.
+
+## Upstream checker (SF-004)
 **Method.** One unauthenticated request to
 `https://api.github.com/repos/gelenmedya/rustyfiles/releases?per_page=10`, a 15 s timeout, off the UI thread,
 once per configured interval (default 24 h) and once 30 s after start. Pure parsing is unit-tested.
