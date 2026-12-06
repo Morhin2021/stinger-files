@@ -10,8 +10,15 @@ within a single machine.
 |---------|--------|
 | `cargo test -p rf-app --lib --no-run` (cold, deps from scratch) | ≈ 3 m 07 s |
 | `cargo test -p rf-app --lib --no-run` (incremental) | ≈ 18 s |
-| `cargo test -p rf-app --lib` | ≈ 10 s, 1297 passed / 2 failures (both environmental, below) |
-| `cargo test -p rf-win --lib` | ≈ 10 s, 2473 passed / 3 failures (all environmental, below) |
+| `cargo test -p rf-app --lib` | ≈ 10 s, 1310 passed / 1 failure (environmental, below) |
+| `cargo test -p rf-win --lib` | ≈ 11 s, 2476 passed / 3 failures (all environmental, below) |
+
+**After SF-005/SF-006/SF-007 (2026-12-06, release 1.1.3-stinger.2 build).** Same commands, same machine:
+the numbers above. The only `rf-app` failure is the OneDrive-redirected Documents folder, and the three
+`rf-win` ones are the scratch `HKCU` key, DWM rounding and PDF rasterization - all four were confirmed earlier
+to fail on a clean upstream v1.1.3 checkout in the same conditions, and every module that touches them is
+upstream's. Everything else, including the 9 new `shell_exts` tests, the 8 `dnd` tests, the 3 conflict-dialog
+tests and the 28 conflict-engine tests, passes.
 
 ### The failing tests on this machine (none from the fork)
 
