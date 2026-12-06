@@ -2173,4 +2173,39 @@ mod tests {
         assert!(!same_readers(&mut ShortReader { data: &a, step: 7 }, &mut ShortReader { data: &a[..99], step: 13 }, &mut ba, &mut bb).unwrap());
         assert!(!same_readers(&mut ShortReader { data: &a[..99], step: 7 }, &mut ShortReader { data: &a, step: 13 }, &mut ba, &mut bb).unwrap());
     }
+
+    /// SF-009: attempts at one operation each left a journal; only one may be offered (and run).
+    #[test]
+    fn repeated_journals_of_one_operation_are_offered_once() {
+        let base = std::env::temp_dir().join(format!("rf-journals-dup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        set_journal_dir(base.join("journal"));
+        let (src, dst) = (base.join("a.txt"), base.join("dst"));
+        std::fs::write(&src, b"x").unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let p = plan(std::slice::from_ref(&src), &dst, false);
+        let a = journal_start(Transfer::Copy, false, Verify::Off, std::slice::from_ref(&src), &dst, &p).expect("journal a");
+        let b = journal_start(Transfer::Copy, false, Verify::Off, std::slice::from_ref(&src), &dst, &p).expect("journal b");
+        let (pa, pb) = (a.path.clone(), b.path.clone());
+        drop(a); // the writers end as a crash would leave them
+        drop(b);
+        let mine: Vec<Interrupted> = interrupted().into_iter().filter(|i| i.dest == dst && i.sources == [src.clone()]).collect();
+        assert_eq!(mine.len(), 1, "one operation, one prompt: {mine:?}");
+        assert_eq!(u8::from(pa.exists()) + u8::from(pb.exists()), 1, "the duplicate journal is gone, one stays to resume");
+        discard(&mine[0].journal);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn one_operation_is_claimed_only_once_at_a_time() {
+        let (src, dst) = (PathBuf::from(r"C:\a\one"), PathBuf::from(r"C:\b"));
+        let first = claim(Transfer::Move, &dst, std::slice::from_ref(&src)).expect("the first claim");
+        assert!(claim(Transfer::Move, &dst, std::slice::from_ref(&src)).is_none(), "a second run of the same job is refused");
+        // another operation (another destination) is not blocked by it
+        let other = claim(Transfer::Move, Path::new(r"C:\c"), std::slice::from_ref(&src)).expect("another job");
+        drop(first);
+        drop(other);
+        assert!(claim(Transfer::Move, &dst, std::slice::from_ref(&src)).is_some(), "free again once the run ended");
+    }
 }
