@@ -869,6 +869,7 @@ mod tests {
                 let rest = l.trim_start().strip_prefix("pub ")?;
                 let name = rest.split(':').next()?.trim();
                 // (`shell_submenu` is the context menu's "Show more options" switch, nothing to do with the shell host)
+                // (`shell_exts` is the context menu's list of shell extensions, SF-006: `menu` preferences, shown on the context menu page)
                 // (the five parts' own values are overrides in the file: no switch on any page, the one switch brings them: `dock/parts.rs`)
                 // (`dock_one_switch` is the marker that the one switch's migration ran: written by the program, never shown: `settings.rs`)
                 // (`dock_weather_location` is on this page too, drawn by a card of its own right after the weather city's row: `dock/weather_card.rs`,
@@ -877,7 +878,12 @@ mod tests {
                 // its own at the end of the right island's section, `dock/status_card.rs`, added by `page` above)
                 // (`dock_cc_hidden` is on this page too: what our control centre shows, a card of its own: `dock/cc_card.rs`)
                 let own_cards = ["dock_weather_location", "dock_status_order", "dock_status_hidden", "dock_cc_hidden"];
-                let ours = (name.starts_with("dock_") || name.starts_with("shell_")) && name != "shell_submenu" && !overrides.contains(&name) && !own_cards.contains(&name) && name != "dock_one_switch";
+                let ours = (name.starts_with("dock_") || name.starts_with("shell_"))
+                    && name != "shell_submenu"
+                    && name != "shell_exts"
+                    && !overrides.contains(&name)
+                    && !own_cards.contains(&name)
+                    && name != "dock_one_switch";
                 (ours && rest.contains(':') && !rest.contains('(')).then(|| name.to_string())
             })
             .collect()

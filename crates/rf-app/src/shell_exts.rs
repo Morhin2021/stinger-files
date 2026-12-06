@@ -296,6 +296,27 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "a measurement, not a check: cargo test -p rf-app --release --lib shell_exts:: -- --ignored --nocapture"]
+    fn the_arrangement_costs_microseconds_per_menu() {
+        // a menu with 60 shell extensions: note + apply are what every right click runs
+        let items: Vec<ShellItem> = (0..60).map(|i| item(&format!("Extension {i}"), &format!("verb{i}"))).collect();
+        let mut full = Vec::new();
+        remember(&mut full, &items);
+        for e in &mut full {
+            e.group = if e.key.ends_with('0') { "Tools".into() } else { String::new() };
+        }
+        full[0].pinned = true;
+        full[1].hidden = true;
+        let t = std::time::Instant::now();
+        for _ in 0..10_000 {
+            std::hint::black_box(apply(items.clone(), &full));
+        }
+        let per = t.elapsed().as_secs_f64() * 1e6 / 10_000.0;
+        println!("apply, 60 extensions arranged: {per:.2} us/menu");
+        assert!(per < 500.0, "the arrangement must stay far below a frame ({per:.2} us)");
+    }
+
+    #[test]
     fn an_empty_preference_list_leaves_the_shells_menu_alone() {
         let items = vec![item("A", "a"), item("B", "b")];
         assert_eq!(labels(&apply(items, &[])), ["A", "B"]);
