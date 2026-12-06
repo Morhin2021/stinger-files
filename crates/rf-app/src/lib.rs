@@ -55,6 +55,7 @@ mod layouts;
 pub mod look;
 mod image_cache;
 mod installer;
+mod stinger;
 mod open_rules_page;
 mod ops;
 mod multi_rename;
@@ -1158,9 +1159,9 @@ pub fn main() {
             // Win+E for the default file manager while no dock takes it (issue 44: Windows' newer Win+E skips the registry)
             shell::keylayer::watch_main(cx);
         }
-        // updates from GitHub Releases (installed copies only)
-        installer::set_beta_updates(cx.global::<settings::Settings>().beta_updates);
-        installer::spawn_checks(cx, |cx| cx.refresh_windows());
+        // Stinger Files: the upstream project's releases are only *reported* (never installed; see `stinger`
+        // and `installer::STINGER_FORK`)
+        stinger::spawn_checks(cx, |cx| cx.refresh_windows());
         // HyperDownload's browser registration, when an older rustyfiles wrote it without an extension id this one knows
         if std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() && !bar_preview {
             let _ = std::thread::Builder::new().name("hd-host".into()).spawn(hyperdownload::refresh_host_if_stale);

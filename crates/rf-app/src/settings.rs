@@ -817,6 +817,11 @@ pub struct Settings {
     /// that IS a beta takes the next betas whatever this says (`installer::takes_betas`): whoever installed one by hand is in the
     /// beta program until a release arrives, which is newer than its betas.
     pub beta_updates: bool,
+    /// Stinger Files: how often the upstream project's releases are looked at (hours; 0 = never). One
+    /// unauthenticated GitHub request per run, off the UI thread. The fork never installs them (see `stinger`).
+    pub upstream_check_hours: u32,
+    /// Stinger Files: an upstream version the user asked not to be told about again ("Skip this version").
+    pub skip_upstream_version: String,
     /// The one-time "star it on GitHub" strip: first start (Unix ms), starts so far, and
     /// whether it was answered (starred or dismissed).
     pub first_start_ms: i64,
@@ -1455,6 +1460,8 @@ impl Default for Settings {
             notify_long_ops: true,
             auto_update: true,
             beta_updates: false,
+            upstream_check_hours: crate::stinger::DEFAULT_CHECK_HOURS,
+            skip_upstream_version: String::new(),
             first_start_ms: 0,
             starts: 0,
             star_asked: false,

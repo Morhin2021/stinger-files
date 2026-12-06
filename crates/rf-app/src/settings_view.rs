@@ -4487,54 +4487,52 @@ fn open_url(url: &'static str) {
     });
 }
 
+/// [`open_url`] for a URL built at run time (a release tag).
+fn open_url_string(url: String) {
+    std::thread::spawn(move || {
+        let _ = rf_win::shell::open(std::path::Path::new(&url));
+    });
+}
+
 /// Update status and the button that fits it (Settings → About).
 fn update_card(p: &Palette, s: &Settings) -> AnyElement {
-    use crate::installer::State;
-    let state = crate::installer::state();
+    use crate::stinger::State;
+    let state = crate::stinger::state();
     let text = match &state {
-        State::NotInstalled => t!("Bu kopya kurulum programıyla kurulmadı: güncellemeleri GitHub'dan indirin.").to_string(),
-        State::Idle => t!("Güncellemeler GitHub'dan gelir.").to_string(),
+        State::Idle => format!("{} {} · {}", t!("Kaynak sürüm"), crate::stinger::UPSTREAM_BASE, t!("Otomatik güncelleme kapalı: yalnızca bildirim.")),
         State::Checking => t!("Denetleniyor…").to_string(),
-        State::UpToDate => t!("rustyfiles güncel.").to_string(),
-        State::Available(v) => format!("{} {v}", t!("Yeni sürüm var:")),
-        // (the percent sign where the language puts it: issue 1114, "%85" in a language that writes "85%")
-        State::Downloading(v, pct) => format!("{} {v} · {}", t!("İndiriliyor:"), crate::i18n::pct(*pct as f32)),
-        State::Ready(v) => format!("{} {v}. {}", t!("İndirildi:"), t!("Yeniden başlatınca uygulanır.")),
+        State::UpToDate => t!("Kaynak proje güncel.").to_string(),
+        State::Available { latest, .. } => format!("{} {latest}", t!("Kaynak projede yeni sürüm var:")),
         State::Failed(e) => format!("{} {e}", t!("Denetlenemedi:")),
     };
-    let control = match state {
-        State::NotInstalled => button("upd-web", p, t!("Sürümler sayfası"), |_, _| open_url(RELEASES_URL)),
-        State::Ready(_) => button("upd-restart", p, t!("Yeniden başlat ve güncelle"), |_, _| {
-            std::thread::spawn(crate::installer::restart_to_update);
-        }),
-        // (found while "Download updates automatically" is off: downloaded only when asked). Looking again stays possible: a newer
-        // release may have come out since (discussion 675: the card kept offering 1.0.5 while 1.0.6 was out)
-        State::Available(_) => h_flex()
-            .gap_2()
-            .child(button("upd-again", p, t!("Yeniden denetle"), |window, cx| {
-                check_updates_now(cx);
-                window.refresh();
-            }))
-            .child(button("upd-download", p, t!("İndir"), |window, cx| {
-                download_update_now(cx);
-                window.refresh();
-            }))
-            .into_any_element(),
-        State::Checking | State::Downloading(..) => div().into_any_element(),
-        _ => button("upd-check", p, t!("Güncellemeleri denetle"), |window, cx| {
-            check_updates_now(cx);
+    let control = match &state {
+        // Stinger Files: notification only. Nothing is ever downloaded or installed; the release page is opened.
+        State::Available { latest, .. } => {
+            let open = latest.clone();
+            let skip = latest.clone();
+            h_flex()
+                .gap_2()
+                .child(button("upd-notes", p, t!("Sürüm notlarını aç"), move |_, _| open_url_string(crate::stinger::release_url(&open))))
+                .child(button("upd-skip", p, t!("Bu sürümü atla"), move |_, cx| {
+                    let v = skip.clone();
+                    settings::update(cx, |s| s.skip_upstream_version = v);
+                }))
+                .into_any_element()
+        }
+        State::Checking => div().into_any_element(),
+        _ => button("upd-check", p, t!("Yeniden denetle"), |window, cx| {
+            stinger_check_now(cx);
             window.refresh();
         }),
     };
     let _ = s;
-    let icon = match state {
-        State::Available(_) | State::Downloading(..) => L::Download,
-        State::Ready(_) => L::CircleCheck,
+    let icon = match &state {
+        State::Available { .. } => L::Download,
         _ => L::RefreshCw,
     };
-    // behind the row: a light sweeping while checking, a bar filling while downloading, full when done
+    // behind the row: a light sweeping while checking, a steady tint while a new upstream release waits
     let tint = p.accent;
-    let layer = match state {
+    let layer = match &state {
         // The sweep runs at the display's rate: drawn at the slow redraw's pace it stuttered at about 5 frames a second (user,
         // 2026-12-04). It asks for frames only while the card is on screen.
         State::Checking => Some(
@@ -4547,35 +4545,14 @@ fn update_card(p: &Palette, s: &Settings) -> AnyElement {
                 )
                 .into_any_element(),
         ),
-        State::Downloading(_, pct) => Some(
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left_0()
-                .w(relative(pct as f32 / 100.0))
-                .overflow_hidden()
-                .bg(tint.opacity(0.18))
-                .child(
-                    // a soft highlight running along the filled part, at the display's rate: it asks for frames only while the card
-                    // is on screen (a hidden or closed Settings window draws nothing)
-                    glow(tint, 0.2).w(px(120.)).with_animation(
-                        "upd-run",
-                        Animation::new(std::time::Duration::from_millis(1000)).repeat(),
-                        |el, t| el.left(relative(-0.2 + 1.2 * t)),
-                    ),
-                )
-                .into_any_element(),
-        ),
-        State::Ready(_) => Some(div().absolute().inset_0().bg(tint.opacity(0.14)).into_any_element()),
+        State::Available { .. } => Some(div().absolute().inset_0().bg(tint.opacity(0.10)).into_any_element()),
         _ => None,
     };
     shell(p)
         .relative()
         .overflow_hidden()
-        .when(matches!(state, State::Ready(_)), |d| d.border_color(tint.opacity(0.6)))
         .children(layer)
-        .child(card_body(p, icon, t!("Güncellemeler").into(), Some(text.into()), Some(control)))
+        .child(card_body(p, icon, t!("Stinger Files güncellemeleri").into(), Some(text.into()), Some(control)))
         .into_any_element()
 }
 
@@ -4587,26 +4564,15 @@ fn glow(c: Hsla, alpha: f32) -> Div {
     div().absolute().top_0().bottom_0().flex().child(half(0., alpha)).child(half(alpha, 0.))
 }
 
-/// "Check for updates": runs off the UI thread and redraws while it checks, and downloads what it finds only while "Download
-/// updates automatically" is on (off: the card offers a Download button, `installer::check`).
-pub(crate) fn check_updates_now(cx: &mut App) {
-    // (the beta switch as it is now: the check itself runs off this thread)
-    crate::installer::set_beta_updates(cx.global::<Settings>().beta_updates);
-    let download = cx.global::<Settings>().auto_update;
+/// Stinger Files' "Check now": looks at the upstream project's releases off the UI thread and redraws while it
+/// checks. It never downloads or installs anything (`crate::stinger`).
+pub(crate) fn stinger_check_now(cx: &mut App) {
+    let skip = cx.global::<Settings>().skip_upstream_version.clone();
     cx.spawn(async move |cx| {
-        let run = cx.background_executor().spawn(async move { crate::installer::check(download) });
-        crate::installer::redraw_while_busy(cx).await;
-        run.await;
-        cx.update(|cx| cx.refresh_windows());
-    })
-    .detach();
-}
-
-/// The card's Download button: the update the check found is downloaded now, off the UI thread.
-fn download_update_now(cx: &mut App) {
-    cx.spawn(async move |cx| {
-        let run = cx.background_executor().spawn(async { crate::installer::download_available() });
-        crate::installer::redraw_while_busy(cx).await;
+        let run = cx.background_executor().spawn(async move {
+            crate::stinger::check_blocking((!skip.is_empty()).then_some(skip));
+        });
+        crate::stinger::redraw_while_busy(cx).await;
         run.await;
         cx.update(|cx| cx.refresh_windows());
     })
@@ -4653,28 +4619,30 @@ fn about(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         card(
             p,
             L::FolderOpen,
-            "rustyfiles",
+            crate::stinger::NAME,
             Some(&version),
-            button("copy-ver", p, t!("Kopyala"), move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(format!("rustyfiles {ver}")))),
+            button("copy-ver", p, t!("Kopyala"), move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(format!("{} {ver}", crate::stinger::NAME)))),
         ),
         update_card(p, &s),
         card(
             p,
-            L::Download,
-            t!("Güncellemeleri kendiliğinden indir"),
-            Some(t!("Arka planda denetlenir ve indirilir; bir sonraki açılışta uygulanır.")),
-            sw("auto-upd", p, s.auto_update, |s, v| s.auto_update = v),
-        ),
-        card(
-            p,
-            L::Sparkles,
-            t!("Beta sürümlerini de al"),
-            Some(if crate::installer::is_beta(env!("CARGO_PKG_VERSION")) && !s.beta_updates {
-                t!("Bu kopya bir beta sürümüdür: anahtar kapalıyken de sonraki betaları alır, kararlı sürüm çıkınca ona geçer.")
-            } else {
-                t!("Yayınlanmadan önce denenen sürümler: yenilikler erken gelir, hatalar da olabilir. Kapalıyken yalnızca kararlı sürümler indirilir.")
-            }),
-            sw("beta-upd", p, s.beta_updates, |s, v| s.beta_updates = v),
+            L::RefreshCw,
+            t!("Denetim aralığı (saat)"),
+            Some(t!("Otomatik güncelleme kapalı: yalnızca bildirim.")),
+            dropdown(
+                "upd-interval",
+                p,
+                s.upstream_check_hours,
+                vec![
+                    (0u32, t!("Kapalı").to_string()),
+                    (6u32, "6".to_string()),
+                    (12u32, "12".to_string()),
+                    (24u32, "24".to_string()),
+                    (48u32, "48".to_string()),
+                    (168u32, "168".to_string()),
+                ],
+                |s, v| s.upstream_check_hours = v,
+            ),
         ),
         section(p, "GitHub"),
         link_row(p, "gh-star", L::Star, t!("GitHub'da yıldız ver"), Some(t!("rustyfiles işinize yarıyorsa başkalarının da bulmasına yardım eder.")), |_, _| open_url(REPO_URL)),

@@ -12,9 +12,9 @@ BEGIN
   BEGIN
     BLOCK "041F04B0"
     BEGIN
-      VALUE "FileDescription", "rustyfiles"
-      VALUE "CompanyName", "Gelen Medya"
-      VALUE "ProductName", "rustyfiles"
+      VALUE "FileDescription", "Stinger Files"
+      VALUE "CompanyName", "Stinger Files (fork of rustyfiles by Gelen Medya)"
+      VALUE "ProductName", "Stinger Files"
       VALUE "FileVersion", "0.1.0"
       VALUE "ProductVersion", "0.1.0"
       VALUE "OriginalFilename", "rustyfiles.exe"

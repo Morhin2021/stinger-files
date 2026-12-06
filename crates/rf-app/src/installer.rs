@@ -14,6 +14,11 @@ pub const REPO: &str = "https://github.com/gelenmedya/rustyfiles";
 /// AppUserModelID of the installed app (Velopack names shortcuts "velopack.<pack id>").
 pub const APP_ID: &str = "velopack.rustyfiles";
 
+/// Stinger Files: this fork **never** installs the upstream project's updates. With this on, Velopack is left
+/// with no source and no auto-apply, so an official `rustyfiles.exe` can never replace this build. Upstream
+/// releases are only *reported* (`crate::stinger`), and a merge is done by hand (see UPSTREAM.md).
+pub const STINGER_FORK: bool = true;
+
 /// Whether a process started with this first argument may apply a waiting update as it starts. Velopack does that before any code
 /// of ours runs, and it ends every running rustyfiles process to do it.
 ///
@@ -35,7 +40,7 @@ pub fn applies_update_at_start(first_arg: Option<&str>) -> bool {
 pub fn startup() {
     let first = std::env::args().nth(1);
     VelopackApp::build()
-        .set_auto_apply_on_startup(applies_update_at_start(first.as_deref()))
+        .set_auto_apply_on_startup(!STINGER_FORK && applies_update_at_start(first.as_deref()))
         .on_after_install_fast_callback(|_| {
             after_install_or_update();
             dialogs_on_by_default();
@@ -247,6 +252,10 @@ pub fn takes_betas(switch_on: bool, this_version: &str) -> bool {
 }
 
 fn manager() -> Option<UpdateManager> {
+    // Stinger Files: no Velopack source at all, so no official update is ever found, downloaded or applied.
+    if STINGER_FORK {
+        return None;
+    }
     let betas = takes_betas(BETAS.load(std::sync::atomic::Ordering::Relaxed), env!("CARGO_PKG_VERSION"));
     UpdateManager::new(GithubSource::new(REPO, None, betas), None, None).ok()
 }

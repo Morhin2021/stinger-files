@@ -15501,5 +15501,53 @@
   "key": "Bağımsız arşiv sayısı",
   "tr": "Bağımsız arşiv sayısı",
   "en": "Independent archives"
+ },
+ {
+  "id": "c1c4858d",
+  "key": "Stinger Files güncellemeleri",
+  "tr": "Stinger Files güncellemeleri",
+  "en": "Stinger Files updates"
+ },
+ {
+  "id": "bfd323e0",
+  "key": "Kaynak sürüm",
+  "tr": "Kaynak sürüm",
+  "en": "Upstream version"
+ },
+ {
+  "id": "6511cc02",
+  "key": "Kaynak proje güncel.",
+  "tr": "Kaynak proje güncel.",
+  "en": "The upstream project is up to date."
+ },
+ {
+  "id": "7b72f2a5",
+  "key": "Kaynak projede yeni sürüm var:",
+  "tr": "Kaynak projede yeni sürüm var:",
+  "en": "A newer upstream version is available:"
+ },
+ {
+  "id": "20fdbb58",
+  "key": "Sürüm notlarını aç",
+  "tr": "Sürüm notlarını aç",
+  "en": "Open release notes"
+ },
+ {
+  "id": "fa61bb29",
+  "key": "Bu sürümü atla",
+  "tr": "Bu sürümü atla",
+  "en": "Skip this version"
+ },
+ {
+  "id": "578dcaab",
+  "key": "Otomatik güncelleme kapalı: yalnızca bildirim.",
+  "tr": "Otomatik güncelleme kapalı: yalnızca bildirim.",
+  "en": "Automatic updates are off: notification only."
+ },
+ {
+  "id": "90a858c2",
+  "key": "Denetim aralığı (saat)",
+  "tr": "Denetim aralığı (saat)",
+  "en": "Check interval (hours)"
  }
 ]
