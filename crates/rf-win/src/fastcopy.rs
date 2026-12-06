@@ -83,6 +83,30 @@ impl Conflict {
     pub fn mismatched(&self) -> bool {
         self.src_dir != self.dst_dir
     }
+
+    /// The incoming item's modification time is later than the destination's.
+    pub fn src_is_newer(&self) -> bool {
+        matches!((self.src_time, self.dst_time), (Some(a), Some(b)) if a > b)
+    }
+
+    /// What an abstract answer means for this clash: "keep newer"/"keep older" are decided here once, from the
+    /// times, so the engine and the interface agree. A file against a folder never replaces (it would lose
+    /// data): it keeps both.
+    pub fn effective(&self, answer: Resolve) -> Resolve {
+        let r = match answer {
+            // the incoming one wins when it is newer, else the destination stays as it is
+            Resolve::KeepNewer => if self.src_is_newer() { Resolve::Replace } else { Resolve::Skip },
+            // the destination stays when it is newer, else the incoming one replaces it (equal times keep the destination)
+            Resolve::KeepOlder => if !self.mismatched() && self.dst_newer() { Resolve::Skip } else if self.mismatched() { Resolve::KeepBoth } else { Resolve::Replace },
+            other => other,
+        };
+        if r == Resolve::Replace && self.mismatched() { Resolve::KeepBoth } else { r }
+    }
+
+    /// The destination's modification time is later than the incoming item's (or equal).
+    fn dst_newer(&self) -> bool {
+        matches!((self.src_time, self.dst_time), (Some(a), Some(b)) if b >= a)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -90,6 +114,11 @@ pub enum Resolve {
     Replace,
     Skip,
     KeepBoth,
+    /// Replace where the incoming item is newer, skip the rest (decided by [`Conflict::effective`]).
+    KeepNewer,
+    /// Keep whichever version is older: the destination stays when it is newer, else the incoming
+    /// item replaces it (equal times keep the destination). Decided by [`Conflict::effective`].
+    KeepOlder,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -305,7 +334,8 @@ impl Plan {
     fn resolve(&mut self, answers: &[Resolve]) {
         let conflicts = std::mem::take(&mut self.conflicts);
         for ((c, mut job), r) in conflicts.into_iter().zip(answers.iter().copied()) {
-            let r = if r == Resolve::Replace && c.mismatched() { Resolve::KeepBoth } else { r };
+            // "keep newer"/"keep older" resolve to replace or skip here (the interface shows the same outcome)
+            let r = c.effective(r);
             match r {
                 Resolve::Skip => {}
                 Resolve::Replace => {
@@ -323,6 +353,8 @@ impl Plan {
                         self.undo.push((c.src.clone(), dst));
                     }
                 }
+                // already turned into replace or skip by `Conflict::effective` above
+                Resolve::KeepNewer | Resolve::KeepOlder => {}
             }
         }
     }
@@ -1676,6 +1708,67 @@ mod tests {
         std::fs::write(src.join("alt/başka.txt"), b"x").unwrap();
         assert!(!transfer(Transfer::Copy, &[src.clone()], &dst, Arc::new(t)).unwrap());
         assert!(!dst.join("kaynak/alt/başka.txt").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn keep_newer_and_older_decide_by_the_times() {
+        use std::time::{Duration, SystemTime};
+        let stamp = |s: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
+        let set = |p: &Path, t: SystemTime| std::fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+        let file = |size: u64, t: Option<SystemTime>| Conflict {
+            src: PathBuf::from(r"C:\a\f.txt"),
+            dst: PathBuf::from(r"C:\b\f.txt"),
+            src_dir: false,
+            dst_dir: false,
+            src_size: size,
+            dst_size: size,
+            src_time: t,
+            dst_time: t,
+        };
+        let (old, new) = (Some(stamp(1_000_000)), Some(stamp(2_000_000)));
+        // where the incoming one is newer
+        let mut c = file(1, None);
+        c.src_time = new;
+        c.dst_time = old;
+        assert!(c.src_is_newer());
+        assert_eq!(c.effective(Resolve::KeepNewer), Resolve::Replace);
+        assert_eq!(c.effective(Resolve::KeepOlder), Resolve::Replace, "the destination is older, so the incoming replaces it");
+        // where the destination is newer
+        c.src_time = old;
+        c.dst_time = new;
+        assert_eq!(c.effective(Resolve::KeepNewer), Resolve::Skip, "the older incoming is skipped");
+        assert_eq!(c.effective(Resolve::KeepOlder), Resolve::Skip, "the destination stays (it is newer)");
+        // equal times: the destination is kept
+        c.src_time = new;
+        c.dst_time = new;
+        assert_eq!(c.effective(Resolve::KeepNewer), Resolve::Skip);
+        assert_eq!(c.effective(Resolve::KeepOlder), Resolve::Skip);
+        // a file against a folder never replaces, whatever the times
+        let mut mism = file(1, None);
+        mism.dst_dir = true;
+        mism.src_time = new;
+        mism.dst_time = old;
+        assert_eq!(mism.effective(Resolve::KeepNewer), Resolve::KeepBoth);
+        assert_eq!(mism.effective(Resolve::KeepOlder), Resolve::KeepBoth);
+        assert_eq!(mism.effective(Resolve::Replace), Resolve::KeepBoth);
+
+        // and through the real engine: only the newer incoming file replaces
+        let base = base("keepnewer");
+        let (src, dst) = (base.join("kaynak"), base.join("hedef"));
+        std::fs::create_dir_all(src.join("alt")).unwrap();
+        std::fs::create_dir_all(dst.join("kaynak/alt")).unwrap();
+        std::fs::write(src.join("alt/bu-yeni.txt"), b"gelen yeni").unwrap();
+        std::fs::write(dst.join("kaynak/alt/bu-yeni.txt"), b"hedef eski").unwrap();
+        set(&src.join("alt/bu-yeni.txt"), stamp(2_000_000_000));
+        set(&dst.join("kaynak/alt/bu-yeni.txt"), stamp(1_000_000_000));
+        std::fs::write(src.join("alt/bu-eski.txt"), b"gelen eski").unwrap();
+        std::fs::write(dst.join("kaynak/alt/bu-eski.txt"), b"hedef yeni").unwrap();
+        set(&src.join("alt/bu-eski.txt"), stamp(1_000_000_000));
+        set(&dst.join("kaynak/alt/bu-eski.txt"), stamp(2_000_000_000));
+        transfer(Transfer::Copy, &[src.clone()], &dst, Arc::new(answering(Resolve::KeepNewer))).unwrap();
+        assert_eq!(std::fs::read(dst.join("kaynak/alt/bu-yeni.txt")).unwrap(), b"gelen yeni");
+        assert_eq!(std::fs::read(dst.join("kaynak/alt/bu-eski.txt")).unwrap(), b"hedef yeni");
         let _ = std::fs::remove_dir_all(&base);
     }
 

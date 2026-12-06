@@ -15549,5 +15549,71 @@
   "key": "Denetim aralığı (saat)",
   "tr": "Denetim aralığı (saat)",
   "en": "Check interval (hours)"
+ },
+ {
+  "id": "4f63178c",
+  "key": "Aynı",
+  "tr": "Aynı",
+  "en": "Same"
+ },
+ {
+  "id": "27f2b392",
+  "key": "Farklı",
+  "tr": "Farklı",
+  "en": "Different"
+ },
+ {
+  "id": "11768a86",
+  "key": "Karşılaştır",
+  "tr": "Karşılaştır",
+  "en": "Compare"
+ },
+ {
+  "id": "4122d670",
+  "key": "Yeni olanı tut",
+  "tr": "Yeni olanı tut",
+  "en": "Keep the newer one"
+ },
+ {
+  "id": "353094c9",
+  "key": "Eski olanı tut",
+  "tr": "Eski olanı tut",
+  "en": "Keep the older one"
+ },
+ {
+  "id": "16d7e6f3",
+  "key": "Yalnızca daha eskileri al",
+  "tr": "Yalnızca daha eskileri al",
+  "en": "Take only older ones"
+ },
+ {
+  "id": "6bd616a6",
+  "key": "Tümüne uygula…",
+  "tr": "Tümüne uygula…",
+  "en": "Apply to all…"
+ },
+ {
+  "id": "b024d625",
+  "key": "Gelen daha yeniyse onunla değiştirilir, değilse hedef kalır",
+  "tr": "Gelen daha yeniyse onunla değiştirilir, değilse hedef kalır",
+  "en": "Replaced only if the incoming copy is newer; otherwise the destination stays"
+ },
+ {
+  "id": "41807aff",
+  "key": "Hedef daha yeniyse o kalır, değilse gelen ile değiştirilir",
+  "tr": "Hedef daha yeniyse o kalır, değilse gelen ile değiştirilir",
+  "en": "The destination stays if it is newer; otherwise the incoming copy replaces it"
+ },
+ {
+  "id": "91c17454",
+  "key": "Gelen daha yeni olanlar değiştirilir, diğerleri atlanır",
+  "tr": "Gelen daha yeni olanlar değiştirilir, diğerleri atlanır",
+  "en": "The newer incoming copies replace; the rest are skipped"
+ },
+ {
+  "id": "f1bf2f60",
+  "key": "Hedefteki daha yeni olanlar kalır, diğerleri değiştirilir",
+  "tr": "Hedefteki daha yeni olanlar kalır, diğerleri değiştirilir",
+  "en": "The newer destination files stay; the rest are replaced"
  }
 ]
