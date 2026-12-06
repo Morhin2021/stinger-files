@@ -187,14 +187,21 @@ pub fn get_files(owner: HWND) -> anyhow::Result<Option<(Vec<PathBuf>, Transfer)>
     unsafe {
         let h = GetClipboardData(CF_HDROP.0 as u32)?;
         let hdrop = HDROP(h.0);
-        let n = DragQueryFileW(hdrop, u32::MAX, None);
-        let mut out = Vec::with_capacity(n as usize);
-        for i in 0..n {
-            let len = DragQueryFileW(hdrop, i, None) as usize;
-            let mut buf = vec![0u16; len + 1];
-            DragQueryFileW(hdrop, i, Some(&mut buf));
-            out.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
-        }
+        let out = match crate::dnd::hdrop_paths(hdrop) {
+            Some(paths) => paths,
+            None => {
+                // an ANSI list or an unreadable block: let Windows convert it (one call per item)
+                let n = DragQueryFileW(hdrop, u32::MAX, None);
+                let mut out = Vec::with_capacity(n as usize);
+                for i in 0..n {
+                    let len = DragQueryFileW(hdrop, i, None) as usize;
+                    let mut buf = vec![0u16; len + 1];
+                    DragQueryFileW(hdrop, i, Some(&mut buf));
+                    out.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+                }
+                out
+            }
+        };
         let fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
         let mut kind = Transfer::Copy;
         if let Ok(he) = GetClipboardData(fmt) {

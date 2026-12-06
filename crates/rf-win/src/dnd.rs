@@ -10,7 +10,7 @@ use windows::core::{BOOL, PCWSTR};
 use windows::Win32::System::Com::{
     CoTaskMemFree, DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IEnumFORMATETC, IEnumSTATDATA, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GLOBAL_ALLOC_FLAGS, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GLOBAL_ALLOC_FLAGS, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, OleDuplicateData};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible, SW_HIDE, ShowWindow};
@@ -179,6 +179,60 @@ fn hdrop_object(items: &[PathBuf]) -> anyhow::Result<IDataObject> {
         h
     };
     Ok(HdropObject { hdrop }.into())
+}
+
+/// Every path of a `CF_HDROP` list, in one pass over its `DROPFILES` block.
+///
+/// `DragQueryFileW` walks the list from the beginning for every index, so reading N items costs
+/// O(N²) inside Windows: a drag of 256,000 folders took 17 minutes that way, while one pass takes
+/// milliseconds. This is the reader for our own drops and for the clipboard. `None` means the block
+/// is not one we can read here (an ANSI list, a medium that does not lock): callers then fall back
+/// to [`DragQueryFileW`](windows::Win32::UI::Shell::DragQueryFileW), which converts as Windows does.
+///
+/// # Safety
+/// `hdrop` must come from a `CF_HDROP` medium (or a clipboard handle of that format) that is still alive.
+pub unsafe fn hdrop_paths(hdrop: windows::Win32::UI::Shell::HDROP) -> Option<Vec<PathBuf>> {
+    let h = HGLOBAL(hdrop.0);
+    let size = GlobalSize(h);
+    let header_len = std::mem::size_of::<DROPFILES>();
+    if size < header_len as usize {
+        return None;
+    }
+    let base = GlobalLock(h) as *const u8;
+    if base.is_null() {
+        return None;
+    }
+    let out = (|| {
+        let header = std::ptr::read_unaligned(base as *const DROPFILES);
+        if !header.fWide.as_bool() {
+            return None;
+        }
+        let start = header.pFiles as usize;
+        if start >= size as usize {
+            return None;
+        }
+        let body = base.add(start);
+        let units = (size as usize - start) / 2;
+        if (body as usize) % std::mem::align_of::<u16>() != 0 {
+            return None;
+        }
+        // the block is NUL-separated, double-NUL-terminated
+        let units = std::slice::from_raw_parts(body as *const u16, units);
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < units.len() {
+            let len = units[at..].iter().position(|&c| c == 0)?;
+            if len == 0 {
+                return Some(out);
+            }
+            out.push(PathBuf::from(String::from_utf16_lossy(&units[at..at + len])));
+            at += len + 1;
+        }
+        // no double NUL: the block is truncated, let Windows have its say
+        None
+    })();
+    let _ = GlobalUnlock(h);
+    out
 }
 
 /// Runs a modal OLE drag on the calling thread (must be the drag thread, see `sta::run_drag`).
@@ -480,8 +534,13 @@ pub fn is_invalid_drop_as(sources: &[PathBuf], dest_dir: &Path, kind: Transfer) 
 mod tests {
     use super::*;
 
+    /// The verdict cache and `DRAGGING`/`DRAGS` are process-wide; the tests that touch them take
+    /// this lock so they do not run over each other.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
     #[test]
     fn transfer_rules() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let src = vec![PathBuf::from(r"C:\a\x.txt")];
         assert_eq!(default_transfer(&src, Path::new(r"C:\b"), false, false), Transfer::Move);
         assert_eq!(default_transfer(&src, Path::new(r"D:\b"), false, false), Transfer::Copy);
@@ -504,6 +563,7 @@ mod tests {
 
     #[test]
     fn a_verdict_is_reused_while_our_own_drag_stays_on_one_target() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         // (the answer is only remembered while a drag of ours runs; the same target and size give the first answer back)
         DRAGGING.store(true, Ordering::SeqCst);
         let a = vec![PathBuf::from(r"C:\a\x.txt"), PathBuf::from(r"C:\a\sub")];
@@ -513,6 +573,25 @@ mod tests {
         assert!(is_invalid_drop(&a, Path::new(r"C:\a")));
         assert!(is_invalid_drop(&a, Path::new(r"C:\a\sub")));
         DRAGGING.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn the_verdict_cache_is_keyed_to_the_drag_number() {
+        // SF-007: the remembered answer belongs to one drag. The next drag gets a new number, so a
+        // verdict left from the last one is never handed back (a drag from another program, or a new
+        // selection, must be judged afresh).
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        DRAGGING.store(true, Ordering::SeqCst);
+        let a = vec![PathBuf::from(r"C:\a\x.txt")];
+        assert!(is_invalid_drop_as(&a, Path::new(r"C:\a"), Transfer::Move), "a drop onto the item's own folder is invalid");
+        let drag = DRAGS.load(Ordering::SeqCst);
+        // the next drag:
+        DRAGS.store(drag + 1, Ordering::SeqCst);
+        // poison the cache with a wrong answer for the *previous* drag number
+        *DROP_VERDICT.lock().unwrap() = Some(DropVerdict { drag, len: 1, dest: PathBuf::from(r"C:\a"), kind: Transfer::Move, invalid: false });
+        assert!(is_invalid_drop_as(&a, Path::new(r"C:\a"), Transfer::Move), "the new drag computes afresh, not from the old number");
+        DRAGGING.store(false, Ordering::SeqCst);
+        *DROP_VERDICT.lock().unwrap() = None;
     }
 
     #[test]
@@ -532,8 +611,44 @@ mod tests {
                 let len = DragQueryFileW(h, i as u32, Some(&mut buf)) as usize;
                 assert_eq!(Path::new(&String::from_utf16_lossy(&buf[..len])), p.as_path());
             }
+            assert_eq!(super::hdrop_paths(h).as_deref(), Some(items.as_slice()), "one pass over the block reads the same list");
         }
         drop(m);
+    }
+
+    #[test]
+    fn the_one_pass_reader_handles_unicode_empty_and_broken_lists() {
+        use windows::Win32::UI::Shell::HDROP;
+        crate::shell::ensure_com();
+        let dir = std::env::temp_dir();
+        let items = vec![dir.join("Şişli-東京.txt"), dir.join("a b c.txt"), dir.join("plain.txt")];
+        let m = unsafe { hdrop_object(&items).unwrap().GetData(&hdrop_format()) }.unwrap();
+        unsafe {
+            assert_eq!(super::hdrop_paths(HDROP(m.u.hGlobal.0)).as_deref(), Some(items.as_slice()));
+        }
+        drop(m);
+
+        // an empty selection is an empty list, not a failure
+        let m = unsafe { hdrop_object(&[]).unwrap().GetData(&hdrop_format()) }.unwrap();
+        unsafe {
+            assert_eq!(super::hdrop_paths(HDROP(m.u.hGlobal.0)).as_deref(), Some(&[][..]));
+        }
+        drop(m);
+
+        // a block that is not a wide file list is refused, so the caller falls back to Windows instead of guessing
+        let header = DROPFILES { pFiles: 9999, pt: POINT::default(), fNC: false.into(), fWide: true.into() };
+        let block = unsafe { std::slice::from_raw_parts(&header as *const _ as *const u8, std::mem::size_of::<DROPFILES>()) };
+        let h = unsafe {
+            let h = GlobalAlloc(GMEM_MOVEABLE, block.len()).unwrap();
+            let dst = GlobalLock(h) as *mut u8;
+            std::ptr::copy_nonoverlapping(block.as_ptr(), dst, block.len());
+            let _ = GlobalUnlock(h);
+            h
+        };
+        unsafe {
+            assert_eq!(super::hdrop_paths(HDROP(h.0)), None);
+            let _ = windows::Win32::Foundation::GlobalFree(Some(h));
+        }
     }
 
 
