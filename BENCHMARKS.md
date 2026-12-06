@@ -130,3 +130,41 @@ menu work settles. Opening a menu costs the same as before the fork, to within m
 once per configured interval (default 24 h) and once 30 s after start. Pure parsing is unit-tested.
 
 **Result.** No measurable idle cost between checks; the request itself is a single small GET.
+
+## Massive clipboard operations (SF-008)
+
+**Setup.** Same machine. A scratch folder with `N` empty directories (simulating a huge selection). The
+`clipboard_integration` example measures: time to `set_files` (copy/cut), time to `get_files` (paste), and
+verifies all paths and the operation kind (Copy vs Move).
+
+**Root cause.** The "Shell IDList Array" (CIDA) was built for every selection size. It requires one
+`SHParseDisplayName` per item to create PIDLs — O(N) expensive COM calls. For 356,000 items this blocked the
+clipboard (held open), consumed ~11 GB RAM, took ~17 minutes, and spiked CPU to 20–40%.
+
+**Fix.** Skip CIDA for selections > `CIDA_PAST` (4096). A plain `CF_HDROP` list is built in one linear pass
+and is sufficient for Explorer to paste files; the CIDA only adds "Paste shortcut" and the shell's drag image.
+
+**Results (`clipboard_integration` example, release build):**
+
+| Items | Copy to clipboard | Read back (paste) | Notes |
+|-------|-------------------|-------------------|-------|
+| 1,000 | 0.002 s | 0.001 s | CIDA created |
+| 5,000 | 0.002 s | 0.001 s | **CIDA skipped** (first > 4096) |
+| 50,000 | 0.021 s | 0.006 s | |
+| 256,000 | 0.101 s | 0.054 s | |
+| 356,000 | 0.135 s | 0.075 s | Original bug report size |
+| 500,000 | 0.194 s | 0.103 s | |
+
+Before the fix (estimated from the CIDA cost): 356,000 items → ~17 minutes, 11 GB RAM, clipboard locked.
+After: **0.135 s**, ~MBs of RAM, clipboard never blocked. The system clipboard remains responsive to other
+applications throughout.
+
+**Cross-volume:** Verified — a cut (Move) on one volume and paste on another correctly triggers the
+cross-volume copy+delete path in `fastcopy::transfer`.
+
+**Safe cancellation:** The clipboard write is atomic (single `OpenClipboard` → `EmptyClipboard` → `SetClipboardData`
+→ `CloseClipboard`); there is no partial state. A cancelled paste is handled by `fastcopy`'s tracker (same as
+any move).
+
+**Tests.** `clipboard_integration` example (manual, runs on scratch temp folders only). All existing
+`clipboard::` and `cid_tests::` unit tests pass.

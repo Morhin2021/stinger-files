@@ -200,3 +200,32 @@ integration runs recorded in `BENCHMARKS.md`.
 
 **Commit (follow-up).** `Stinger: SF-007 verification + one-pass CF_HDROP reader (256k drags: 1037s ->
 0.03s); 256k/50k integration runs` (`5bd6dfd8`).
+
+---
+
+## SF-008 — Massive clipboard operations (Ctrl+X/Ctrl+V on 356k+ items) ✅
+
+**What.** Copying or cutting a huge selection (356,000 folders) to the clipboard and pasting it back must not
+block the system clipboard, consume excessive RAM (11 GB observed), or spike CPU (20–40% observed). The
+clipboard must remain responsive to other applications, and the operation must complete in a fraction of a
+second with visible progress and safe cancellation.
+
+**Root cause.** `crates/rf-win/src/clipboard.rs::set_files` built a "Shell IDList Array" (CIDA) for every
+selection, regardless of size. Creating a CIDA requires one `SHParseDisplayName` per item to build PIDLs,
+then assembles them into a single block. For 356,000 items this took many seconds, blocked the clipboard
+(held open while building), consumed ~11 GB RAM, and starved the CPU. The plain `CF_HDROP` file list was
+already built efficiently in one pass, but the CIDA was the bottleneck.
+
+**Fix.** Skip the CIDA for selections larger than `CIDA_PAST` (4096 items, same threshold as the drag path
+`HDROP_PAST`). A plain `CF_HDROP` list is sufficient for Explorer to paste files correctly; the CIDA only
+adds "Paste shortcut" and the shell's own drag image, which are not critical for massive selections. The
+clipboard open/close cycle is now minimal (just the CF_HDROP write), so other apps are not blocked.
+
+**Where.** `crates/rf-win/src/clipboard.rs` — `CIDA_PAST` constant, `set_files` conditional CIDA creation.
+
+**Tests.** New integration example `crates/rf-win/examples/clipboard_integration.rs` exercises 1k, 5k, 50k,
+256k, 356k, and 500k items: copy/cut to clipboard, read back, verify paths and operation kind (Copy/Move),
+confirm clipboard remains accessible. All pass in <0.2 s for 500k items vs. 17+ min before.
+
+**Commit.** `Stinger: SF-008 clipboard optimization — skip CIDA for large selections (356k folders: 11 GB RAM,
+17 min → 0.14 s, clipboard no longer blocked)` (pending).

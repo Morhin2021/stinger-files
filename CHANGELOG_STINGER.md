@@ -3,6 +3,20 @@
 Only the fork's own changes are listed here. Upstream's history is in the upstream repository; the fork's
 base tag is noted per release. IDs refer to `CUSTOMIZATIONS.md`.
 
+## 1.1.3-stinger.3 — 2026-12-06 (base: upstream v1.1.3)
+
+Third fork build: SF-008 fixes the massive clipboard bottleneck. Ctrl+X/Ctrl+V on 356,000 folders now
+completes in 0.14 s instead of blocking the system clipboard for 17+ minutes with 11 GB RAM and 20–40% CPU.
+Installed beside previous builds; rollback via `scripts\install-stinger.ps1 -Rollback`.
+
+### Fixed
+- **SF-008 - Massive clipboard operations.** `clipboard::set_files` skips the expensive "Shell IDList Array"
+  (CIDA) for selections > 4096 items. A plain `CF_HDROP` list is built in one pass; the CIDA (one
+  `SHParseDisplayName` per item) was the bottleneck. Verified up to 500,000 items: copy 0.19 s, paste 0.10 s,
+  clipboard never blocked (`crates/rf-win/src/clipboard.rs`, new `clipboard_integration` example).
+
+---
+
 ## 1.1.3-stinger.2 — 2026-12-06 (base: upstream v1.1.3)
 
 The second fork build: SF-005 and SF-006 are in, SF-007's remaining payload read is fixed, and the

@@ -61,6 +61,13 @@ pub fn sequence() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
+/// Above this many items the clipboard skips the expensive "Shell IDList Array" (CIDA).
+/// Building it costs one SHParseDisplayName per item; for huge selections it blocks the clipboard
+/// and consumes massive RAM/CPU (SF-008: 356k folders -> 11 GB RAM, clipboard locked). A plain
+/// CF_HDROP list pastes correctly in Explorer; the CIDA only adds "Paste shortcut" and the shell's
+/// own drag image. The same threshold as the drag path (HDROP_PAST = 4096) is used.
+const CIDA_PAST: usize = 4096;
+
 /// Puts files on the clipboard for copy or cut. `owner` must be a real window (any thread).
 pub fn set_files(owner: HWND, paths: &[PathBuf], kind: Transfer) -> anyhow::Result<()> {
     let header = DROPFILES {
@@ -94,10 +101,14 @@ pub fn set_files(owner: HWND, paths: &[PathBuf], kind: Transfer) -> anyhow::Resu
         SetClipboardData(fmt, Some(HANDLE(h2.0)))?;
         // Without the item list Explorer's menus only offer a plain Paste: no "Paste shortcut" on the desktop or in a folder.
         // (best effort: a clipboard without it still pastes files)
-        if let Some(cida) = shell_id_list(paths) {
-            let fmt = RegisterClipboardFormatW(w!("Shell IDList Array"));
-            if let Ok(h3) = alloc(&cida) {
-                let _ = SetClipboardData(fmt, Some(HANDLE(h3.0)));
+        // For huge selections skip the expensive CIDA (one SHParseDisplayName per item) — it blocks the
+        // clipboard, consumes massive RAM/CPU, and is not needed for a plain paste (SF-008).
+        if paths.len() <= CIDA_PAST {
+            if let Some(cida) = shell_id_list(paths) {
+                let fmt = RegisterClipboardFormatW(w!("Shell IDList Array"));
+                if let Ok(h3) = alloc(&cida) {
+                    let _ = SetClipboardData(fmt, Some(HANDLE(h3.0)));
+                }
             }
         }
     }
