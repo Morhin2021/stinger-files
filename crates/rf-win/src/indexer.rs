@@ -141,7 +141,11 @@ fn release(slot: &Slot) {
 /// How long nobody has touched the keyboard or mouse before a walk that can wait starts: a walk reads the whole drive (minutes and
 /// audible on a hard drive, a burst on every core on an SSD). WHY (Discord, 2026-11-23: fans at full speed for days on an older PC
 /// with hard drives, gone once rustyfiles was uninstalled).
-const IDLE_BEFORE_WALK: Duration = Duration::from_secs(60);
+///
+/// Tests and benchmarks set it short with `RUSTYFILES_INDEX_IDLE_SECS` (see the SF-008 measurement).
+fn idle_before_walk() -> Duration {
+    std::env::var("RUSTYFILES_INDEX_IDLE_SECS").ok().and_then(|v| v.trim().parse().ok()).map_or(Duration::from_secs(60), Duration::from_secs)
+}
 
 /// How often a network root (SMB) is walked again whole: its change reports cannot be counted on
 /// (a watcher on a share may report nothing at all), so this is what keeps its index honest.
@@ -166,7 +170,8 @@ fn wait_until_idle(root: &Path, cancel: &AtomicBool) -> bool {
     }
     let mut said = false;
     while !cancel.load(Ordering::Relaxed) {
-        if idle_for() >= IDLE_BEFORE_WALK {
+        // (a transfer or a delete is running in the app: the disk and the CPU are the user's, the walk waits — SF-008)
+        if idle_for() >= idle_before_walk() && !crate::activity::is_busy() {
             return true;
         }
         if !said {
@@ -310,8 +315,9 @@ fn run(slot: Arc<Slot>, cancel: Arc<AtomicBool>) {
         None => {}
     }
     // a walk again (the saved index stays searchable meanwhile) or any walk of a hard drive: once the PC is idle. Only an SSD's first
-    // walk starts at once: until it is done there is nothing to search.
-    if (loaded || slot.spinning) && !wait_until_idle(&slot.root, &cancel) {
+    // walk starts at once: until it is done there is nothing to search. A transfer under way is not that moment either (SF-008).
+    let urgent = !loaded && slot.spinning && !crate::activity::is_busy();
+    if !urgent && !wait_until_idle(&slot.root, &cancel) {
         return;
     }
     let fresh = Index::build(&slot.root, &cancel);

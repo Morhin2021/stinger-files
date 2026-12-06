@@ -4,6 +4,7 @@
 
 pub mod accent;
 pub mod activate;
+pub mod activity;
 pub mod appvolume;
 pub mod apppkg;
 pub mod apps;

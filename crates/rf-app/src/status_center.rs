@@ -1068,6 +1068,8 @@ fn transfer_inner(
     let marker = mark.clone();
     let listed = sources.clone();
     let id = start_with_id(cx, title, move |t| {
+        // (the name index waits while this runs: SF-008)
+        let _busy = rf_win::activity::begin();
         let _arriving = Arriving::bringing(&dest, &sources);
         noted.note(kind, &sources, &dest);
         t.set_verify(verify);
@@ -1262,6 +1264,7 @@ pub fn resume_job(cx: &mut App, job: rf_win::fastcopy::Interrupted) {
     let (reread, noted) = reread_after();
     let on_done: OnDone = Box::new(move |_, cx: &mut App| reread(cx));
     start_with(cx, title, move |t| {
+        let _busy = rf_win::activity::begin();
         noted.note(job.kind, &job.sources, &job.dest);
         t.limit.store(limit, Ordering::Relaxed);
         rf_win::fastcopy::resume(&job.journal, t)
@@ -1583,7 +1586,10 @@ fn is_shell_name(p: &std::path::Path) -> bool {
 /// Items of a shell folder (a phone's) deleted for good by Windows' engine (the device has no recycle bin), then `after`.
 pub fn delete_in_shell(cx: &mut App, paths: Vec<std::path::PathBuf>, after: impl FnOnce(&mut App) + 'static) {
     let title = format!("{} {}", t!("Kalıcı olarak siliniyor:"), named(&paths));
-    start_with_id(cx, title, move |t| fileops::delete_tracked(&paths, true, t), Some(Box::new(move |_, cx| after(cx))));
+    start_with_id(cx, title, move |t| {
+        let _busy = rf_win::activity::begin();
+        fileops::delete_tracked(&paths, true, t)
+    }, Some(Box::new(move |_, cx| after(cx))));
 }
 
 pub fn delete(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool) {
@@ -1636,6 +1642,8 @@ pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, 
         }
     });
     let id = start_with_id(cx, title, move |t| {
+        // (the name index waits while this runs: SF-008)
+        let _busy = rf_win::activity::begin();
         noted.note_delete(&paths);
         // the preview pane lets go of a file it shows from these first (issue 1134, see `release_paths`)
         rf_win::preview_host::release_paths(&paths, std::time::Duration::from_secs(2));

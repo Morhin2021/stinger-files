@@ -549,6 +549,14 @@ fn walk<'s>(sc: &rayon::Scope<'s>, b: &'s Build<'s>, dir: PathBuf, id: u32) {
     if b.cancel.load(Ordering::Relaxed) {
         return;
     }
+    // A transfer under way has the disk and the CPU: the walk waits here at every folder until it is over (SF-008: the index used
+    // to go on at full speed during a 256,000-item copy and was most of the 9,955 MB the app was seen to hold).
+    while crate::activity::is_busy() {
+        if b.cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     let Listing { names, lens, flags, ids: file_ids } = list(&dir);
     if lens.is_empty() {
         return;
@@ -603,6 +611,11 @@ fn pool(spinning: bool) -> rayon::ThreadPool {
 /// Walks of disks with a seek penalty go one at a time: two spinning disks walked at once are twice the noise, and two volumes of one
 /// disk would make its head jump between them.
 static SPINNING_WALK: Mutex<()> = Mutex::new(());
+
+/// One index is built at a time, whatever the number of drives. WHY (SF-008): every local drive's first walk started at once, so eight
+/// drives were walked by eight pools of threads and eight half-built indexes were held together — the app reached 6.4 GB in 40 seconds
+/// and 13 cores' worth of CPU; walking one drive after another keeps the memory of one build.
+static ONE_BUILD: Mutex<()> = Mutex::new(());
 
 impl Index {
     pub fn root(&self) -> &Path {
@@ -666,6 +679,11 @@ impl Index {
         let _one_at_a_time = spinning.then(|| SPINNING_WALK.lock().unwrap_or_else(|e| e.into_inner()));
         if spinning {
             log::info!("index: {} is a spinning disk: walked by one thread at background priority", root.display());
+        }
+        // (held across the walk: the drives are walked one after another, see [`ONE_BUILD`])
+        let _build_one_at_a_time = ONE_BUILD.lock().unwrap_or_else(|e| e.into_inner());
+        if cancel.load(Ordering::Relaxed) {
+            return Index::empty(root.to_path_buf());
         }
         pool(spinning).scope(|sc| walk(sc, &b, root.to_path_buf(), 0));
         let total = next.load(Ordering::Relaxed) as usize;
