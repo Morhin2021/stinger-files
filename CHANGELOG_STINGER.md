@@ -3,6 +3,20 @@
 Only the fork's own changes are listed here. Upstream's history is in the upstream repository; the fork's
 base tag is noted per release. IDs refer to `CUSTOMIZATIONS.md`.
 
+## 1.1.3-stinger.2 — 2026-12-06 (base: upstream v1.1.3)
+
+The second fork build: SF-005 and SF-006 are in, SF-007's remaining payload read is fixed, and the
+256,000-item drag/copy/move/cancel run passes. It was installed beside the first build, which stays as the
+rollback (`scripts\install-stinger.ps1 -Rollback`).
+
+### Added
+- **SF-005** the Windows 11-style conflict manager and **SF-006** shell extensions in Settings (see below).
+
+### Fixed
+- **SF-007 follow-up** reading a large drop list in one pass: 256,000 paths **1037 s → 0.03 s**.
+
+---
+
 ## 1.1.3-stinger.1 — 2026-12-06 (base: upstream v1.1.3)
 
 First local fork build. Cloned from upstream, branched at tag `v1.1.3`, and the fork's own changes applied
