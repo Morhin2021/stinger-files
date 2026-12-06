@@ -5,6 +5,9 @@
 //! `IDropTargetHelper::DragEnter` with a data object that carries a picture, and is then destroyed: once as the switcher was
 //! (nothing more said to the helper), once after `DragLeave`. Each time the visible `SysDragImage` windows of this process are
 //! counted. Run: `cargo run -p rf-win --example dragimage_probe -- <x> <y>` (where the picture shows for a moment).
+//!
+//! `--huge N` uses the payload a large selection gets (`HdropObject` + DragImageBits) instead of the shell item list, so the
+//! picture actually shown for the mass-drag path is checked (SF-007: "served: YES" alone says nothing).
 
 use std::path::PathBuf;
 
@@ -74,8 +77,10 @@ unsafe fn square() -> HBITMAP {
 }
 
 fn main() -> anyhow::Result<()> {
-    let args: Vec<i32> = std::env::args().skip(1).filter_map(|a| a.parse().ok()).collect();
-    let (x, y) = (args.first().copied().unwrap_or(200), args.get(1).copied().unwrap_or(200));
+    let all: Vec<String> = std::env::args().skip(1).collect();
+    let numeric: Vec<i32> = all.iter().filter_map(|a| a.parse().ok()).collect();
+    let (x, y) = (numeric.first().copied().unwrap_or(200), numeric.get(1).copied().unwrap_or(200));
+    let huge: Option<usize> = all.iter().position(|a| a == "--huge").and_then(|i| all.get(i + 1)).and_then(|n| n.parse().ok());
     let dir = std::env::temp_dir().join(format!("rf-dragimage-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     let file: PathBuf = dir.join("a.txt");
@@ -92,14 +97,33 @@ fn main() -> anyhow::Result<()> {
         };
         for leave_first in [false, true] {
             // (a new data object and helper pair each round, as each drag has)
-            let data = rf_win::dnd::data_object(std::slice::from_ref(&file))?;
-            let source: IDragSourceHelper = CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER)?;
-            let image = SHDRAGIMAGE { sizeDragImage: SIZE { cx: 48, cy: 48 }, ptOffset: POINT { x: 24, y: 24 }, hbmpDragImage: square(), crColorKey: COLORREF(0xFFFF_FFFF) };
-            source.InitializeFromBitmap(&image, &data)?;
+            let (data, own_image) = match huge {
+                Some(n) => {
+                    let items: Vec<PathBuf> = (0..n).map(|i| dir.join(format!("f{i:06}.txt"))).collect();
+                    let data = rf_win::dnd::data_object(&items)?;
+                    rf_win::dnd::set_drag_image(&data, n);
+                    (data, true)
+                }
+                None => (rf_win::dnd::data_object(std::slice::from_ref(&file))?, false),
+            };
+            if !own_image {
+                let source: IDragSourceHelper = CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER)?;
+                let image = SHDRAGIMAGE { sizeDragImage: SIZE { cx: 48, cy: 48 }, ptOffset: POINT { x: 24, y: 24 }, hbmpDragImage: square(), crColorKey: COLORREF(0xFFFF_FFFF) };
+                source.InitializeFromBitmap(&image, &data)?;
+            }
             let helper: IDropTargetHelper = CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER)?;
+            if own_image {
+                use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+                use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+                let want = unsafe { RegisterClipboardFormatW(w!("DragImageBits")) } as u16;
+                let fmt = FORMATETC { cfFormat: want, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+                println!("image QueryGetData -> {:?}", unsafe { data.QueryGetData(&fmt) });
+                println!("image GetData      -> {:?}", unsafe { data.GetData(&fmt) }.map(|_| "ok"));
+            }
             let hwnd = make();
             pump(100);
             println!("--- the window is destroyed {}", if leave_first { "after DragLeave" } else { "with nothing said to the helper" });
+            println!("payload:                     {}", if own_image { "HdropObject (large selection)" } else { "the shell item list" });
             println!("before the drag enters:      {:?}", pictures());
             let pt = POINT { x: x + 150, y: y + 100 };
             println!("DragEnter -> {:?}", helper.DragEnter(hwnd, &data, &pt, DROPEFFECT_COPY));
@@ -112,7 +136,6 @@ fn main() -> anyhow::Result<()> {
             pump(600);
             println!("after the window is gone:    {:?}", pictures());
             drop(helper);
-            drop(source);
             drop(data);
             pump(600);
             println!("after the drag's objects go: {:?}", pictures());

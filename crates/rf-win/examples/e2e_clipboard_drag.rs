@@ -119,6 +119,28 @@ fn test_clipboard_flow(count: usize) -> anyhow::Result<()> {
     // Test 4: Simulate status center transfer start
     println!("\n4. Starting transfer (status center simulation)...");
     let transfer_start = Instant::now();
+    // Sample peak working set during the transfer
+    let peak_rss = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let peak_clone = peak_rss.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_clone = stop.clone();
+    let sampler = std::thread::spawn(move || {
+        use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows::Win32::Foundation::HANDLE;
+        let handle = unsafe { windows::Win32::System::Threading::GetCurrentProcess() };
+        while !stop_clone.load(Ordering::Relaxed) {
+            let mut pmc: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+            pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            if unsafe { GetProcessMemoryInfo(handle, &mut pmc, pmc.cb).is_ok() } {
+                let peak = pmc.PeakWorkingSetSize as u64;
+                let cur = peak_clone.load(Ordering::Relaxed);
+                if peak > cur {
+                    peak_clone.store(peak, Ordering::Relaxed);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    });
     // In real app, this calls status_center::transfer_then which calls start_with_id
     // We simulate the fastcopy transfer directly
     let tracker = Tracker::new(
@@ -126,8 +148,12 @@ fn test_clipboard_flow(count: usize) -> anyhow::Result<()> {
         Arc::new(AtomicBool::new(false))
     );
     let result = rf_win::fastcopy::transfer(kind, &clipboard_paths, &dest_dir, tracker.into());
+    stop.store(true, Ordering::Relaxed);
+    let _ = sampler.join();
     let transfer_time = transfer_start.elapsed();
+    let peak_mb = peak_rss.load(Ordering::Relaxed) as f64 / 1024.0 / 1024.0;
     println!("   Transfer completed in {:.2}s", transfer_time.as_secs_f64());
+    println!("   Peak RSS during transfer: {:.1} MB", peak_mb);
     assert!(result.is_ok(), "Transfer failed: {:?}", result.err());
 
     // Test 5: Verify clipboard still accessible after operation

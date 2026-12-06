@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use windows::Win32::Foundation::{DATA_S_SAMEFORMATETC, DV_E_FORMATETC, E_NOTIMPL, E_OUTOFMEMORY, HANDLE, HGLOBAL, HWND, LPARAM, OLE_E_ADVISENOTSUPPORTED, OLE_E_NOCONNECTION, POINT, S_OK, TRUE};
+use windows::Win32::Foundation::{COLORREF, DATA_S_SAMEFORMATETC, DV_E_FORMATETC, E_NOTIMPL, E_OUTOFMEMORY, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, OLE_E_ADVISENOTSUPPORTED, OLE_E_NOCONNECTION, POINT, S_OK, TRUE, WPARAM};
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::System::Com::{
     CoTaskMemFree, DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IEnumFORMATETC, IEnumSTATDATA, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
@@ -13,7 +13,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GLOBAL_ALLOC_FLAGS, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{CLIPBOARD_FORMAT, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, OleDuplicateData};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
-use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible, SW_HIDE, ShowWindow};
+use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, DestroyWindow, EnumWindows, GWLP_USERDATA, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible, SW_HIDE, ShowWindow, WM_PAINT, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{DROPFILES, IDragSourceHelper, ILFindLastID, SHCreateDataObject, SHCreateStdEnumFmtEtc, SHDoDragDrop, SHParseDisplayName};
@@ -126,6 +126,9 @@ fn drag_image_format() -> FORMATETC {
 impl windows::Win32::System::Com::IDataObject_Impl for HdropObject_Impl {
     fn GetData(&self, pformatetcin: *const FORMATETC) -> windows_core::Result<STGMEDIUM> {
         let f = unsafe { *pformatetcin };
+        if std::env::var_os("RF_DND_DEBUG").is_some() {
+            eprintln!("HdropObject GetData: cf={} aspect={} lindex={} tymed={:#x} image={}", f.cfFormat, f.dwAspect, f.lindex, f.tymed, self.drag_image.lock().unwrap_or_else(|p| p.into_inner()).is_some());
+        }
         // the file list
         if f.cfFormat == CF_HDROP.0 && (f.tymed & TYMED_HGLOBAL.0 as u32) != 0 {
             // (a copy: the caller owns what it gets and frees it through ReleaseStgMedium; our block stays ours)
@@ -391,6 +394,11 @@ fn drag_out_allowing(owner: HWND, ui_thread: u32, items: &[PathBuf], allowed: DR
     if items.len() > HDROP_PAST {
         set_drag_image(&data, items.len());
     }
+    // The shell's drop-target helper cannot show a picture for a bare CF_HDROP object (it gives DragEnter
+    // DV_E_FORMATETC, measured with `dragimage_probe --huge`), so a large drag carries its own small topmost
+    // window that follows the pointer: the indicator the user asked for, over our windows and any other (SF-007).
+    let mut picture = if items.len() > HDROP_PAST { DragPicture::show(items.len()) } else { None };
+    let waiter = picture.as_mut().map(DragPicture::follow_pointer);
     let waited = asked_ms_ago();
     unsafe {
         // The button may already be up (very short drags) — don't start a drag then.
@@ -410,6 +418,8 @@ fn drag_out_allowing(owner: HWND, ui_thread: u32, items: &[PathBuf], allowed: DR
         let began = Instant::now();
         let r = SHDoDragDrop(Some(owner), &data, None, allowed);
         DRAGGING.store(false, Ordering::SeqCst);
+        drop(waiter);
+        picture = None;
         // (a drag that Windows ends at once never showed: it took the button for up, or could not take the mouse)
         let took = began.elapsed().as_millis();
         if took < 60 {
@@ -420,6 +430,120 @@ fn drag_out_allowing(owner: HWND, ui_thread: u32, items: &[PathBuf], allowed: DR
         }
         put_away_drag_images(serial);
         Ok(r?)
+    }
+}
+
+/// A small topmost window that names how many items a large drag carries and follows the pointer. The shell's
+/// own drag picture needs a shell item list (a bare `CF_HDROP` object is refused by its drop-target helper), and
+/// building one for 256,000 items is what made the drag cost gigabytes (SF-008). This is one window, one bitmap of
+/// text: it costs the same at 10 items as at 256,000.
+struct DragPicture {
+    hwnd: HWND,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    mover: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DragPicture {
+    const W: i32 = 140;
+    const H: i32 = 44;
+
+    fn show(count: usize) -> Option<Self> {
+        unsafe extern "system" fn paint(hwnd: HWND, msg: u32, wp: windows::Win32::Foundation::WPARAM, lp: LPARAM) -> windows::Win32::Foundation::LRESULT {
+            use windows::Win32::Graphics::Gdi::{BeginPaint, CreateSolidBrush, EndPaint, FillRect, SetBkMode, SetTextColor, TextOutW, TRANSPARENT};
+            unsafe {
+                if msg == WM_PAINT {
+                    let mut ps = std::mem::zeroed();
+                    let hdc = BeginPaint(hwnd, &mut ps);
+                    let brush = CreateSolidBrush(COLORREF(0x00202020));
+                    let mut r = windows::Win32::Foundation::RECT { left: 0, top: 0, right: DragPicture::W, bottom: DragPicture::H };
+                    FillRect(hdc, &r, brush);
+                    let _ = DeleteObject(brush.into());
+                    let _ = SetBkMode(hdc, TRANSPARENT);
+                    let _ = SetTextColor(hdc, COLORREF(0x00FFFFFF));
+                    let n = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(hwnd, GWLP_USERDATA) as usize;
+                    let text: Vec<u16> = format!("{n}").encode_utf16().collect();
+                    let _ = TextOutW(hdc, 14, 13, &text);
+                    let _ = EndPaint(hwnd, &ps);
+                    let _ = r;
+                    return windows::Win32::Foundation::LRESULT(0);
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        unsafe {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
+                let wc = windows::Win32::UI::WindowsAndMessaging::WNDCLASSW {
+                    lpfnWndProc: Some(paint),
+                    hInstance: hinst.into(),
+                    lpszClassName: w!("rustyfiles.DragPicture"),
+                    ..Default::default()
+                };
+                windows::Win32::UI::WindowsAndMessaging::RegisterClassW(&wc);
+            });
+            let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok()?;
+            let hwnd = windows::Win32::UI::WindowsAndMessaging::CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOPMOST,
+                w!("rustyfiles.DragPicture"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                Self::W,
+                Self::H,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .ok()?;
+            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(hwnd, GWLP_USERDATA, count as isize);
+            Some(Self { hwnd, stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), mover: None })
+        }
+    }
+
+    fn follow_pointer(&mut self) -> DragPictureWaiter {
+        let stop = self.stop.clone();
+        let hwnd = self.hwnd.0 as isize;
+        let (w, h) = (Self::W, Self::H);
+        self.mover = Some(std::thread::spawn(move || {
+            use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW};
+            let mut shown = false;
+            while !stop.load(Ordering::Relaxed) {
+                let mut p = POINT::default();
+                if unsafe { GetCursorPos(&mut p) }.is_ok() {
+                    let flags = if shown { SWP_NOACTIVATE } else { SWP_NOACTIVATE | SWP_SHOWWINDOW };
+                    let _ = unsafe { SetWindowPos(HWND(hwnd as *mut _), Some(HWND_TOPMOST), p.x + 16, p.y + 16, w, h, flags) };
+                    shown = true;
+                }
+                std::thread::sleep(Duration::from_millis(16));
+            }
+        }));
+        DragPictureWaiter(self)
+    }
+}
+
+struct DragPictureWaiter<'a>(&'a mut DragPicture);
+
+impl Drop for DragPictureWaiter<'_> {
+    fn drop(&mut self) {
+        self.0.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.0.mover.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for DragPicture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.mover.take() {
+            let _ = t.join();
+        }
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.hwnd);
+        }
     }
 }
 

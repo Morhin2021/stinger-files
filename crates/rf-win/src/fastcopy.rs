@@ -25,7 +25,7 @@
 //! Blocking: call from a worker thread.
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::{Mutex, OnceLock};
@@ -1081,25 +1081,94 @@ fn load(path: &Path) -> Option<Loaded> {
 
 /// Jobs left unfinished by an earlier run. Journals that never got past planning (nothing was
 /// copied) are removed; journals still open (a running job, maybe in another window's process)
-/// are left alone.
+/// are left alone; and journals of the *same* operation (the same kind, destination and sources,
+/// left by repeated attempts that were each cut off) are merged into one: keeping them all asked
+/// the user three times and, answered each time, ran three identical moves side by side (SF-009).
 pub fn interrupted() -> Vec<Interrupted> {
     let Some(dir) = JOURNAL_DIR.get() else { return Vec::new() };
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut out = Vec::new();
+    let mut by_op: HashMap<String, Interrupted> = HashMap::new();
     for e in rd.flatten() {
         let path = e.path();
         if path.extension().and_then(|x| x.to_str()) != Some("jrn") || crate::journal::in_use(&path) {
             continue;
         }
         match load(&path) {
-            Some(l) => out.push(l.info),
+            Some(l) => {
+                let key = op_fingerprint(l.info.kind, &l.info.dest, &l.info.sources);
+                match by_op.get_mut(&key) {
+                    // keep the attempt that got furthest (it skips the most already-done work); with
+                    // nothing done in either, keep the first one seen
+                    Some(prev) if prev.done >= l.info.done => {
+                        log::info!("journal: {} repeats the operation of {} ({} done against {}); dropped", path.display(), prev.journal.display(), l.info.done, prev.done);
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    Some(prev) => {
+                        log::info!("journal: {} repeats the operation of {} ({} done against {}); that one is dropped", prev.journal.display(), path.display(), prev.done, l.info.done);
+                        let old = std::mem::replace(prev, l.info);
+                        let _ = std::fs::remove_file(&old.journal);
+                    }
+                    None => {
+                        by_op.insert(key, l.info);
+                    }
+                }
+            }
             None => {
                 let _ = std::fs::remove_file(&path);
             }
         }
     }
+    let mut out: Vec<Interrupted> = by_op.into_values().collect();
     out.sort_by(|a, b| a.journal.cmp(&b.journal));
     out
+}
+
+/// A stable identity of one operation (its kind, destination and sources), so a journal left by
+/// another attempt at the very same operation is recognised. Two hashes, not one, so a collision
+/// cannot silently merge two different jobs.
+fn op_fingerprint(kind: Transfer, dest: &Path, sources: &[PathBuf]) -> String {
+    let lower = |s: &Path| s.to_string_lossy().to_lowercase();
+    let (mut a, mut b) = (0xcbf29ce484222325u64, 0x9e3779b97f4a7c15u64);
+    let mut feed = |s: &str| {
+        for byte in s.bytes().chain(std::iter::once(0xff)) {
+            a ^= u64::from(byte);
+            a = a.wrapping_mul(0x100000001b3);
+            b ^= u64::from(byte).wrapping_add(a);
+            b = b.rotate_left(7).wrapping_mul(0x9e3779b185ebca87);
+        }
+    };
+    feed(if kind == Transfer::Move { "move" } else { "copy" });
+    feed(&lower(dest));
+    for s in sources {
+        feed(&lower(s));
+    }
+    format!("{a:016x}{b:016x}:{}", sources.len())
+}
+
+/// The operations being resumed right now in this process, by [`op_fingerprint`]: answering two
+/// prompts about one job must not start it twice.
+static RUNNING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+/// Holds an operation's place in [`RUNNING`] until it ends.
+struct RunTicket(String);
+
+impl Drop for RunTicket {
+    fn drop(&mut self) {
+        if let Ok(mut g) = RUNNING.lock()
+            && let Some(set) = g.as_mut()
+        {
+            set.remove(&self.0);
+        }
+    }
+}
+
+fn claim(kind: Transfer, dest: &Path, sources: &[PathBuf]) -> Option<RunTicket> {
+    let key = op_fingerprint(kind, dest, sources);
+    let mut g = RUNNING.lock().unwrap_or_else(|p| p.into_inner());
+    if !g.get_or_insert_with(HashSet::new).insert(key.clone()) {
+        return None;
+    }
+    Some(RunTicket(key))
 }
 
 /// Forget an interrupted job (what it copied stays).
@@ -1115,6 +1184,11 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     let Some(l) = load(journal) else {
         discard(journal);
         return Ok(true);
+    };
+    // the same job must not run twice at once (two prompts, a resumed job and its duplicate journal)
+    let Some(_ticket) = claim(l.info.kind, &l.info.dest, &l.info.sources) else {
+        log::warn!("fastcopy: {} is already running here; it is not started again", journal.display());
+        anyhow::bail!("{}", ALREADY_RUNNING);
     };
     let tag = journal.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let mut p = Plan::default();
@@ -1200,6 +1274,8 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
 
 /// Error text for copies that didn't verify (translated by the app).
 pub const NOT_VERIFIED: &str = "Doğrulanamayan dosyalar";
+/// Error text for a job asked to resume while the same job runs (translated by the app).
+pub const ALREADY_RUNNING: &str = "Bu işlem zaten çalışıyor";
 /// Shown while copies are read back.
 pub const VERIFYING: &str = "Doğrulanıyor…";
 

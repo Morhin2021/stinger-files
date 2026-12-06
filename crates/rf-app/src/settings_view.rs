@@ -637,6 +637,14 @@ fn disk_kinds(p: &Palette, s: &Settings, cx: &mut App) -> AnyElement {
 
 /// A card that opens to show `children` (state kept per `key`).
 fn expander(key: &'static str, p: &Palette, icon: L, title: &str, desc: Option<&str>, control: Option<AnyElement>, children: impl FnOnce() -> Vec<AnyElement>, cx: &mut App) -> AnyElement {
+    // The heading itself is a setting to find: its rows are only listed once the card is open, and a search for
+    // "context menu" or "shell extensions" used to match none of them (SF-006).
+    COLLECT.with(|c| {
+        if let Some(list) = c.borrow_mut().as_mut() {
+            let (page, _) = COLLECT_AT.with(|a| a.get());
+            list.push(Found { title: title.to_string(), desc: desc.map(str::to_string), page, expander: Some(key) });
+        }
+    });
     let open = ui(cx).open.contains(key);
     let chevron = div()
         .id(SharedString::from(format!("exp-chev-{key}")))

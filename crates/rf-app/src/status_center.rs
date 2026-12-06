@@ -53,8 +53,11 @@ pub struct OpState {
     /// What the status bar's strip says while it runs ("12 öğe kopyalanıyor: Belgeler"); the title when `None`.
     words: Option<String>,
     /// The names of the items it works on, for its card's tooltip when there are several (issue 296: "aaaa + 6 more" told
-    /// which seven files only of the first).
+    /// which seven files only of the first). At most [`NAMES_SHOWN`] of them are kept: a 256,000-item job kept its whole
+    /// selection here for a tooltip that shows twenty (SF-008).
     names: Vec<String>,
+    /// How many names the job really has (see [`Self::names`]).
+    names_total: usize,
     /// The user sent its card / strip away (a failure stays up until then).
     dismissed: bool,
     /// Its card is folded to a one-line pill.
@@ -103,6 +106,7 @@ impl OpState {
             bytes,
             words: None,
             names: Vec::new(),
+            names_total: 0,
             dismissed: false,
             collapsed: false,
             question: None,
@@ -945,11 +949,14 @@ static ARRIVING_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 
 /// Holds a destination in [`ARRIVING`] for as long as its transfer runs.
 struct Arriving(u64);
+/// How many names an arrival keeps for marking rows: a huge transfer would otherwise copy its whole
+/// selection into every redraw of the destination list (SF-008: memory and CPU at 256,000 items).
+const ARRIVING_NAMES_MAX: usize = 1024;
 impl Arriving {
     /// Holds `dest` for a transfer of `sources`: the items named as they are arrive in `dest`.
     fn bringing(dest: &std::path::Path, sources: &[std::path::PathBuf]) -> Self {
         let id = ARRIVING_NEXT.fetch_add(1, Ordering::Relaxed);
-        let names = sources.iter().filter_map(|s| s.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
+        let names = sources.iter().take(ARRIVING_NAMES_MAX).filter_map(|s| s.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
         ARRIVING.lock().unwrap().push((id, dest.to_path_buf(), std::time::SystemTime::now(), names));
         Arriving(id)
     }
@@ -1155,10 +1162,11 @@ pub fn set_names(cx: &mut App, id: u64, paths: &[std::path::PathBuf]) {
     if paths.len() < 2 {
         return;
     }
-    let names: Vec<String> = paths.iter().map(|p| rf_core::history::display_name(p)).collect();
+    let names: Vec<String> = paths.iter().take(NAMES_SHOWN).map(|p| rf_core::history::display_name(p)).collect();
     let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return };
     entity.update(cx, |ops, _| {
         if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id) {
+            op.names_total = paths.len();
             op.names = names;
         }
     });
@@ -1166,8 +1174,8 @@ pub fn set_names(cx: &mut App, id: u64, paths: &[std::path::PathBuf]) {
 
 /// The tooltip of a card's title: the title, and under it the items' names one a line (at most [`NAMES_SHOWN`], then how many
 /// more). Pure.
-fn title_tooltip(title: &str, names: &[String]) -> String {
-    if names.len() < 2 {
+fn title_tooltip(title: &str, names: &[String], total: usize) -> String {
+    if total < 2 {
         return title.to_string();
     }
     let mut out = String::from(title);
@@ -1176,9 +1184,9 @@ fn title_tooltip(title: &str, names: &[String]) -> String {
         out.push_str("• ");
         out.push_str(n);
     }
-    if names.len() > NAMES_SHOWN {
+    if total > names.len() {
         out.push('\n');
-        out.push_str(&t!("ve {n} öğe daha").replace("{n}", &(names.len() - NAMES_SHOWN).to_string()));
+        out.push_str(&t!("ve {n} öğe daha").replace("{n}", &(total - names.len()).to_string()));
     }
     out
 }
@@ -1906,7 +1914,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette) -> AnyElement {
                 // two lines and the whole text under the pointer: one line cut "Moving: a.txt + 1 more → Ne…" before the folder it
                 // goes to, and nothing showed the rest (issue 296)
                 .child({
-                    let whole = title_tooltip(&op.title, &op.names);
+                    let whole = title_tooltip(&op.title, &op.names, op.names_total);
                     div()
                         .id(("op-title", op.id as usize))
                         .text_sm()
@@ -2037,12 +2045,12 @@ mod tests {
     #[test]
     fn a_cards_tooltip_names_every_item() {
         let names: Vec<String> = (1..=3).map(|i| format!("f{i}.txt")).collect();
-        let tip = super::title_tooltip("Siliniyor: f1.txt ve 2 öğe daha", &names);
+        let tip = super::title_tooltip("Siliniyor: f1.txt ve 2 öğe daha", &names, 3);
         assert_eq!(tip.lines().count(), 4);
         assert!(tip.contains("• f3.txt"));
-        assert_eq!(super::title_tooltip("bir", &names[..1]), "bir", "one item: the title alone");
+        assert_eq!(super::title_tooltip("bir", &names[..1], 1), "bir", "one item: the title alone");
         let many: Vec<String> = (0..25).map(|i| i.to_string()).collect();
-        assert_eq!(super::title_tooltip("t", &many).lines().count(), 1 + super::NAMES_SHOWN + 1);
+        assert_eq!(super::title_tooltip("t", &many[..super::NAMES_SHOWN], 25).lines().count(), 1 + super::NAMES_SHOWN + 1);
     }
 
     use super::{Glance, OpPhase, OpState, Ops, Ordering, Question, fmt_duration_with, glance_of};
