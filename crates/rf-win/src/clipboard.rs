@@ -70,16 +70,21 @@ const CIDA_PAST: usize = 4096;
 
 /// Puts files on the clipboard for copy or cut. `owner` must be a real window (any thread).
 pub fn set_files(owner: HWND, paths: &[PathBuf], kind: Transfer) -> anyhow::Result<()> {
+    // Build the CF_HDROP block first (can be large: ~185 MB for 356k paths). Do this BEFORE opening
+    // the clipboard so we don't hold the system clipboard locked while allocating/copying memory.
+    // Pre-allocate capacity to avoid reallocations: header + paths (avg ~260 chars = 520 bytes each) + double null.
     let header = DROPFILES {
         pFiles: std::mem::size_of::<DROPFILES>() as u32,
         pt: POINT::default(),
         fNC: false.into(),
         fWide: true.into(),
     };
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(unsafe {
+    let header_bytes = unsafe {
         std::slice::from_raw_parts(&header as *const _ as *const u8, std::mem::size_of::<DROPFILES>())
-    });
+    };
+    let estimated_path_bytes = paths.len() * 520;
+    let mut bytes = Vec::with_capacity(header_bytes.len() + estimated_path_bytes + 2);
+    bytes.extend_from_slice(header_bytes);
     for p in paths {
         for c in wide(p) {
             bytes.extend_from_slice(&c.to_le_bytes());
@@ -91,25 +96,28 @@ pub fn set_files(owner: HWND, paths: &[PathBuf], kind: Transfer) -> anyhow::Resu
         Transfer::Copy => DROPEFFECT_COPY | DROPEFFECT_LINK,
         Transfer::Move => DROPEFFECT_MOVE,
     };
+    // Pre-allocate the global memory blocks while clipboard is still free.
+    let hdrop_mem = unsafe { alloc(&bytes)? };
+    let effect_mem = unsafe { alloc(&effect.to_le_bytes())? };
+    let cida_mem = if paths.len() <= CIDA_PAST {
+        shell_id_list(paths).and_then(|cida| unsafe { alloc(&cida).ok() })
+    } else {
+        None
+    };
+    // Now open clipboard and write everything - this is fast, clipboard held for minimal time.
     let _g = open(owner)?;
     unsafe {
         EmptyClipboard()?;
-        let h = alloc(&bytes)?;
-        SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(h.0)))?;
+        SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hdrop_mem.0)))?;
         let fmt = RegisterClipboardFormatW(w!("Preferred DropEffect"));
-        let h2 = alloc(&effect.to_le_bytes())?;
-        SetClipboardData(fmt, Some(HANDLE(h2.0)))?;
+        SetClipboardData(fmt, Some(HANDLE(effect_mem.0)))?;
         // Without the item list Explorer's menus only offer a plain Paste: no "Paste shortcut" on the desktop or in a folder.
         // (best effort: a clipboard without it still pastes files)
         // For huge selections skip the expensive CIDA (one SHParseDisplayName per item) — it blocks the
         // clipboard, consumes massive RAM/CPU, and is not needed for a plain paste (SF-008).
-        if paths.len() <= CIDA_PAST {
-            if let Some(cida) = shell_id_list(paths) {
-                let fmt = RegisterClipboardFormatW(w!("Shell IDList Array"));
-                if let Ok(h3) = alloc(&cida) {
-                    let _ = SetClipboardData(fmt, Some(HANDLE(h3.0)));
-                }
-            }
+        if let Some(h3) = cida_mem {
+            let fmt = RegisterClipboardFormatW(w!("Shell IDList Array"));
+            let _ = SetClipboardData(fmt, Some(HANDLE(h3.0)));
         }
     }
     Ok(())

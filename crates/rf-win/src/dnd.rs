@@ -6,17 +6,19 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{DATA_S_SAMEFORMATETC, DV_E_FORMATETC, E_NOTIMPL, E_OUTOFMEMORY, HANDLE, HGLOBAL, HWND, LPARAM, OLE_E_ADVISENOTSUPPORTED, OLE_E_NOCONNECTION, POINT, S_OK, TRUE};
-use windows::core::{BOOL, PCWSTR};
+use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::System::Com::{
     CoTaskMemFree, DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IEnumFORMATETC, IEnumSTATDATA, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GLOBAL_ALLOC_FLAGS, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
-use windows::Win32::System::Ole::{CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, OleDuplicateData};
+use windows::Win32::System::Ole::{CLIPBOARD_FORMAT, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, OleDuplicateData};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible, SW_HIDE, ShowWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-use windows::Win32::UI::Shell::{DROPFILES, ILFindLastID, SHCreateDataObject, SHCreateStdEnumFmtEtc, SHDoDragDrop, SHParseDisplayName};
+use windows::Win32::UI::Shell::{DROPFILES, IDragSourceHelper, ILFindLastID, SHCreateDataObject, SHCreateStdEnumFmtEtc, SHDoDragDrop, SHParseDisplayName};
+use windows::Win32::Graphics::Gdi::{CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, ReleaseDC, SelectObject};
+use windows::Win32::UI::Shell::{CLSID_DragDropHelper, SHDRAGIMAGE};
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -84,13 +86,18 @@ pub fn data_object(items: &[PathBuf]) -> anyhow::Result<IDataObject> {
 /// shell item list gives the shell's own drag picture and a few extra formats, which ordinary drags keep; a huge
 /// drag trades those for beginning at once. The two remaining costs (this list is off the UI thread) and the
 /// drop target's own read of it are written down in CUSTOMIZATIONS.md SF-007.
-const HDROP_PAST: usize = 4096;
+pub const HDROP_PAST: usize = 4096;
 
 /// The drag data object that offers the selection as a plain `CF_HDROP` file list: no per-item shell parse, no
 /// shell item list, no extra formats — but it begins as soon as the block is written.
+///
+/// A lightweight drag image ("DragImageBits") can be set on it through `IDragSourceHelper`
+/// (see [`set_drag_image`]): a small bitmap naming the item count, built once, not per item.
 #[windows::core::implement(IDataObject)]
 struct HdropObject {
     hdrop: HGLOBAL,
+    /// The "DragImageBits" block, as a raw `HGLOBAL` in a `usize` (kept `Send` for the COM object).
+    drag_image: Mutex<Option<usize>>,
 }
 
 impl Drop for HdropObject {
@@ -98,27 +105,49 @@ impl Drop for HdropObject {
         if !self.hdrop.is_invalid() {
             let _ = unsafe { windows::Win32::Foundation::GlobalFree(Some(self.hdrop)) };
         }
+        if let Some(h) = self.drag_image.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            let _ = unsafe { windows::Win32::Foundation::GlobalFree(Some(HGLOBAL(h as *mut _))) };
+        }
     }
 }
 
-/// The one format [`HdropObject`] serves: the file list, as a movable global block.
-fn hdrop_format() -> FORMATETC {
+/// The file-list format [`HdropObject`] serves: a movable global block.
+pub fn hdrop_format() -> FORMATETC {
     FORMATETC { cfFormat: CF_HDROP.0, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 }
+}
+
+/// The "DragImageBits" format (what `IDragSourceHelper` writes the drag picture into).
+fn drag_image_format() -> FORMATETC {
+    let cf = unsafe { windows::Win32::System::DataExchange::RegisterClipboardFormatW(w!("DragImageBits")) };
+    FORMATETC { cfFormat: cf as u16, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 }
 }
 
 #[allow(non_snake_case)]
 impl windows::Win32::System::Com::IDataObject_Impl for HdropObject_Impl {
     fn GetData(&self, pformatetcin: *const FORMATETC) -> windows_core::Result<STGMEDIUM> {
         let f = unsafe { *pformatetcin };
-        if f.cfFormat != CF_HDROP.0 || (f.tymed & TYMED_HGLOBAL.0 as u32) == 0 {
-            return Err(DV_E_FORMATETC.into());
+        // the file list
+        if f.cfFormat == CF_HDROP.0 && (f.tymed & TYMED_HGLOBAL.0 as u32) != 0 {
+            // (a copy: the caller owns what it gets and frees it through ReleaseStgMedium; our block stays ours)
+            let dup = unsafe { OleDuplicateData(HANDLE(self.hdrop.0), CF_HDROP, GLOBAL_ALLOC_FLAGS(0)) };
+            if dup.is_invalid() {
+                return Err(E_OUTOFMEMORY.into());
+            }
+            return Ok(STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: HGLOBAL(dup.0) }, pUnkForRelease: core::mem::ManuallyDrop::new(None) });
         }
-        // (a copy: the caller owns what it gets and frees it through ReleaseStgMedium; our block stays ours)
-        let dup = unsafe { OleDuplicateData(HANDLE(self.hdrop.0), CF_HDROP, GLOBAL_ALLOC_FLAGS(0)) };
-        if dup.is_invalid() {
-            return Err(E_OUTOFMEMORY.into());
+        // the drag picture, when one was set
+        let want_image = drag_image_format().cfFormat;
+        if f.cfFormat == want_image && (f.tymed & TYMED_HGLOBAL.0 as u32) != 0 {
+            let held = self.drag_image.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(h) = *held {
+                let dup = unsafe { OleDuplicateData(HANDLE(h as *mut _), CLIPBOARD_FORMAT(want_image), GLOBAL_ALLOC_FLAGS(0)) };
+                if dup.is_invalid() {
+                    return Err(E_OUTOFMEMORY.into());
+                }
+                return Ok(STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: HGLOBAL(dup.0) }, pUnkForRelease: core::mem::ManuallyDrop::new(None) });
+            }
         }
-        Ok(STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: HGLOBAL(dup.0) }, pUnkForRelease: core::mem::ManuallyDrop::new(None) })
+        Err(DV_E_FORMATETC.into())
     }
 
     fn GetDataHere(&self, _pformatetc: *const FORMATETC, _pmedium: *mut STGMEDIUM) -> windows_core::Result<()> {
@@ -127,7 +156,11 @@ impl windows::Win32::System::Com::IDataObject_Impl for HdropObject_Impl {
 
     fn QueryGetData(&self, pformatetc: *const FORMATETC) -> windows_core::HRESULT {
         let f = unsafe { *pformatetc };
-        if f.cfFormat == CF_HDROP.0 && (f.tymed & TYMED_HGLOBAL.0 as u32) != 0 { S_OK } else { DV_E_FORMATETC }
+        let is_hdrop = f.cfFormat == CF_HDROP.0 && (f.tymed & TYMED_HGLOBAL.0 as u32) != 0;
+        let is_image = f.cfFormat == drag_image_format().cfFormat
+            && (f.tymed & TYMED_HGLOBAL.0 as u32) != 0
+            && self.drag_image.lock().unwrap_or_else(|p| p.into_inner()).is_some();
+        if is_hdrop || is_image { S_OK } else { DV_E_FORMATETC }
     }
 
     fn GetCanonicalFormatEtc(&self, _pformatectin: *const FORMATETC, pformatetcout: *mut FORMATETC) -> windows_core::HRESULT {
@@ -135,15 +168,36 @@ impl windows::Win32::System::Com::IDataObject_Impl for HdropObject_Impl {
         DATA_S_SAMEFORMATETC
     }
 
-    fn SetData(&self, _pformatetc: *const FORMATETC, _pmedium: *const STGMEDIUM, _frelease: BOOL) -> windows_core::Result<()> {
-        Err(E_NOTIMPL.into())
+    fn SetData(&self, pformatetc: *const FORMATETC, pmedium: *const STGMEDIUM, _frelease: BOOL) -> windows_core::Result<()> {
+        let f = unsafe { *pformatetc };
+        if f.cfFormat != drag_image_format().cfFormat {
+            return Err(E_NOTIMPL.into());
+        }
+        let m = unsafe { &*pmedium };
+        if (m.tymed & TYMED_HGLOBAL.0 as u32) == 0 {
+            return Err(DV_E_FORMATETC.into());
+        }
+        // keep our own copy of the block the helper built
+        let dup = unsafe { OleDuplicateData(HANDLE(m.u.hGlobal.0), CLIPBOARD_FORMAT(f.cfFormat), GLOBAL_ALLOC_FLAGS(0)) };
+        if dup.is_invalid() {
+            return Err(E_OUTOFMEMORY.into());
+        }
+        let mut held = self.drag_image.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(old) = held.replace(dup.0 as usize) {
+            let _ = unsafe { windows::Win32::Foundation::GlobalFree(Some(HGLOBAL(old as *mut _))) };
+        }
+        Ok(())
     }
 
     fn EnumFormatEtc(&self, dwdirection: u32) -> windows_core::Result<IEnumFORMATETC> {
         if dwdirection != DATADIR_GET.0 as u32 {
             return Err(E_NOTIMPL.into());
         }
-        unsafe { SHCreateStdEnumFmtEtc(&[hdrop_format()]) }
+        let mut formats = vec![hdrop_format()];
+        if self.drag_image.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+            formats.push(drag_image_format());
+        }
+        unsafe { SHCreateStdEnumFmtEtc(&formats) }
     }
 
     fn DAdvise(&self, _pformatetc: *const FORMATETC, _advf: u32, _padvsink: windows_core::Ref<IAdviseSink>) -> windows_core::Result<u32> {
@@ -156,6 +210,52 @@ impl windows::Win32::System::Com::IDataObject_Impl for HdropObject_Impl {
 
     fn EnumDAdvise(&self) -> windows_core::Result<IEnumSTATDATA> {
         Err(OLE_E_ADVISENOTSUPPORTED.into())
+    }
+}
+
+/// Gives a large-selection [`HdropObject`] a lightweight drag picture: a small bitmap that names the item
+/// count, built once (not one image per item). Uses the shell's own `IDragSourceHelper`, which converts the
+/// bitmap into the "DragImageBits" block and hands it to the data object through `SetData`.
+///
+/// WHY (SF-007/SF-008). A plain `CF_HDROP` drag (the fast path for huge selections) has no shell item list, so
+/// the shell shows no drag picture at all: a 256,000-item drag looked like nothing was happening. The helper
+/// gives it the pointer picture back without the per-item cost the shell item list would.
+pub fn set_drag_image(data: &IDataObject, item_count: usize) {
+    unsafe {
+        let helper: windows_core::Result<IDragSourceHelper> = windows::Win32::System::Com::CoCreateInstance(&CLSID_DragDropHelper, None, windows::Win32::System::Com::CLSCTX_ALL);
+        let Ok(helper) = helper else {
+            log::warn!("drag: no drag picture helper");
+            return;
+        };
+        // the bitmap: 140x44, the count in the middle
+        let (width, height) = (140i32, 44i32);
+        let hdc_screen = windows::Win32::Graphics::Gdi::GetDC(None);
+        let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
+        let hbmp = CreateCompatibleBitmap(hdc_screen, width, height);
+        let old = SelectObject(hdc_mem, hbmp.into());
+        let brush = windows::Win32::Graphics::Gdi::CreateSolidBrush(windows::Win32::Foundation::COLORREF(0xFFFFFF));
+        let rect = windows::Win32::Foundation::RECT { left: 0, top: 0, right: width, bottom: height };
+        windows::Win32::Graphics::Gdi::FillRect(hdc_mem, &rect, brush);
+        let _ = DeleteObject(brush.into());
+        let text: Vec<u16> = format!("{item_count} items").encode_utf16().chain(Some(0)).collect();
+        windows::Win32::Graphics::Gdi::SetBkMode(hdc_mem, windows::Win32::Graphics::Gdi::TRANSPARENT);
+        windows::Win32::Graphics::Gdi::SetTextColor(hdc_mem, windows::Win32::Foundation::COLORREF(0x000000));
+        let _ = windows::Win32::Graphics::Gdi::TextOutW(hdc_mem, 12, 12, &text);
+        SelectObject(hdc_mem, old);
+        let _ = DeleteDC(hdc_mem);
+        let _ = ReleaseDC(None, hdc_screen);
+
+        let shdi = SHDRAGIMAGE {
+            sizeDragImage: windows::Win32::Foundation::SIZE { cx: width, cy: height },
+            ptOffset: windows::Win32::Foundation::POINT { x: width / 2, y: height / 2 },
+            hbmpDragImage: hbmp,
+            crColorKey: windows::Win32::Foundation::COLORREF(0xFFFFFF),
+        };
+        // (the helper copies the bitmap into the "DragImageBits" block and calls our `SetData`)
+        if let Err(e) = helper.InitializeFromBitmap(&shdi, data) {
+            log::warn!("drag: the drag picture could not be set: {e}");
+        }
+        let _ = DeleteObject(hbmp.into());
     }
 }
 
@@ -178,7 +278,7 @@ fn hdrop_object(items: &[PathBuf]) -> anyhow::Result<IDataObject> {
         let _ = GlobalUnlock(h);
         h
     };
-    Ok(HdropObject { hdrop }.into())
+    Ok(HdropObject { hdrop, drag_image: Mutex::new(None) }.into())
 }
 
 /// Every path of a `CF_HDROP` list, in one pass over its `DROPFILES` block.
@@ -286,6 +386,11 @@ fn copy_only_at(sources: &[PathBuf], now: Instant) -> bool {
 
 fn drag_out_allowing(owner: HWND, ui_thread: u32, items: &[PathBuf], allowed: DROPEFFECT) -> anyhow::Result<DROPEFFECT> {
     let data = data_object(items)?;
+    // A shell item list brings its own drag picture; the plain file list (a huge selection) does not, so it is
+    // given a small one that names the count (SF-007/SF-008). Built once, whatever the item count.
+    if items.len() > HDROP_PAST {
+        set_drag_image(&data, items.len());
+    }
     let waited = asked_ms_ago();
     unsafe {
         // The button may already be up (very short drags) — don't start a drag then.
