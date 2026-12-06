@@ -2508,7 +2508,6 @@
  "3e10ae30": "Výměnné jednotky",
  "f6c1940c": "Síťové jednotky",
  "e3f873e0": "Jednotky k indexování",
- "e0782fe3": "Síťové jednotky (sdílené složky SMB) se indexují, pokud je zde vyberete: změny se sledují a index se čas od času znovu prochází. Pokud není vybrána žádná jednotka, místní jednotky se indexují automaticky.",
  "c37c3a51": "Hledat všude",
  "3aae437a": "Ikony oznamovací oblasti v pravém ostrově si ponechají obvyklou velikost a stojí ve dvou řádcích: do stejné šířky se vejde dvakrát víc ikon. Platí jen pro ikony programů zobrazené na ostrově, ne pro ty v panelu ^ ani pro vlastní indikátory Windows (síť, zvuk, zabezpečení).",
  "2e8c7ea1": "Ikony oznamovací oblasti na pravém ostrově jsou blíže u sebe; na stejné místo se vejde více ikon. Platí jen pro ikony programů zobrazené na ostrově, ne pro ty v panelu ^ ani pro vlastní indikátory Windows (síť, zvuk, zabezpečení).",

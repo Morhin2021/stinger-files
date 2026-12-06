@@ -2508,7 +2508,6 @@
  "3e10ae30": "Wechseldatenträger",
  "f6c1940c": "Netzlaufwerke",
  "e3f873e0": "Zu indizierende Laufwerke",
- "e0782fe3": "Netzlaufwerke (SMB-Freigaben) werden indiziert, wenn sie hier ausgewählt werden: Änderungen werden beobachtet, und der Index wird von Zeit zu Zeit neu durchlaufen. Ist kein Laufwerk ausgewählt, werden lokale Laufwerke automatisch indiziert.",
  "c37c3a51": "Überall suchen",
  "3aae437a": "Die Symbole des Infobereichs in der rechten Insel behalten ihre übliche Größe und stehen in zwei Zeilen: In dieselbe Breite passen doppelt so viele. Gilt nur für die Programmsymbole, die auf der Insel angezeigt werden, nicht für die im ^-Bereich oder die Windows-eigenen Anzeigen (Netzwerk, Ton, Sicherheit).",
  "2e8c7ea1": "Die Infobereichssymbole der rechten Insel stehen enger beieinander; auf gleichem Platz finden mehr Symbole Platz. Gilt nur für die Programmsymbole, die auf der Insel angezeigt werden, nicht für die im ^-Bereich oder die Windows-eigenen Anzeigen (Netzwerk, Ton, Sicherheit).",

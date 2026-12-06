@@ -2508,7 +2508,6 @@
  "3e10ae30": "Unitats extraïbles",
  "f6c1940c": "Unitats de xarxa",
  "e3f873e0": "Unitats a indexar",
- "e0782fe3": "Les unitats de xarxa (recursos compartits SMB) s'indexen quan es trien aquí: se'n vigilen els canvis i l'índex es torna a recórrer de tant en tant. Si no se'n tria cap, les unitats locals s'indexen automàticament.",
  "c37c3a51": "Cerca a tot arreu",
  "3aae437a": "Les icones de la safata de l'illa dreta mantenen la mida habitual i es disposen en dues files: hi caben el doble d'icones en la mateixa amplada. Només s'aplica a les icones de programes que es mostren a l'illa, no a les del tauler ^ ni als indicadors propis de Windows (xarxa, so, seguretat).",
  "2e8c7ea1": "Les icones de la safata de l'illa dreta queden més juntes; hi caben més icones en el mateix espai. Només s'aplica a les icones de programes que es mostren a l'illa, no a les del tauler ^ ni als indicadors propis de Windows (xarxa, so, seguretat).",

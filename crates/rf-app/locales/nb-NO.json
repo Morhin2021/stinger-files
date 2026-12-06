@@ -2508,7 +2508,6 @@
  "3e10ae30": "Flyttbare stasjoner",
  "f6c1940c": "Nettverksstasjoner",
  "e3f873e0": "Stasjoner å indeksere",
- "e0782fe3": "Nettverksstasjoner (SMB-delinger) indekseres når de velges her: endringer overvåkes, og indeksen gjennomsøkes på nytt nå og da. Når ingen stasjon er valgt, indekseres lokale stasjoner automatisk.",
  "c37c3a51": "Søk overalt",
  "3aae437a": "Ikonene i systemstatusfeltet på høyre øy beholder vanlig størrelse og står i to rader: dobbelt så mange får plass i samme bredde. Gjelder bare programikonene som vises på øya, ikke de i ^-panelet eller Windows' egne indikatorer (nettverk, lyd, sikkerhet).",
  "2e8c7ea1": "Ikonene i varslingsområdet på den høyre øya står tettere sammen; flere ikoner får plass på samme område. Gjelder bare programikonene som vises på øya, ikke de i ^-panelet eller Windows' egne indikatorer (nettverk, lyd, sikkerhet).",

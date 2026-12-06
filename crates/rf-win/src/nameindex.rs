@@ -500,6 +500,17 @@ struct Build<'a> {
     chunks: &'a Mutex<Vec<Chunk>>,
     names: &'a Mutex<Names>,
     cancel: &'a AtomicBool,
+    /// How many entries one index may hold, and whether the walk reached it (SF-008).
+    max: u32,
+    full: &'a AtomicBool,
+}
+
+/// The most entries one drive's index holds. WHY (SF-008): the index of a whole drive is held in memory for as long as the app runs; a
+/// 930 GB system drive walked for five minutes was still growing at 1 GB and heading for more, and the user reported 9,955 MB with
+/// every drive indexed at once. With a cap the memory of one index is bounded and known; the rest of the drive is still found, by the
+/// walk a search without an index falls back to. `RUSTYFILES_INDEX_MAX_ENTRIES` overrides it (tests use a small one).
+fn max_entries() -> u32 {
+    std::env::var("RUSTYFILES_INDEX_MAX_ENTRIES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1_500_000)
 }
 
 /// Folders left out of the index: app data, caches, version-control internals and Windows
@@ -562,7 +573,19 @@ fn walk<'s>(sc: &rayon::Scope<'s>, b: &'s Build<'s>, dir: PathBuf, id: u32) {
         return;
     }
     let frns: Vec<(u32, u64)> = flags.iter().zip(&file_ids).enumerate().filter(|(_, (f, id))| **f & DIR != 0 && **id != 0).map(|(k, (_, id))| (k as u32, *id)).collect();
-    let base = b.next.fetch_add(lens.len() as u32, Ordering::Relaxed);
+    let n = lens.len() as u32;
+    // (reserved only when it fits: past the cap this folder's entries are left to a walk, and nothing is reserved for them — SF-008)
+    let base = loop {
+        let base = b.next.load(Ordering::Relaxed);
+        if base.saturating_add(n) > b.max {
+            b.full.store(true, Ordering::Relaxed);
+            return;
+        }
+        match b.next.compare_exchange_weak(base, base + n, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break base,
+            Err(now) => continue,
+        }
+    };
     let ids: Vec<u32> = {
         // one lock per folder
         let mut table = b.names.lock().unwrap();
@@ -667,6 +690,11 @@ impl Index {
 
     /// Walks `root` (blocking; `cancel` stops it, returning what was found so far).
     pub fn build(root: &Path, cancel: &AtomicBool) -> Index {
+        Self::build_with_cap(root, cancel, max_entries())
+    }
+
+    /// [`Index::build`] with the entry cap given (tests use a small one).
+    pub fn build_with_cap(root: &Path, cancel: &AtomicBool, max: u32) -> Index {
         // the journal position before walking: whatever changes during the walk is read again
         let journal = crate::usn::query(root).map(|j| (j.id, j.next));
         let next = AtomicU32::new(1);
@@ -674,7 +702,8 @@ impl Index {
         let mut table = Names::new();
         table.intern(b"");
         let names = Mutex::new(table);
-        let b = Build { next: &next, chunks: &chunks, names: &names, cancel };
+        let full = AtomicBool::new(false);
+        let b = Build { next: &next, chunks: &chunks, names: &names, cancel, max, full: &full };
         let spinning = crate::drives::seek_penalty(root) == Some(true);
         let _one_at_a_time = spinning.then(|| SPINNING_WALK.lock().unwrap_or_else(|e| e.into_inner()));
         if spinning {
@@ -686,6 +715,9 @@ impl Index {
             return Index::empty(root.to_path_buf());
         }
         pool(spinning).scope(|sc| walk(sc, &b, root.to_path_buf(), 0));
+        if full.load(Ordering::Relaxed) {
+            log::info!("index: {} holds the first {} entries (the rest of the drive is found by walking); RUSTYFILES_INDEX_MAX_ENTRIES raises it", root.display(), max);
+        }
         let total = next.load(Ordering::Relaxed) as usize;
         let mut chunks = chunks.into_inner().unwrap();
         chunks.sort_unstable_by_key(|c| c.base);
@@ -745,6 +777,10 @@ impl Index {
         let mut seen_dirs = vec![false; t.entries.len()];
         while let Some((rec, id)) = queue.pop_front() {
             if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if ix.len() as u32 >= max_entries() {
+                log::info!("index: {} holds the first {} entries (the rest of the drive is found by walking)", root.display(), max_entries());
                 break;
             }
             for &k in kids(rec) {
@@ -1479,6 +1515,28 @@ mod tests {
         let mut n: Vec<String> = v.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         n.sort();
         n
+    }
+
+    /// SF-008: one drive's index is bounded, whatever the size of the drive; what is beyond the cap is left to a walk.
+    #[test]
+    fn the_index_stops_at_the_entry_cap() {
+        let base = std::env::temp_dir().join(format!("rf-nameindex-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for d in 0..60 {
+            let dir = base.join(format!("d{d}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            for f in 0..20 {
+                std::fs::write(dir.join(format!("f{f}.txt")), b"x").unwrap();
+            }
+        }
+        let cap = 200u32;
+        let ix = Index::build_with_cap(&base, &AtomicBool::new(false), cap);
+        // (the folders listed at the moment the cap is reached are reserved too: a few folders' worth of holes beyond it)
+        assert!(ix.len() as u32 <= cap, "held {} entries for a cap of {cap}", ix.len());
+        assert!(ix.len() as u32 + 21 >= cap, "the walk filled the cap: {} entries", ix.len());
+        assert!(!ix.is_empty(), "the beginning of the tree is in the index");
+        // the rest is not lost: a search that misses the index walks the folder, as before
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -15167,12 +15167,6 @@
   "en": "Drives to index"
  },
  {
-  "id": "e0782fe3",
-  "key": "Ağ sürücüleri (SMB paylaşımları) buradan seçilirse dizine alınır: değişiklikler izlenir ve dizin arada bir yeniden taranır. Hiçbir sürücü seçilmemişse yerel diskler otomatik dizine alınır.",
-  "tr": "Ağ sürücüleri (SMB paylaşımları) buradan seçilirse dizine alınır: değişiklikler izlenir ve dizin arada bir yeniden taranır. Hiçbir sürücü seçilmemişse yerel diskler otomatik dizine alınır.",
-  "en": "Network drives (SMB shares) are indexed when picked here: changes are watched and the index is walked again now and then. With no drive picked, local drives are indexed automatically."
- },
- {
   "id": "c37c3a51",
   "key": "Her yerde ara",
   "tr": "Her yerde ara",
@@ -15657,5 +15651,11 @@
   "key": "Grup adı. Boş bırakırsanız uzantı ana menüde kalır.",
   "tr": "Grup adı. Boş bırakırsanız uzantı ana menüde kalır.",
   "en": "A group name. Leave it empty to keep the extension in the main menu."
+ },
+ {
+  "id": "7a1ea858",
+  "key": "Ağ sürücüleri (SMB paylaşımları) buradan seçilirse dizine alınır: değişiklikler izlenir ve dizin arada bir yeniden taranır. Bulut klasörleri (OneDrive ve benzeri) de buradan seçilir. Hiçbir sürücü seçilmemişse yalnızca Windows'un kurulu olduğu disk dizine alınır.",
+  "tr": "Ağ sürücüleri (SMB paylaşımları) buradan seçilirse dizine alınır: değişiklikler izlenir ve dizin arada bir yeniden taranır. Bulut klasörleri (OneDrive ve benzeri) de buradan seçilir. Hiçbir sürücü seçilmemişse yalnızca Windows'un kurulu olduğu disk dizine alınır.",
+  "en": "Network drives (SMB shares) are indexed when picked here: changes are watched and the index is walked again now and then. Cloud folders (OneDrive and the like) are picked here too. With no drive picked, only the drive Windows is on is indexed."
  }
 ]

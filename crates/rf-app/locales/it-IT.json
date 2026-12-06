@@ -2508,7 +2508,6 @@
  "3e10ae30": "Unità rimovibili",
  "f6c1940c": "Unità di rete",
  "e3f873e0": "Unità da indicizzare",
- "e0782fe3": "Le unità di rete (condivisioni SMB) vengono indicizzate quando sono scelte qui: le modifiche vengono monitorate e l'indice viene ricostruito di tanto in tanto. Se non si sceglie nessuna unità, le unità locali vengono indicizzate automaticamente.",
  "c37c3a51": "Cerca ovunque",
  "3aae437a": "Le icone dell’area di notifica nell’isola destra mantengono la loro dimensione abituale e si dispongono su due righe: nella stessa larghezza ne entrano il doppio. Vale solo per le icone dei programmi mostrate sull'isola, non per quelle nel pannello ^ né per gli indicatori di Windows (rete, audio, sicurezza).",
  "2e8c7ea1": "Le icone dell'area di notifica dell'isola di destra sono più ravvicinate; nello stesso spazio entrano più icone. Vale solo per le icone dei programmi mostrate sull'isola, non per quelle nel pannello ^ né per gli indicatori di Windows (rete, audio, sicurezza).",

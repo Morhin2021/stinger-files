@@ -2508,7 +2508,6 @@
  "3e10ae30": "Cserélhető meghajtók",
  "f6c1940c": "Hálózati meghajtók",
  "e3f873e0": "Indexelendő meghajtók",
- "e0782fe3": "A hálózati meghajtók (SMB-megosztások) akkor kerülnek indexelésre, ha itt ki vannak jelölve: a változásokat figyeljük, az indexet pedig időnként újra bejárjuk. Ha nincs meghajtó kijelölve, a helyi meghajtók automatikusan indexelésre kerülnek.",
  "c37c3a51": "Keresés mindenhol",
  "3aae437a": "A jobb sziget értesítési területének ikonjai megtartják szokásos méretüket, és két sorban állnak: ugyanakkora szélességben kétszer annyi fér el. Csak a szigeten megjelenő programikonokra vonatkozik, a ^ panelben lévőkre és a Windows saját jelzőire (hálózat, hang, biztonság) nem.",
  "2e8c7ea1": "A jobb oldali sziget értesítésiterület-ikonjai közelebb kerülnek egymáshoz; ugyanazon a helyen több ikon fér el. Csak a szigeten megjelenő programikonokra vonatkozik, a ^ panelben lévőkre és a Windows saját jelzőire (hálózat, hang, biztonság) nem.",

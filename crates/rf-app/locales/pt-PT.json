@@ -2508,7 +2508,6 @@
  "3e10ae30": "Unidades removíveis",
  "f6c1940c": "Unidades de rede",
  "e3f873e0": "Unidades a indexar",
- "e0782fe3": "As unidades de rede (partilhas SMB) são indexadas quando escolhidas aqui: as alterações são vigiadas e o índice é novamente percorrido de vez em quando. Sem nenhuma unidade escolhida, as unidades locais são indexadas automaticamente.",
  "c37c3a51": "Pesquisar em toda a parte",
  "3aae437a": "Os ícones do tabuleiro na ilha direita mantêm o tamanho habitual e ficam em duas linhas: cabem o dobro na mesma largura. Aplica-se apenas aos ícones de programas mostrados na ilha, não aos do painel ^ nem aos indicadores do próprio Windows (rede, som, segurança).",
  "2e8c7ea1": "Os ícones da área de notificação da ilha direita ficam mais juntos; cabem mais ícones no mesmo espaço. Aplica-se apenas aos ícones de programas mostrados na ilha, não aos do painel ^ nem aos indicadores do próprio Windows (rede, som, segurança).",

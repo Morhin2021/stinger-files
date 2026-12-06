@@ -485,12 +485,22 @@ pub fn status() -> Vec<(PathBuf, State, usize, usize)> {
 
 /// The drives worth indexing: local, fixed, NTFS or ReFS. Cloud drives (Google Drive, a
 /// mounted share) and removable disks stay out: walking them would download files or wake disks.
+///
+/// SF-008: the drive Windows is on, and that one only. Every local drive was indexed unasked, and on a PC with eight of them (a 7 TB A:
+/// and a 930 GB C: among them) the app held 9,955 MB: each drive keeps its index in memory for as long as it runs. Any other drive is
+/// indexed once the user turns its switch on in Settings → Search, and there each drive is one more index of at most
+/// [`crate::nameindex::max_entries`] entries.
 pub fn local_roots(hard_drives: bool) -> Vec<PathBuf> {
+    let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
     crate::drives::list_drives()
         .into_iter()
         .filter(indexed_by_itself)
         // hard drives only when asked for (Settings): walking one is minutes of seeking that can be heard; unknown counts as an SSD
         .filter(|d| hard_drives || crate::drives::seek_penalty(&d.root) != Some(true))
+        .filter(|d| {
+            let want = system.trim_end_matches(':').chars().next().unwrap_or('C');
+            d.letter.eq_ignore_ascii_case(&want)
+        })
         .map(|d| d.root)
         .collect()
 }

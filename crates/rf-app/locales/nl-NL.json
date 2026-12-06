@@ -2508,7 +2508,6 @@
  "3e10ae30": "Verwisselbare schijven",
  "f6c1940c": "Netwerkschijven",
  "e3f873e0": "Te indexeren schijven",
- "e0782fe3": "Netwerkschijven (SMB-shares) worden geïndexeerd wanneer u ze hier kiest: wijzigingen worden in de gaten gehouden en de index wordt af en toe opnieuw doorlopen. Als er geen schijf is gekozen, worden lokale schijven automatisch geïndexeerd.",
  "c37c3a51": "Overal zoeken",
  "3aae437a": "De pictogrammen van het systeemvak in het rechtereiland houden hun gewone grootte en staan in twee rijen: in dezelfde breedte passen er twee keer zoveel. Geldt alleen voor de programmapictogrammen die op het eiland staan, niet voor die in het ^-paneel of de eigen indicatoren van Windows (netwerk, geluid, beveiliging).",
  "2e8c7ea1": "De systeemvakpictogrammen van het rechtereiland staan dichter bij elkaar; er passen meer pictogrammen in dezelfde ruimte. Geldt alleen voor de programmapictogrammen die op het eiland staan, niet voor die in het ^-paneel of de eigen indicatoren van Windows (netwerk, geluid, beveiliging).",

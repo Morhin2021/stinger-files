@@ -2508,7 +2508,6 @@
  "3e10ae30": "Flyttbara enheter",
  "f6c1940c": "Nätverksenheter",
  "e3f873e0": "Enheter att indexera",
- "e0782fe3": "Nätverksenheter (SMB-resurser) indexeras när de väljs här: ändringar övervakas och indexet läses om då och då. Om ingen enhet väljs indexeras lokala enheter automatiskt.",
  "c37c3a51": "Sök överallt",
  "3aae437a": "Ikonerna i meddelandefältet på höger ö behåller sin vanliga storlek och står i två rader: dubbelt så många får plats på samma bredd. Gäller bara programikonerna som visas på ön, inte dem i ^-panelen eller Windows egna indikatorer (nätverk, ljud, säkerhet).",
  "2e8c7ea1": "Ikonerna i meddelandefältet på den högra ön står tätare; fler ikoner ryms på samma yta. Gäller bara programikonerna som visas på ön, inte dem i ^-panelen eller Windows egna indikatorer (nätverk, ljud, säkerhet).",

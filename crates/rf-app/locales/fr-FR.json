@@ -2508,7 +2508,6 @@
  "3e10ae30": "Lecteurs amovibles",
  "f6c1940c": "Lecteurs réseau",
  "e3f873e0": "Lecteurs à indexer",
- "e0782fe3": "Les lecteurs réseau (partages SMB) sont indexés lorsqu'ils sont choisis ici : les modifications sont surveillées et l'index est reparcouru de temps à autre. Si aucun lecteur n'est choisi, les lecteurs locaux sont indexés automatiquement.",
  "c37c3a51": "Rechercher partout",
  "3aae437a": "Les icônes de la zone de notification de l’îlot droit gardent leur taille habituelle et se placent sur deux lignes : deux fois plus d’icônes tiennent dans la même largeur. S'applique uniquement aux icônes de programmes affichées sur l'îlot, pas à celles du panneau ^ ni aux indicateurs de Windows (réseau, son, sécurité).",
  "2e8c7ea1": "Les icônes de la zone de notification de l'îlot de droite sont plus rapprochées ; plus d'icônes tiennent dans le même espace. S'applique uniquement aux icônes de programmes affichées sur l'îlot, pas à celles du panneau ^ ni aux indicateurs de Windows (réseau, son, sécurité).",

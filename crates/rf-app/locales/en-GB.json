@@ -2508,7 +2508,6 @@
  "3e10ae30": "Removable drives",
  "f6c1940c": "Network drives",
  "e3f873e0": "Drives to index",
- "e0782fe3": "Network drives (SMB shares) are indexed when picked here: changes are watched and the index is walked again now and then. With no drive picked, local drives are indexed automatically.",
  "c37c3a51": "Search everywhere",
  "3aae437a": "The tray icons in the right island keep their usual size and stand in two rows: twice as many fit the same width. Applies only to the program icons shown on the island, not to those in the ^ panel or Windows' own indicators (network, sound, security).",
  "2e8c7ea1": "The tray icons of the right island stand closer together; more icons fit in the same room. Applies only to the program icons shown on the island, not to those in the ^ panel or Windows' own indicators (network, sound, security).",
