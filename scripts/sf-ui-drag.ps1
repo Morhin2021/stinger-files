@@ -112,8 +112,9 @@ try {
     $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
     $w = [int](($b.Width - 20) / 2); $h = [int]($b.Height - 60)
     [U]::ShowWindow($srcH, 3) | Out-Null; [U]::ShowWindow($dstH, 3) | Out-Null
-    [U]::SetWindowPos($srcH, [IntPtr]::Zero, $b.X + 5, $b.Y + 40, $w, $h, 0x0040) | Out-Null
-    [U]::SetWindowPos($dstH, [IntPtr]::Zero, $b.X + 15 + $w, $b.Y + 40, $w, $h, 0x0040) | Out-Null
+    # (topmost for the test: otherwise the editor window stays above them and the drop would land on the editor)
+    [U]::SetWindowPos($srcH, [IntPtr](-1), $b.X + 5, $b.Y + 40, $w, $h, 0x0040) | Out-Null
+    [U]::SetWindowPos($dstH, [IntPtr](-1), $b.X + 15 + $w, $b.Y + 40, $w, $h, 0x0040) | Out-Null
     Start-Sleep -Milliseconds 800
     # (the rows of the listing start about 280 px below the top of the window: measured with sf-ui-probe.ps1)
     $sx = $b.X + 5 + [int]($w / 2); $sy = $b.Y + 40 + 340
