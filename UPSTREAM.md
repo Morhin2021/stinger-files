@@ -53,8 +53,9 @@ Then re-check each customization:
 | SF-002 | `stinger::NAME`, the About name card, and `rustyfiles.rc` still say "Stinger Files". |
 | SF-003 | `STINGER_FORK` still guards `manager()` and `startup()`. |
 | SF-004 | `stinger.rs`, the settings fields, the card and `stinger::spawn_checks` are still wired in `lib.rs`. |
-| SF-007 | `dnd::is_invalid_drop_as` still keeps the running drag's verdict (`DropVerdict`), and its test passes. |
-| SF-005/006 | Still planned / in progress as recorded. |
+| SF-007 | `dnd::is_invalid_drop_as` still keeps the running drag's verdict (`DropVerdict`), `dnd::hdrop_paths` is still the one-pass reader of `CF_HDROP` (clipboard and the harness), and the tests pass. |
+| SF-005 | `fastcopy` still has `Resolve::KeepNewer`/`KeepOlder`, `Conflict::effective` and the file-vs-folder rule; `conflict_dialog.rs` still builds its list with `uniform_list` and has the compare and bulk header. |
+| SF-006 | `settings::MenuPrefs.shell_exts` exists, `shell_exts::apply`/`remember` are called from `split_shell_items`, `load_shell_more` and the "New" submenu, and the Settings card is in the "Sağ tık menüsü" section. |
 
 Update `UPSTREAM_BASE` in `crates/rf-app/src/stinger.rs` to the merged tag, then commit:
 

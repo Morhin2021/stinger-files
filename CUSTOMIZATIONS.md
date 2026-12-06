@@ -94,32 +94,53 @@ written. Test copies (`RUSTYFILES_CONFIG_DIR`) and side processes do not check.
 
 ---
 
-## SF-005 — Windows 11-style conflict manager 🔜
+## SF-005 — Windows 11-style conflict manager ✅
 
-**What it should do.** Replace the single conflict dialog with a manager: a virtualized list of conflicts
-with columns (name, full path, size, created, modified, type, source, destination), the actions **Replace,
-Skip, Rename both, Keep newer, Keep older, Manual choice, Apply to all**, on-demand **SHA-256** (never
-automatic), bulk selection, folder conflicts/merges and identical files handled explicitly, and overwrite
-only by an explicit policy.
+**What.** The conflict window is a manager now. A copy or move that meets conflicts opens a virtualized list
+(`uniform_list`, no 200-row cap), with an **apply to all** header and six answers per row: **Replace, Skip,
+Keep both, Keep newer, Keep older** and **choose each**. "Keep newer"/"Keep older" are resolved once in the
+engine from the two files' timestamps (`Conflict::effective`), so the copy path never sees a half-answered
+conflict; a file meeting a folder always becomes "keep both". A row can compute **SHA-256** on demand
+(`rf_win::hash::compute`, off the UI thread) and is told when the two files are identical. Only **Replace**
+overwrites, and only under the chosen policy.
 
-**Why it is not in this build.** It replaces `crates/rf-app/src/conflict_dialog.rs` and the conflict handling
-in `ops.rs`, which is a large, self-contained subsystem; doing it safely needs its own design pass. The
-architecture hook is already there: conflict resolution is centralised in `conflict_dialog`, so a manager can
-grow beside it behind a feature flag without touching the copy engine.
+**Where.** `crates/rf-win/src/fastcopy.rs` (`Resolve::KeepNewer`/`KeepOlder`, `Conflict::effective`,
+`src_is_newer`/`dst_newer`, `Plan::resolve`), `crates/rf-app/src/conflict_dialog.rs` (the list, the compare,
+the bulk header), i18n keys in `i18n_en.rs` and `locales/`.
+
+**Tests.** The `fastcopy` conflict tests (28 in the module) cover the newer/older matrix and the file-vs-folder
+rule; 3 dialog tests; the i18n source check is clean.
+
+**Commit.** `Stinger: SF-005 Windows 11 conflict manager (keep newer/older, virtualized list, bulk apply,
+content compare)` (`28102d9c`).
 
 ---
 
-## SF-006 — Customizable context menu (Settings section) 🔜
+## SF-006 — Customizable shell extensions in our context menu ✅
 
-**What it should do.** A settings section that lists the built-in context-menu commands, detects installed
-shell extensions, and lets the user pin commands/submenus to the main menu, drag-reorder, hide, move between
-main and secondary menus, add separators/groups, save/restore defaults, import/export, choose icons and nest
-submenus — with fast, non-blocking opening and without touching the global Windows context menu.
+**What.** Settings > "Sağ tık menüsü" gets a **"Shell extensions"** card. Every Windows extension that has
+appeared in our menus is listed by name and can be **moved up/down** (the list order is the menu order),
+**pinned** above the rest (after a separator), **hidden**, or **grouped** into a submenu (a prompt asks for
+the group's name; an empty name keeps it in the main menu). **Reset** in the card's header forgets the whole
+arrangement. The arrangement applies to "Show more options", the background menu and the "New" submenu; the
+built-in commands keep their own switches in the same section. Nothing in the global Windows menu is touched,
+and opening stays as fast as before: the arrangement only filters and reorders the list the shell returned.
 
-**Why it is not in this build.** The menu is built procedurally in `crates/rf-app/src/ctx_menu.rs` and
-`fluent_menu.rs`; a configurable model on top of it is a large feature that needs its own design and testing.
-The hook: menu building already reads `Settings` (`menu` preferences), so a data-driven model can be added
-without a rewrite.
+**Keys.** An extension is identified by its lowercase verb when the shell gives one (language-independent),
+else by `label:<normalized label>` (accelerator markers and extra spaces removed). A newly seen extension
+joins the list's end; the settings file is written once the menu work settles, and only when something new
+was added.
+
+**Where.** `crates/rf-app/src/shell_exts.rs` (keys, remember, apply, grouping, the note-and-save hook),
+`crates/rf-app/src/settings.rs` (`MenuPrefs.shell_exts`, `ShellExtPref`), `crates/rf-app/src/ctx_menu.rs`
+(`split_shell_items`, `load_shell_more`, the "New" submenu), `crates/rf-app/src/settings_view.rs` (the card).
+
+**Tests.** `shell_exts::tests` (9): verb/label keys, registration and label refresh, hide + pin + separator,
+order and unknown items, one submenu per group, the shell's sections kept, an empty list left untouched,
+everything hidden, and an older settings file without the key that still round-trips an arrangement.
+
+**Commit.** `Stinger: SF-006 shell extension customization (hide, pin, order, group) in Settings > context
+menu` (`ddff1444`).
 
 ---
 
@@ -160,3 +181,20 @@ paid per item, three times over:
 returned for the same drag/target; another target is computed), `a_large_selection_is_dragged_as_a_file_list_with_every_path`
 (the `CF_HDROP` block names every item, read back as a drop target reads it), plus the existing
 `transfer_rules`, `builds_data_object` and `is_invalid_drop` assertions.
+
+**Follow-up (2026-12-06): reading the list back.** `DragQueryFileW` walks the block from its start for every
+index, so a drop target that reads N paths costs O(N²) inside Windows: the 256,000-folder integration run
+spent **1037 s** reading the list back (while building it took 0.047 s). `dnd::hdrop_paths` now reads the
+`DROPFILES` block in one pass and is used by clipboard paste, with the Windows loop kept as the fallback for
+ANSI or unreadable blocks. Measured on the same machine: 50,000 paths **37.703 s → 0.010 s**, 256,000 paths
+**1037 s → 0.032 s**, every path identical. `hdrop_paths` is also the harness's reader, and Windows' own
+reader still verifies the same list at 50,000.
+
+**Where (follow-up).** `crates/rf-win/src/dnd.rs` (`hdrop_paths`), `crates/rf-win/src/clipboard.rs`
+(`get_files`), `crates/rf-win/examples/drag_integration.rs` (the harness, with `--payload-only`).
+
+**Tests (follow-up).** `the_one_pass_reader_handles_unicode_empty_and_broken_lists`, and the 256k/50k
+integration runs recorded in `BENCHMARKS.md`.
+
+**Commit (follow-up).** `Stinger: SF-007 verification + one-pass CF_HDROP reader (256k drags: 1037s ->
+0.03s); 256k/50k integration runs` (`5bd6dfd8`).

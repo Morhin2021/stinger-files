@@ -66,6 +66,21 @@ thread at `DragEnter`/`Drop` (not our crate). Full account in `CUSTOMIZATIONS.md
 |-------|--------|-------|
 | 50,000 | **2.21 s** | **0.01 s** |
 
+**Reading the list back (2026-12-06).** The harness `drag_integration` builds the drag payload from a real
+512,000-folder/256,000-file tree and reads it back both ways. `DragQueryFileW` walks the block from its start
+for every index, so reading N paths is O(N²) *inside Windows*:
+
+| Items | `DragQueryFileW` (per item) | `dnd::hdrop_paths` (one pass) |
+|-------|-----------------------------|-------------------------------|
+| 50,000 | 37.703 s | **0.010 s** |
+| 256,000 | **1037 s** (first run) | **0.032 s** |
+
+Building the 256,000-item payload itself: **0.047 s**. Paths identical in every run; `DragQueryFileW` still
+verified the same list at 50,000. The 256,000-item full run (same volume, scratch folder): tree creation
+221.5 s (SSD cache warm: 100.7 s on the second run), copy 195.0 s, same-volume move 79.8 s, cancel audit
+passed with every one of the 256,000 files present exactly once after cancelling mid-run. The 50,000-item full
+run: copy 48.0 s, move 22.4 s, cancel audit passed.
+
 Where the 2.21 s went (same example run, timed in parts at 50,000 items):
 
 | Step | Time |
