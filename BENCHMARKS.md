@@ -10,14 +10,21 @@ within a single machine.
 |---------|--------|
 | `cargo test -p rf-app --lib --no-run` (cold, deps from scratch) | ≈ 3 m 07 s |
 | `cargo test -p rf-app --lib --no-run` (incremental) | ≈ 18 s |
-| `cargo test -p rf-app --lib` | ≈ 7 s, 1298 passed / 1 environmental failure (see below) |
+| `cargo test -p rf-app --lib` | ≈ 10 s, 1297 passed / 2 failures (both environmental, below) |
+| `cargo test -p rf-win --lib` | ≈ 10 s, 2473 passed / 3 failures (all environmental, below) |
 
-### The one failing test
+### The failing tests on this machine (none from the fork)
 
-`icon_theme::tests::special_folders_get_their_own_icon_names_without_leaking_to_subfolders` fails **on this
-machine only**: the Windows `Documents` known folder is redirected into OneDrive with the localized name
-`Документы`, so the test's hard-coded English `Documents` path does not resolve. It is unrelated to the fork
-and fails the same way on a clean upstream checkout here.
+- `rf-app` `icon_theme::tests::special_folders_...`: the Windows `Documents` known folder is redirected into
+  OneDrive with the localized name `Документы`, so the test's hard-coded English `Documents` path does not
+  resolve. Fails the same way on a clean upstream checkout here.
+- `rf-app` `transfer_view::tests::speeds_are_in_the_apps_own_sizes`: **flaky** — its own comment says another
+  test walks through every interface language at the same time, and the speed's unit suffix follows the current
+  language (`/s`, `/sn`, `/วินาที`).
+- `rf-win` `default_fm::tests::enable_disable_in_scratch_key` (writes the real `HKCU` default-file-manager
+  keys), `dock::island::tests::a_popup_..._has_no_frame_left` (depends on DWM rounding and the display
+  configuration) and `look::pdf::tests::renders_a_page` (PDF/font rasterization). These modules are untouched by
+  the fork, so the failures are not from it; none of them touch drag-and-drop.
 
 ## Mass drag-and-drop scenario (SF-007)
 
