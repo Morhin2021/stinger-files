@@ -3,6 +3,27 @@
 Short rules for a tool that writes code here (and for the person driving it). The human version is
 [CONTRIBUTING.md](CONTRIBUTING.md); where the two differ, this file is the stricter one.
 
+## This checkout is the Stinger Files fork
+
+This repository is a **local fork** of rustyfiles called **Stinger Files** (branch `stinger/main`). It builds
+and runs beside the official app and must never be replaced by it. Before changing anything:
+
+1. Read **[CUSTOMIZATIONS.md](CUSTOMIZATIONS.md)** — the index of every fork change (IDs `SF-*`), with the
+   files, tests and commits. A rebase on a newer upstream release must re-apply each one.
+2. Read **[UPSTREAM.md](UPSTREAM.md)** — how upstream is tracked and merged, and how to roll back.
+3. Read **[CHANGELOG_STINGER.md](CHANGELOG_STINGER.md)** and **[BENCHMARKS.md](BENCHMARKS.md)**.
+
+Fork rules that add to the ones below:
+
+- **Never re-enable the upstream updater.** `installer::STINGER_FORK` must stay on: Velopack must find no
+  source and must not auto-apply, so an official `rustyfiles.exe` can never overwrite this build (SF-003).
+- **Upstream releases are reported, not installed** (SF-004, `crates/rf-app/src/stinger.rs`). Keep it
+  notification-only and one request per interval.
+- **Keep the fork's changes modular** and anchored in `CUSTOMIZATIONS.md`; a change without an `SF-*` entry is
+  incomplete.
+- The general rules below (one change per commit, no `cargo fmt`, comments say why, tests for logic) apply
+  here too.
+
 ## Before you write anything
 
 1. **Work from today's `main` of `gelenmedya/rustyfiles`.** Fixes land every day. In a fork, `origin`
