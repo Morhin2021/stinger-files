@@ -47,45 +47,42 @@ Each change has an `SF-*` id and a full technical note in [CUSTOMIZATIONS.md](CU
   and drag-and-drop engine that survives six-figure selections, and one instance that answers folder opens in
   ~0.1 s whether or not it runs elevated.
 
-## Performance: Stinger Files vs Rusty Files
+## Folders open instantly
 
-All numbers measured on the fork's development machine (Windows 11 x64, SSD). Methods, test names and the exact
-commands are in [BENCHMARKS.md](BENCHMARKS.md) — they are indicative, not a promise.
-
-> **Note:** path-list processing speedup ≠ physical move speedup. Indexing load reduction partly from smaller scan scope.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/perf-comparison.png">
-  <img alt="Performance comparison: Stinger Files vs Rusty Files — horizontal bars with before/after values and speedup factors" src="docs/readme/perf-comparison.png" width="100%">
-</picture>
-
-<sub>Key improvements: drag payload 50k files 2.21 s → 0.01 s (221×); reading 256k drop list 1037 s → 0.032 s (32,400×);
-Ctrl+X 356k items ~17 min → 0.135 s (7,500×); folder open with elevated instance 4282 ms → 64 ms (67×);
-background indexing RAM 1358+ MB → 204–211 MB (6.4×↓). See BENCHMARKS.md for methodology.</sub>
-
-## Massive File Operations — Real Measurements
-
-Stinger Files v1.1.3-stinger.2. Windows 11 x64, SSD, 256,000 folders (each with subfolder + file) = 768,000 objects.
-Single NTFS volume, warm SSD cache. Synthetic test — not a universal guarantee.
+With SF-010 the instance mutex and hand-over pipe use a shared security descriptor (Medium integrity label).
+A medium-integrity Explorer or browser can reach an elevated Stinger Files instance directly — no 3 s wait,
+no extra processes spawned.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/massive-ops.png">
-  <img alt="Massive file operations: copy/move/cancel times, clipboard set/get speeds, peak RAM, UI latency, timeouts" src="docs/readme/massive-ops.png" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/promo-open-speed.png">
+  <img alt="Folders open instantly — 64 ms handoff, up to 67× faster with elevated instance" src="docs/readme/promo-open-speed.png" width="100%">
 </picture>
 
-<sub>256k folder copy 89.9 s, move 79.8 s; clipboard set 356k items 0.135 s, get 0.075 s;
-peak receiver RAM 598 MB at 356k; max UI latency 111 ms; zero UI timeouts.</sub>
+<sub>Measured on one Windows 11 x64 machine. Relative results vary by hardware. See <a href="BENCHMARKS.md">BENCHMARKS.md</a> for methodology.</sub>
 
-## Feature Comparison
+## Massive drag-and-drop without UI freeze
 
-Upstream features (●) and fork additions (◆). Base: Rusty Files v1.1.3 → Stinger Files v1.1.3-stinger.2
+SF-007 replaces the per-frame O(N²) drop-target validation with a single cached verdict per target, and serves
+large selections as a plain CF_HDROP block instead of a shell item list. The UI thread never walks the selection.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/feature-comparison.png">
-  <img alt="Feature comparison table: Rusty Files vs Stinger Files with checkmarks for upstream and fork additions" src="docs/readme/feature-comparison.png" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/promo-massive-ops.png">
+  <img alt="Massive drag-and-drop — 256,000 folders, max UI latency 111 ms, 0 timeouts" src="docs/readme/promo-massive-ops.png" width="100%">
 </picture>
 
-<sub>● — from upstream &nbsp; ◆ — fork addition (SF-001…SF-012)</sub>
+<sub>256,000 folders tested (768,000 objects). 356,000 folders also verified. Single NTFS volume, warm SSD cache. See <a href="BENCHMARKS.md">BENCHMARKS.md</a> for methodology.</sub>
+
+## Large selections handled in milliseconds
+
+SF-008 skips the expensive CIDA (Shell IDList Array) for selections > 4,096 items. A linear CF_HDROP list is
+built in one pass — the system clipboard stays responsive, RAM stays in MBs, CPU stays idle.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/promo-large-selections.png">
+  <img alt="Large selections — clipboard set 0.135 s, get 0.075 s, 356,000 folders" src="docs/readme/promo-large-selections.png" width="100%">
+</picture>
+
+<sub>CIDA skipped for >4,096 items. System clipboard never blocked. See <a href="BENCHMARKS.md">BENCHMARKS.md</a> for methodology.</sub>
 
 ## Screenshots
 

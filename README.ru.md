@@ -49,45 +49,39 @@ upstream **v1.1.3**: те же возможности, то же располо�
   изменится, движки буфера обмена и перетаскивания, переживающие выделения из сотен тысяч файлов, и один
   экземпляр, который отвечает на открытие папки за ~0,1 с — с правами администратора или без них.
 
-## Производительность: Stinger Files vs Rusty Files
+## Папки открываются мгновенно
 
-Все числа получены на машине разработки форка (Windows 11 x64, SSD). Методика, названия тестов и команды — в
-[BENCHMARKS.md](BENCHMARKS.md); это ориентир, а не обещание.
-
-> **Примечание:** ускорение обработки списка путей ≠ ускорение физического перемещения. Снижение нагрузки индексации частично связано с уменьшением области сканирования.
+SF-010 использует общий дескриптор безопасности (mandatory label Medium) для мьютекса экземпляра и pipe передачи.
+Средний по правам Проводник или браузер сразу добирается до elevated-инстанса Stinger Files — без 3-секундного ожидания и без спавна лишних процессов.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/perf-comparison-ru.png">
-  <img alt="Сравнение производительности: Stinger Files vs Rusty Files — горизонтальные диаграммы с before/after и коэффициентами ускорения" src="docs/readme/perf-comparison-ru.png" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/promo-open-speed-ru.png">
+  <img alt="Папки открываются мгновенно — 64 мс передача, до 67× быстрее с elevated-инстансом" src="docs/readme/promo-open-speed-ru.png" width="100%">
 </picture>
 
-<sub>Ключевые улучшения: drag payload 50k файлов 2,21 с → 0,01 с (221×); чтение списка 256k 1037 с → 0,032 с (32 400×);
-Ctrl+X 356k элементов ~17 мин → 0,135 с (7 500×); открытие папки при elevated-инстансе 4282 мс → 64 мс (67×);
-RAM фоновой индексации 1358+ МБ → 204–211 МБ (6,4×↓). Методика в BENCHMARKS.md.</sub>
+<sub>Замер на одной Windows 11 x64 машине. Относительные результаты зависят от железа. Методика в <a href="BENCHMARKS.md">BENCHMARKS.md</a>.</sub>
 
-## Массовые файловые операции — реальные замеры
+## Массовое перетаскивание без зависаний UI
 
-Stinger Files v1.1.3-stinger.2. Windows 11 x64, SSD, 256 000 папок (каждая с подпапкой и файлом) = 768 000 объектов.
-Один том NTFS, прогретый кэш SSD. Синтетический тест — не универсальная гарантия.
+SF-007 заменяет per-frame O(N²) валидацию цели на один закэшированный вердикт на цель, а большие выделения отдаёт как plain CF_HDROP вместо shell item list. UI-поток не перебирает выделение.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/massive-ops-ru.png">
-  <img alt="Массовые файловые операции: время копирования/перемещения/отмены, скорость буфера обмена, пиковая RAM, задержка UI, таймауты" src="docs/readme/massive-ops-ru.png" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/promo-massive-ops-ru.png">
+  <img alt="Массовое перетаскивание — 256 000 папок, макс. задержка UI 111 мс, 0 таймаутов" src="docs/readme/promo-massive-ops-ru.png" width="100%">
 </picture>
 
-<sub>Копирование 256k папок 89,9 с, перемещение 79,8 с; буфер обмена запись 356k 0,135 с, чтение 0,075 с;
-пиковая RAM приёмника 598 МБ при 356k; макс. задержка UI 111 мс; 0 таймаутов интерфейса.</sub>
+<sub>Протестировано 256 000 папок (768 000 объектов). 356 000 папок также проверено. Один том NTFS, прогретый SSD-кэш. Методика в <a href="BENCHMARKS.md">BENCHMARKS.md</a>.</sub>
 
-## Сравнение возможностей
+## Большие выделения — за миллисекунды
 
-Функции upstream (●) и доработки форка (◆). База: Rusty Files v1.1.3 → Stinger Files v1.1.3-stinger.2
+SF-008 пропускает дорогой CIDA (Shell IDList Array) для выделений > 4096 элементов. Линейный CF_HDROP список строится за один проход — буфер обмена остаётся отзывчивым, RAM в мегабайтах, CPU в покое.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/feature-comparison-ru.png">
-  <img alt="Таблица сравнения возможностей: Rusty Files vs Stinger Files с отметками upstream и форка" src="docs/readme/feature-comparison-ru.png" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/promo-large-selections-ru.png">
+  <img alt="Большие выделения — запись в буфер 0,135 с, чтение 0,075 с, 356 000 папок" src="docs/readme/promo-large-selections-ru.png" width="100%">
 </picture>
 
-<sub>● — из upstream &nbsp; ◆ — доработка форка (SF-001…SF-012)</sub>
+<sub>CIDA пропускается для >4096 элементов. Системный буфер обмена не блокируется. Методика в <a href="BENCHMARKS.md">BENCHMARKS.md</a>.</sub>
 
 ## Скриншоты
 
