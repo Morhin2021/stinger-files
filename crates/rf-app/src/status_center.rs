@@ -1462,11 +1462,12 @@ pub fn compress_rar_split(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: 
     start(cx, title, move |t| {
         let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
-        for (i, &(start, end)) in archive_ranges(sources.len(), archives).iter().enumerate() {
+        let ranges = archive_ranges(sources.len(), archives);
+        for (i, &(start, end)) in ranges.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(false);
             }
-            let part = archive_part_path(&dest, "rar", i, archives);
+            let part = archive_part_path(&dest, "rar", i, ranges.len());
             match rf_archive::compress_rar(&sources[start..end], &part, level, password.as_deref(), &mut prog, &|| cancel.load(Ordering::Relaxed)) {
                 Ok(_) => {}
                 Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => return Ok(false),
@@ -1487,8 +1488,15 @@ fn archive_title(sources: &[std::path::PathBuf], dest: &Path, archives: usize) -
 }
 
 /// How the selection is cut into independent archives: equal first parts, the remainder in the last. Pure.
+///
+/// SF-015: an empty selection is no archive at all (a part with `start == end` would be an empty archive), and a
+/// request for more archives than items is clamped to one item per archive. The caller's loop is sequential, so a
+/// huge number never starts a huge number of compressors at once.
 fn archive_ranges(total: usize, archives: usize) -> Vec<(usize, usize)> {
-    let count = archives.max(1).min(total.max(1));
+    if total == 0 {
+        return Vec::new();
+    }
+    let count = archives.max(1).min(total);
     if count <= 1 {
         return vec![(0, total)];
     }
@@ -1499,6 +1507,7 @@ fn archive_ranges(total: usize, archives: usize) -> Vec<(usize, usize)> {
             let end = if i + 1 == count { total } else { start + base };
             (start, end)
         })
+        .filter(|(start, end)| start < end)
         .collect()
 }
 
@@ -2085,7 +2094,34 @@ mod tests {
         assert_eq!(super::archive_ranges(82_000, 4), vec![(0, 20_500), (20_500, 41_000), (41_000, 61_500), (61_500, 82_000)]);
         assert_eq!(super::archive_ranges(82_001, 4).last(), Some(&(61_500, 82_001)), "the remainder is in the last archive");
         assert_eq!(super::archive_ranges(2, 10), vec![(0, 1), (1, 2)], "never more archives than items");
-        assert_eq!(super::archive_ranges(0, 4), vec![(0, 0)], "nothing selected: one empty run");
+        assert_eq!(super::archive_ranges(0, 4), Vec::<(usize, usize)>::new(), "nothing selected: no archive, not an empty one");
+    }
+
+    /// SF-015: arbitrary counts (1, 4, 10, 15, 25, 100) never make an empty part, keep the equal split, and put the
+    /// remainder in the last archive.
+    #[test]
+    fn arbitrary_counts_never_make_an_empty_archive() {
+        for total in [1usize, 2, 4, 10, 15, 25, 100] {
+            for count in [1usize, 4, 10, 15, 25, 100] {
+                let ranges = super::archive_ranges(total, count);
+                let expected = count.min(total);
+                assert_eq!(ranges.len(), expected, "total {total}, count {count}");
+                assert!(ranges.iter().all(|(s, e)| s < e), "no empty part: total {total}, count {count}: {ranges:?}");
+                assert_eq!(ranges.first().map(|r| r.0), Some(0));
+                assert_eq!(ranges.last().map(|r| r.1), Some(total));
+                for w in ranges.windows(2) {
+                    assert_eq!(w[0].1, w[1].0, "contiguous: total {total}, count {count}");
+                }
+                if expected > 1 {
+                    let base = total / expected;
+                    for (s, e) in &ranges[..expected - 1] {
+                        assert_eq!(e - s, base, "equal first parts: total {total}, count {count}");
+                    }
+                    let (s, e) = ranges[expected - 1];
+                    assert!(e - s >= base, "the remainder is in the last: total {total}, count {count}");
+                }
+            }
+        }
     }
 
     /// Stinger Files: four independent archives are real ZIP files, each with its share; the last has the remainder.
@@ -2110,6 +2146,45 @@ mod tests {
         super::compress_many(&sources, &dest, rf_archive::Format::Zip, 0, &opts, 4, &mut progress, &|| false).unwrap();
         let counts: Vec<usize> = (1..=4).map(|i| rf_archive::list(&dir.join(format!("result-{i}.zip"))).unwrap().len()).collect();
         assert_eq!(counts, vec![2, 2, 2, 4], "ten items in four archives: three pairs and the last four");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SF-015: the requested counts are written as that many real ZIP files, each non-empty, and every item lands in
+    /// exactly one of them.
+    #[test]
+    fn one_four_ten_fifteen_twentyfive_and_a_hundred_independent_archives_are_written() {
+        let dir = std::env::temp_dir().join(format!(
+            "rf-archive-counts-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let opts = rf_archive::CompressOptions::default();
+        for count in [1usize, 4, 10, 15, 25, 100] {
+            let sub = dir.join(format!("n{count}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            let total = count.max(4);
+            let sources: Vec<std::path::PathBuf> = (0..total)
+                .map(|i| {
+                    let f = sub.join(format!("i{i}.txt"));
+                    std::fs::write(&f, format!("item {i}")).unwrap();
+                    f
+                })
+                .collect();
+            let dest = sub.join("result.zip");
+            let mut progress = |_: rf_archive::Progress| {};
+            super::compress_many(&sources, &dest, rf_archive::Format::Zip, 0, &opts, count, &mut progress, &|| false).unwrap();
+            let made = count.min(total);
+            let counts: Vec<usize> = (1..=made)
+                .map(|i| {
+                    let p = if made <= 1 { dest.clone() } else { sub.join(format!("result-{i}.zip")) };
+                    rf_archive::list(&p).unwrap().len()
+                })
+                .collect();
+            assert_eq!(counts.iter().sum::<usize>(), total, "every item lands in one archive (count {count})");
+            assert!(counts.iter().all(|&n| n > 0), "no empty archive (count {count}): {counts:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1419,15 +1419,22 @@ fn compress(cx: &mut App, items: Vec<PathBuf>, format: rf_archive::Format) {
 
 /// Files' "Create archive" dialog: name, format and compression level.
 fn create_archive_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
-    use crate::prompt::{Button, Choice, Kind};
+    use crate::prompt::{Button, Choice, Kind, Number};
+    use gpui_kit::component::input::InputState;
     let Some((dir, stem)) = archive_stem(&items) else { return };
     let count = items.len();
     let format = std::rc::Rc::new(std::cell::Cell::new(0usize));
     let level = std::rc::Rc::new(std::cell::Cell::new(2usize));
     let protect = std::rc::Rc::new(std::cell::Cell::new(0usize));
     let split = std::rc::Rc::new(std::cell::Cell::new(0usize));
-    let archives = std::rc::Rc::new(std::cell::Cell::new(0usize));
     let dict = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    // SF-015: an editable whole number instead of the fixed 1..10 list. The typed text is the source of truth; the
+    // − / + buttons and the quick chips only write into it.
+    let archives_input = cx.new(|cx| {
+        let mut s = InputState::new(window, cx).placeholder("1");
+        s.set_value("1", window, cx);
+        s
+    });
     // (None = RAR, WinRAR's format: offered only when its Rar.exe is installed)
     let mut formats = vec![
         ("ZIP", Some(rf_archive::Format::Zip)),
@@ -1454,18 +1461,20 @@ fn create_archive_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App)
             options: std::iter::once(SharedString::from(t!("Yok"))).chain(SPLIT_SIZES.iter().map(|(n, _)| SharedString::from(*n))).collect(),
             selected: split.clone(),
         },
-        // Stinger: how many independent archives one "Create archive" writes (see status_center::compress_opts_split)
-        Choice {
-            label: t!("Bağımsız arşiv sayısı").into(),
-            options: ARCHIVE_COUNTS.iter().map(|n| SharedString::from(n.to_string())).collect(),
-            selected: archives.clone(),
-        },
         Choice {
             label: t!("Sözlük boyutu (7z)").into(),
             options: std::iter::once(SharedString::from(t!("Otomatik"))).chain(DICT_SIZES.iter().map(|(n, _)| SharedString::from(*n))).collect(),
             selected: dict.clone(),
         },
     ];
+    // Stinger: how many independent archives one "Create archive" writes (see status_center::compress_opts_split)
+    let numbers = vec![Number {
+        label: t!("Bağımsız arşiv sayısı").into(),
+        input: archives_input.clone(),
+        min: 1,
+        max: count.max(1),
+        presets: vec![1, 2, 4, 10],
+    }];
     let create = Button::new(t!("Oluştur"), Kind::Primary, move |name, window, cx| {
         let name = name.unwrap_or_default();
         let name = name.trim();
@@ -1479,7 +1488,15 @@ fn create_archive_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App)
         let fmt = formats.get(format.get()).and_then(|f| f.1);
         let volume_size = split.get().checked_sub(1).and_then(|i| SPLIT_SIZES.get(i)).map(|s| s.1);
         let dict_size = dict.get().checked_sub(1).and_then(|i| DICT_SIZES.get(i)).map(|s| s.1);
-        let archive_count = ARCHIVE_COUNTS[archives.get().min(ARCHIVE_COUNTS.len() - 1)];
+        // SF-015: the typed number is the answer. A value above the selection would make empty archives, and 0 or
+        // text is not a number: both keep the dialog open with a message instead of silently changing the request.
+        let archive_count = match archives_input.read(cx).value().trim().parse::<usize>() {
+            Ok(n) if n >= 1 && n <= count.max(1) => n,
+            Ok(n) if n > count.max(1) => {
+                return Err(t!("En fazla {n} arşiv oluşturulabilir").replace("{n}", &count.max(1).to_string()).into());
+            }
+            _ => return Err(t!("Bağımsız arşiv sayısı pozitif bir tam sayı olmalı").into()),
+        };
         let Some(fmt) = fmt else {
             if volume_size.is_some() {
                 return Err(t!("RAR parçalara bölünemiyor; ZIP ya da 7z seçin").into());
@@ -1514,19 +1531,17 @@ fn create_archive_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App)
         crate::status_center::compress_opts_split(cx, items.clone(), dest, fmt, lvl, opts, archive_count);
         Ok(())
     });
-    crate::prompt::show_with(
+    crate::prompt::show_with_numbers(
         t!("Arşiv oluştur"),
         Some(format!("{} — {}", crate::i18n::items(count),t!("uzantı biçime göre eklenir"))),
         Some((stem, t!("Arşiv adı").to_string())),
         choices,
+        numbers,
         vec![create, Button::cancel()],
         window,
         cx,
     );
 }
-
-/// Stinger: how many independent archives one "Create archive" makes (index 0 = one, the default).
-const ARCHIVE_COUNTS: [usize; 8] = [1, 2, 3, 4, 5, 6, 8, 10];
 
 /// "Split into parts" sizes: e-mail attachments, a CD, FAT32's file limit (4 GB less 1 MB).
 const SPLIT_SIZES: &[(&str, u64)] = &[("25 MB", 25 << 20), ("100 MB", 100 << 20), ("700 MB", 700 << 20), ("1 GB", 1 << 30), ("4 GB", (4 << 30) - (1 << 20))];

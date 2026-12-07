@@ -55,6 +55,18 @@ pub struct Check {
     pub on: Rc<std::cell::Cell<bool>>,
 }
 
+/// A whole-number row with an editable text box and − / + buttons (SF-015: how many independent archives one
+/// "Create archive" writes). The caller creates the [`InputState`] and reads it in its button handler; `min` and
+/// `max` bound the buttons, and the caller validates the typed text (a value out of range is an error, not a silent
+/// change). `presets` are quick values drawn as small chips (the old 1–10 choices).
+pub struct Number {
+    pub label: SharedString,
+    pub input: Entity<InputState>,
+    pub min: usize,
+    pub max: usize,
+    pub presets: Vec<usize>,
+}
+
 pub struct DialogView {
     title: SharedString,
     message: Option<SharedString>,
@@ -65,6 +77,7 @@ pub struct DialogView {
     masked: bool,
     choices: Vec<Choice>,
     checks: Vec<Check>,
+    numbers: Vec<Number>,
     buttons: Vec<Button>,
     focus: FocusHandle,
     /// The button the keyboard is on: it carries a ring, Enter and Space press it, Tab, Shift+Tab and the arrows move it. It starts on the
@@ -80,7 +93,7 @@ pub struct DialogView {
     owner: Option<AnyWindowHandle>,
     glass: Option<crate::glass_watch::PopupGlass>,
     _glass_watch: Option<Task<()>>,
-    _sub: Option<Subscription>,
+    _subs: Vec<Subscription>,
 }
 
 /// A dialog laid out around a big symbol, as Windows' own "File In Use" is: the symbol on the left; on the right the title, the item
@@ -119,7 +132,23 @@ pub fn show_with(
     window: &mut Window,
     cx: &mut App,
 ) {
-    show_inner(title, message, input, false, choices, Vec::new(), buttons, None, window, cx)
+    show_inner(title, message, input, false, choices, Vec::new(), Vec::new(), buttons, None, window, cx)
+}
+
+/// `show_with` plus whole-number rows (an editable value with − / + buttons and quick chips). The caller owns the
+/// [`InputState`] of each number and reads it in its button handler.
+#[allow(clippy::too_many_arguments)]
+pub fn show_with_numbers(
+    title: impl Into<SharedString>,
+    message: Option<String>,
+    input: Option<(String, String)>,
+    choices: Vec<Choice>,
+    numbers: Vec<Number>,
+    buttons: Vec<Button>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    show_inner(title, message, input, false, choices, Vec::new(), numbers, buttons, None, window, cx)
 }
 
 /// A plain notice with one button.
@@ -176,13 +205,13 @@ pub fn pick_rich(
             })
         })
         .collect();
-    show_inner(title, Some(message), None, false, Vec::new(), Vec::new(), buttons, rich, window, cx);
+    show_inner(title, Some(message), None, false, Vec::new(), Vec::new(), Vec::new(), buttons, rich, window, cx);
     rx
 }
 
 /// A dialog whose text box hides what is typed (passwords).
 pub fn show_secret(title: impl Into<SharedString>, message: Option<String>, placeholder: String, buttons: Vec<Button>, window: &mut Window, cx: &mut App) {
-    show_inner(title, message, Some((String::new(), placeholder)), true, Vec::new(), Vec::new(), buttons, None, window, cx)
+    show_inner(title, message, Some((String::new(), placeholder)), true, Vec::new(), Vec::new(), Vec::new(), buttons, None, window, cx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -193,13 +222,14 @@ fn show_inner(
     masked: bool,
     choices: Vec<Choice>,
     checks: Vec<Check>,
+    numbers: Vec<Number>,
     buttons: Vec<Button>,
     rich: Option<Rich>,
     window: &mut Window,
     cx: &mut App,
 ) {
     let restore = window.focused(cx);
-    let parts = Parts { title: title.into(), message, input, masked, choices, checks, buttons, rich };
+    let parts = Parts { title: title.into(), message, input, masked, choices, checks, numbers, buttons, rich };
     // on HyperGlass the dialog is a window of its own on the same glass: a dialog drawn inside the window can
     // only be a plain card over it
     let owner_hwnd = crate::look::window::hwnd_of(window);
@@ -222,6 +252,7 @@ struct Parts {
     masked: bool,
     choices: Vec<Choice>,
     checks: Vec<Check>,
+    numbers: Vec<Number>,
     buttons: Vec<Button>,
     rich: Option<Rich>,
 }
@@ -300,9 +331,16 @@ fn snap_pointer(view: &Entity<DialogView>, window: &mut Window, cx: &mut App) {
 }
 
 fn focus_view(view: &Entity<DialogView>, window: &mut Window, cx: &mut App) {
-    match view.read(cx).input.clone() {
-        Some(i) => i.update(cx, |s, cx| s.focus(window, cx)),
-        None => window.focus(&view.read(cx).focus.clone(), cx),
+    let (input, first_number, focus) = {
+        let v = view.read(cx);
+        (v.input.clone(), v.numbers.first().map(|n| n.input.clone()), v.focus.clone())
+    };
+    if let Some(i) = input {
+        i.update(cx, |s, cx| s.focus(window, cx));
+    } else if let Some(i) = first_number {
+        i.update(cx, |s, cx| s.focus(window, cx));
+    } else {
+        window.focus(&focus, cx);
     }
 }
 
@@ -311,7 +349,7 @@ const PLAIN_W: f32 = 440.;
 const RICH_W: f32 = 520.;
 
 fn make_view(parts: Parts, owner: Option<AnyWindowHandle>, window: &mut Window, cx: &mut App) -> Entity<DialogView> {
-    let Parts { title, message, input, masked, choices, checks, buttons, rich } = parts;
+    let Parts { title, message, input, masked, choices, checks, numbers, buttons, rich } = parts;
     cx.new(|cx| {
         let input = input.map(|(initial, placeholder)| {
             cx.new(|cx| {
@@ -320,8 +358,9 @@ fn make_view(parts: Parts, owner: Option<AnyWindowHandle>, window: &mut Window, 
                 s
             })
         });
-        let sub = input.as_ref().map(|i| {
-            cx.subscribe_in(i, window, |this: &mut DialogView, _, ev: &InputEvent, window, cx| {
+        let mut subs: Vec<Subscription> = Vec::new();
+        if let Some(i) = &input {
+            subs.push(cx.subscribe_in(i, window, |this: &mut DialogView, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
                     this.press_primary(window, cx);
                 } else if let InputEvent::Change = ev {
@@ -329,10 +368,22 @@ fn make_view(parts: Parts, owner: Option<AnyWindowHandle>, window: &mut Window, 
                         cx.notify();
                     }
                 }
-            })
-        });
+            }));
+        }
+        // (a whole-number row's Enter asks the dialog's main button too, and typing clears an old error)
+        for n in &numbers {
+            subs.push(cx.subscribe_in(&n.input, window, |this: &mut DialogView, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    this.press_primary(window, cx);
+                } else if let InputEvent::Change = ev {
+                    if this.error.take().is_some() {
+                        cx.notify();
+                    }
+                }
+            }));
+        }
         let main = main_button(&buttons.iter().map(|b| b.kind).collect::<Vec<_>>());
-        let keyed = if input.is_some() { None } else { main.or(Some(0)) };
+        let keyed = if input.is_some() || !numbers.is_empty() { None } else { main.or(Some(0)) };
         let snap_ix = main.or(if buttons.is_empty() { None } else { Some(0) });
         DialogView {
             title: title.into(),
@@ -342,6 +393,7 @@ fn make_view(parts: Parts, owner: Option<AnyWindowHandle>, window: &mut Window, 
             masked,
             choices,
             checks,
+            numbers,
             buttons,
             focus: cx.focus_handle(),
             keyed,
@@ -351,7 +403,7 @@ fn make_view(parts: Parts, owner: Option<AnyWindowHandle>, window: &mut Window, 
             owner,
             glass: None,
             _glass_watch: None,
-            _sub: sub,
+            _subs: subs,
         }
     })
 }
@@ -458,6 +510,23 @@ impl DialogView {
         if let Some(ix) = main_button(&self.buttons.iter().map(|b| b.kind).collect::<Vec<_>>()) {
             self.press(ix, window, cx);
         }
+    }
+
+    /// Puts `value` into a whole-number row, clamped to its bounds (SF-015).
+    fn set_number(&mut self, ni: usize, value: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(n) = self.numbers.get(ni) else { return };
+        let (input, min, max) = (n.input.clone(), n.min, n.max);
+        let v = value.clamp(min, max);
+        input.update(cx, |s, cx| s.set_value(v.to_string(), window, cx));
+        cx.notify();
+    }
+
+    /// The − / + buttons of a whole-number row: one step from what is typed (a bad text counts as the minimum).
+    fn step_number(&mut self, ni: usize, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(n) = self.numbers.get(ni) else { return };
+        let (cur, min, max) = (n.input.read(cx).value().trim().parse::<isize>().unwrap_or(n.min as isize), n.min as isize, n.max as isize);
+        let next = (cur + delta).clamp(min, max) as usize;
+        self.set_number(ni, next, window, cx);
     }
 }
 
@@ -572,6 +641,75 @@ impl Render for DialogView {
                     .child(seg),
             );
         }
+        // SF-015: whole-number rows — an editable box, − / +, and the quick values as chips.
+        let mut number_rows = Vec::new();
+        for (ni, n) in self.numbers.iter().enumerate() {
+            let step = |delta: isize, text: &'static str| {
+                div()
+                    .id(SharedString::from(format!("dlg-num-step-{ni}-{delta}")))
+                    .size(px(30.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(theme::RADIUS_SM)
+                    .bg(p.content_bg)
+                    .border_1()
+                    .border_color(p.border)
+                    .text_sm()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .child(text)
+                    .on_click(cx.listener(move |this, _, window, cx| this.step_number(ni, delta, window, cx)))
+            };
+            let mut chips = h_flex().gap_1();
+            for &v in &n.presets {
+                chips = chips.child(
+                    div()
+                        .id(SharedString::from(format!("dlg-num-chip-{ni}-{v}")))
+                        .px_2()
+                        .h(px(24.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .text_xs()
+                        .bg(p.content_bg)
+                        .border_1()
+                        .border_color(p.border)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.hover))
+                        .child(v.to_string())
+                        .on_click(cx.listener(move |this, _, window, cx| this.set_number(ni, v, window, cx))),
+                );
+            }
+            number_rows.push(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_xs().text_color(p.text_secondary).child(n.label.clone()))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(96.))
+                                    .h(px(32.))
+                                    .px_2()
+                                    .flex()
+                                    .items_center()
+                                    .rounded(theme::RADIUS_SM)
+                                    .bg(p.content_bg)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .child(crate::text_menu::input(&n.input).appearance(false)),
+                            )
+                            .child(step(-1, "−"))
+                            .child(step(1, "+"))
+                            .child(div().flex_1())
+                            .child(chips),
+                    ),
+            );
+        }
         div()
             .id("dialog-layer")
             .absolute()
@@ -587,8 +725,9 @@ impl Render for DialogView {
             .on_action(cx.listener(|this, _: &crate::actions::DialogPrev, window, cx| this.step(-1, window, cx)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                // (the text box keeps its own keys while it has the keyboard)
-                let in_box = this.input.as_ref().is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window));
+                // (a text or number box keeps its own keys while it has the keyboard)
+                let in_box = this.input.as_ref().is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window))
+                    || this.numbers.iter().any(|n| n.input.read(cx).focus_handle(cx).is_focused(window));
                 match ev.keystroke.key.as_str() {
                     "escape" => {
                         close(window, cx);
@@ -663,6 +802,7 @@ impl Render for DialogView {
                             }))
                             .children(self.error.clone().map(|e| div().text_xs().text_color(p.danger).child(e)))
                             .children(choice_rows)
+                            .children(number_rows)
                             .when(!self.checks.is_empty(), |d| d.child(self.check_list(&p, cx))),
                     ))
                     .child(div().px_6().py_4().bg(p.hover).border_t_1().border_color(p.divider).child(buttons))

@@ -13,6 +13,8 @@ Status legend: ✅ done · 🔜 planned (documented, not yet implemented).
 
 ## SF-001 — Independent archives in the "Create archive" dialog ✅
 
+> **Extended by SF-015** (the fixed `1..10` list became an editable number).
+
 **What.** The archive dialog gets a **"Number of independent archives"** setting with the values
 `1, 2, 3, 4, 5, 6, 8, 10` (default `1`). With a value above 1 the selection is written as that many
 **separate** archives (not multi-volume parts), split evenly by item count; an uneven remainder goes into
@@ -349,3 +351,31 @@ assertions run.
 **Where.** `crates/rf-win/examples/index_busy_gate.rs` (line 50).
 
 **Commit.** `Stinger SF-012: fork example index_busy_gate compiles and runs in CI`
+
+---
+
+## SF-015 — Any number of independent archives ✅
+
+**Problem.** SF-001 offered a fixed list (`1, 2, 3, 4, 5, 6, 8, 10`). A selection of 25 folders could not be cut
+into 15 archives, and a typo-prone preset menu gave no way to ask for 12.
+
+**Fix.** The "Independent archives" row in "Create archive" is now a whole-number field:
+- `crates/rf-app/src/prompt.rs` — a new `Number` row (`show_with_numbers`): an editable `InputState` with − / +
+  buttons and quick-value chips. Enter in the field presses the dialog's main button; a value written by a button
+  or chip is clamped to `min..max`, but typed text is validated by the caller.
+- `crates/rf-app/src/ctx_menu.rs` — `create_archive_dialog` creates the `InputState` (default `1`, bounds
+  `1..=selected items`) and reads it in its handler. A number above the selection, `0`, or text keeps the dialog
+  open with an error instead of silently changing the request. `ARCHIVE_COUNTS` is gone.
+- `crates/rf-app/src/status_center.rs` — `archive_ranges` returns no run for an empty selection and clamps the
+  count to the number of items, so an empty archive is never written; `compress_rar_split` numbers its parts by
+  the actual run count, not the requested count.
+- i18n: `En fazla {n} arşiv oluşturulabilir`, `Bağımsız arşiv sayısı pozitif bir tam sayı olmalı`
+  (`crates/rf-app/src/i18n_en.rs`).
+
+**Tests.** `status_center::tests::arbitrary_counts_never_make_an_empty_archive` (counts 1, 4, 10, 15, 25, 100
+across selections of 1..100: contiguous, equal first parts, remainder last, no empty part),
+`one_four_ten_fifteen_twentyfive_and_a_hundred_independent_archives_are_written` (that many real ZIP files, each
+non-empty, every item in exactly one), plus the updated `independent_archives_divide_the_selection_evenly` (an
+empty selection makes no archive).
+
+**Commit.** `Stinger SF-015: any number of independent archives`

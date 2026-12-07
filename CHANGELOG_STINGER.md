@@ -17,6 +17,10 @@ Public-release preparation: one Stinger Files identity, and a README that says w
   runs — failed before a single test. It now borrows the result; the example's behaviour is unchanged.
 
 ### Changed
+- **SF-015 — Any number of independent archives.** The fixed `1..10` list in "Create archive" is replaced by an
+  editable whole-number field with − / + buttons and quick chips (1, 2, 4, 10). Any positive count up to the
+  number of selected items is accepted; a value above the selection or a non-number keeps the dialog open with a
+  message instead of silently clamping it. The split never writes an empty archive.
 - **SF-011 — Icon, wordmark and metadata.** Windows, taskbar and tray icons come from the new
   `stinger.ico` (dark folder, ember stinger; a separate 16–24 px drawing), the About and speed-test cards draw
   `stinger-wordmark.svg` ("Stinger" in ink, "Files" in ember), and `directlook.exe` now declares

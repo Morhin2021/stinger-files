@@ -1510,6 +1510,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Çıkarılacak klasör", "Folder to extract to"),
     ("Parçalara böl", "Split into parts"),
     ("Bağımsız arşiv sayısı", "Independent archives"),
+    ("En fazla {n} arşiv oluşturulabilir", "At most {n} archives can be created"),
+    ("Bağımsız arşiv sayısı pozitif bir tam sayı olmalı", "The number of independent archives must be a positive whole number"),
     ("Stinger Files güncellemeleri", "Stinger Files updates"),
     ("Kaynak sürüm", "Upstream version"),
     ("Kaynak proje güncel.", "The upstream project is up to date."),
