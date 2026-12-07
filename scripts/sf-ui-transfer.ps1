@@ -52,7 +52,7 @@ public class U {
   public static string Title(IntPtr h) { var sb = new StringBuilder(512); GetWindowText(h, sb, 512); return sb.ToString(); }
 }
 '@
-$exe = 'C:\Users\user\AppData\Local\Programs\Stinger Files\rustyfiles.exe'
+$exe = Join-Path $env:LOCALAPPDATA 'Programs\Stinger Files\rustyfiles.exe'
 function Shot([string]$path) {
     $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
     $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height

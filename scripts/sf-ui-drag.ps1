@@ -19,10 +19,11 @@ param(
     [int]$WiggleSec = 20,
     [int]$PicWaitSec = 90,
     [string]$MoveMode = 'jump',
-    [string]$Exe = 'C:\Users\user\AppData\Local\Programs\Stinger Files\rustyfiles.exe',
+    [string]$Exe = '',
     [switch]$KeepOpen
 )
 $ErrorActionPreference = 'Stop'
+if (-not $Exe) { $Exe = Join-Path $env:LOCALAPPDATA 'Programs\Stinger Files\rustyfiles.exe' }
 # (physical pixels everywhere: the app is per-monitor DPI aware, so this script must be too, or its coordinates are scaled by 1.5)
 Add-Type @'
 using System; using System.Runtime.InteropServices;

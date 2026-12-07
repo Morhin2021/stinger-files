@@ -102,7 +102,14 @@ foreach ($n in @("rustyfiles.exe", "directlook.exe")) {
     }
 }
 
-$version = (Select-String -Path (Join-Path $root "Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+$cargo = Join-Path $root "Cargo.toml"
+$version = if (Test-Path $cargo) {
+    (Select-String -Path $cargo -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+} elseif (Test-Path (Join-Path $PSScriptRoot "VERSION")) {
+    (Get-Content (Join-Path $PSScriptRoot "VERSION") -Raw).Trim()
+} else {
+    "unknown"
+}
 @{ installed = (Get-Date).ToString("o"); source = $from; version = $version; fork = "Stinger Files" } |
     ConvertTo-Json | Set-Content $manifest -Encoding UTF8
 

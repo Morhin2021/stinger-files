@@ -229,3 +229,70 @@ confirm clipboard remains accessible. All pass in <0.2 s for 500k items vs. 17+ 
 
 **Commit.** `Stinger: SF-008 clipboard optimization — skip CIDA for large selections (356k folders: 11 GB RAM,
 17 min → 0.14 s, clipboard no longer blocked)` (pending).
+
+---
+
+## SF-009 — One resume per interrupted operation ✅
+
+**What.** After a transfer is cut off (a crash, a forced restart, or the user closing the app), the next start
+must offer the unfinished job once, and choosing "resume" must run it once. It must not offer three copies of
+the same move or run three identical transfers side by side.
+
+**Root cause.** `fastcopy::interrupted()` returned every journal it found. Every interrupted attempt at the same
+operation left its own journal, so the resume dialog listed the same move several times; answering each prompt
+started another run of the same job. A second prompt or a duplicate journal could also start a run while the
+first one was already copying.
+
+**Fix (2026-12-07).**
+- `op_fingerprint` identifies an operation by its kind (copy/move), destination and source list, using two
+  independent 64-bit hashes plus the source count. Journals of the same operation are merged, keeping the
+  attempt that got furthest (it has the least work left); the duplicates are removed. Different operations
+  are never merged.
+- `RUNNING` / `RunTicket` claims an operation for the duration of `resume`: a second prompt or a duplicate
+  journal is refused with `ALREADY_RUNNING` instead of starting the same job again.
+- Tests cover the merge choice and the one-prompt/one-run rule; `scripts/sf-ui-transfer.ps1`,
+  `scripts/sf-ui-drag.ps1` and the `resume_probe` / `resume_race` examples exercise the real interrupted
+  transfer and the real journals.
+
+**Where.** `crates/rf-win/src/fastcopy.rs` — `op_fingerprint`, `interrupted`, `RUNNING`, `RunTicket`, `claim`,
+`resume`, `ALREADY_RUNNING`; tests in the same file; `crates/rf-win/examples/resume_probe.rs`,
+`resume_race.rs`, `interrupted_probe.rs`; `scripts/sf-ui-transfer.ps1`.
+
+**Commits.** `3801e592`, `a102ddff`, `75d43bd6`.
+
+---
+
+## SF-010 — Folder opens from Explorer and browsers take 5–15 s ✅
+
+**What.** With Stinger Files registered as the default file manager, opening a folder from the desktop or
+double-clicking one in Explorer, and "Show in folder" from a browser, took 5–15 s. <kbd>Win</kbd>+<kbd>E</kbd>
+and <kbd>Ctrl</kbd>+<kbd>N</kbd> were instant because they do not pass a path on the command line.
+
+**Root cause (found 2026-12-07).** A Stinger Files instance was running elevated (high integrity). Windows
+gives a named object the integrity label of its creator, so that instance's instance mutex and
+`\\.\pipe\rustyfiles-<user>` were not writable by medium-integrity Explorer and by every process Explorer
+starts. Each folder open waited 3 s for the "first instance" that could never answer, then started a second
+process; the second process could not create the same pipe either (another 3 s of retries) and showed the
+folder itself. The measured cost was **4282 ms**, and every attempt left another `rustyfiles.exe` behind.
+
+**Fix.** `rf_win::single_instance::security()` builds one `SECURITY_ATTRIBUTES` shared by the instance mutex,
+the presence mutexes, the hand-over pipe/mutex and the search pipe: DACL
+`D:P(A;;FA;;;<user SID>)(A;;FA;;;SY)(A;;FA;;;BA)` (owner, SYSTEM and Administrators only) and mandatory label
+**Medium** `S:(ML;;NW;;;ME)`. An object created by an elevated process is therefore reachable by the same
+user's medium-integrity processes, while low-integrity sandboxes (renderers) are still refused. `handover::request`
+also returns `Sent::Denied` when a pipe exists but denies write access: the launcher no longer waits 3 s and
+shows the folder itself immediately.
+
+**Where.** `crates/rf-win/src/single_instance.rs` — `security`, `names_for`, `acquire_app`, `serve_app`,
+`announce`, `wait_until_gone`; `crates/rf-win/src/handover.rs` — `request`, `Sent::Denied`, `acquire_in`,
+`take_mutex`, `serve_with`.
+
+**Tests.** `handover::tests::a_first_instance_we_may_not_write_to_is_not_waited_for` and the existing
+hand-over/single-instance suites (21 + 5 passed). Real runs: elevated first instance + medium launch
+**4282 ms → 64 ms** ("first instance acted on it after 4 ms"); installed build, desktop-style
+`ShellExecute`: **111 ms**; browser `SHOpenFolderAndSelectItems`: **131 ms**; four opens in a row:
+95/122/154/169 ms with one process. IPC check: Low-integrity client gets `ERROR_ACCESS_DENIED` on the
+application pipe; the same user's medium process opens it read/write and the mutex with `MUTEX_ALL_ACCESS`.
+
+**Commit.** `Stinger SF-010: the instance mutex and pipes are reachable across integrity levels, and a pipe we
+may not write to is not waited for` (`06f43ce0`).

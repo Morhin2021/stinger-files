@@ -81,7 +81,7 @@ function Sample([System.Diagnostics.Process]$p) {
     try { $m = [Mem]::Of($p.Handle) } catch { return $null }
     [pscustomobject]@{ ws = $m.WorkingSetSize / 1MB; commit = $m.PrivateUsage / 1MB }
 }
-$exe = 'C:\Users\user\AppData\Local\Programs\Stinger Files\rustyfiles.exe'
+$exe = Join-Path $env:LOCALAPPDATA 'Programs\Stinger Files\rustyfiles.exe'
 if ($env:SF_EXE) { $exe = $env:SF_EXE }
 $cfg = Join-Path $env:TEMP "sf-move-cfg-$Tag"
 Remove-Item $cfg -Recurse -Force -ErrorAction SilentlyContinue

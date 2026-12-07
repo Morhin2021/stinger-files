@@ -1,3 +1,48 @@
+# Stinger Files
+
+**Stinger Files** is a Windows-focused fork of [rustyfiles](https://github.com/gelenmedya/rustyfiles) by
+Gelen Medya (MIT). It is based on upstream tag **v1.1.3**; the fork lives on the branch `stinger/main`, and
+the original repository stays configured as the `upstream` remote. The official updater is disabled in this
+fork, so an upstream release can never replace this build.
+
+## What this fork changes
+
+| ID | Change | What it fixes |
+|----|--------|----------------|
+| SF-001 | Independent archives | "Create archive" can split a selection into 1–10 independent archives. |
+| SF-002 | Fork identity | The app, About card and installer say **Stinger Files**. |
+| SF-003 | Updater disabled | Velopack's official updater is off; upstream releases are only reported (SF-004). |
+| SF-004 | Upstream notifications | A newer upstream release is reported, never installed automatically. |
+| SF-005 | Conflict manager | Windows 11-style keep newer/older, bulk apply and content compare for copy conflicts. |
+| SF-006 | Shell extensions | Hide, pin, order and group third-party context-menu entries in Settings. |
+| SF-007 | Mass drag-and-drop | Large selections no longer freeze: one-pass `CF_HDROP` building and reading. |
+| SF-008 | Massive clipboard | Ctrl+X/Ctrl+V on 356,000+ items no longer blocks the clipboard or eats 11 GB RAM. |
+| SF-009 | One resume per operation | An interrupted transfer is offered once and runs once, not three times. |
+| SF-010 | Instant folder opens | Opening a folder from Explorer or a browser takes ~0.1 s, including from an elevated instance; the instance IPC is reachable across integrity levels but closed to low-integrity processes. |
+
+Full technical notes, root causes, measurements and tests: [CUSTOMIZATIONS.md](CUSTOMIZATIONS.md) and
+[CHANGELOG_STINGER.md](CHANGELOG_STINGER.md). Upstream's history and merge rules are in
+[UPSTREAM.md](UPSTREAM.md).
+
+## Build and install
+
+```powershell
+cargo build --release -p rf-app --bins -p rf-dialog -p rf-shellguard
+scripts\install-stinger.ps1 -NoBuild
+```
+
+The release zip has `rustyfiles.exe`, `directlook.exe`, `rustyfiles_dialog.dll`,
+`rustyfiles-shellguard.exe` and `install-stinger.ps1` side by side. Run the script from that folder; it installs
+to `%LOCALAPPDATA%\Programs\Stinger Files`, keeps the previous copy for `-Rollback`, and does not touch the
+official `rustyfiles` or `%APPDATA%\rustyfiles` settings.
+
+## License
+
+MIT, the same license as upstream. The original copyright notice is preserved in [LICENSE](LICENSE); the
+fork's changes are distributed under the same terms.
+
+---
+
 <p align="center">
   <b>English</b> ·
   <a href="README.zh-CN.md">简体中文</a> ·

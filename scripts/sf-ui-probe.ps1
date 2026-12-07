@@ -47,7 +47,7 @@ public class U {
   }
 }
 '@
-$exe = 'C:\Users\user\AppData\Local\Programs\Stinger Files\rustyfiles.exe'
+$exe = Join-Path $env:LOCALAPPDATA 'Programs\Stinger Files\rustyfiles.exe'
 function Grab {
     $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
     $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height

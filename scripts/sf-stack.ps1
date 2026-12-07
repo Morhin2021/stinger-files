@@ -8,9 +8,10 @@ param(
     [Parameter(Mandatory = $true)][int]$ProcId,
     [Parameter(Mandatory = $true)][int]$ThreadId,
     [int]$Frames = 40,
-    [string]$Symbols = 'C:\Users\user\stinger-files\target\release'
+    [string]$Symbols = ''
 )
 $ErrorActionPreference = 'Stop'
+if (-not $Symbols) { $Symbols = Join-Path (Split-Path $PSScriptRoot -Parent) 'target\release' }
 Add-Type @'
 using System; using System.Text; using System.Runtime.InteropServices;
 public class Stk {

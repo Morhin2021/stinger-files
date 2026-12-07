@@ -3,6 +3,29 @@
 Only the fork's own changes are listed here. Upstream's history is in the upstream repository; the fork's
 base tag is noted per release. IDs refer to `CUSTOMIZATIONS.md`.
 
+> **Public release.** The tag `v1.1.3-stinger.1` marks the first public snapshot of the fork. It contains
+> every change in this file through SF-010: the earlier `.1`, `.2` and `.3` headings below were local builds
+> with the same upstream base. The public tag was requested as the first published version; the internal
+> build number of the same code is `.4`.
+
+## 1.1.3-stinger.4 — 2026-12-07 (base: upstream v1.1.3)
+
+Public snapshot `v1.1.3-stinger.1`. SF-009 makes an interrupted transfer resume once, and SF-010 removes the
+5–15 s wait when a folder is opened from Explorer or a browser while an elevated instance is running.
+
+### Fixed
+- **SF-009 - One resume per interrupted operation.** Journals left by repeated attempts at the same
+  copy/move are merged (the attempt that got furthest is kept), and a second prompt or duplicate journal
+  cannot start the same job again (`crates/rf-win/src/fastcopy.rs`).
+- **SF-010 - Folder opens from Explorer and browsers.** The instance mutex and pipes now use a shared
+  security descriptor: owner/SYSTEM/Administrators only, with a **Medium** mandatory label. A medium
+  process of the same user can reach an elevated instance; low-integrity sandboxes still cannot. A pipe
+  that refuses write access is no longer waited on (`crates/rf-win/src/single_instance.rs`,
+  `handover.rs`). Measured: **4282 ms → 64 ms** for an elevated first instance; **111–131 ms** for real
+  desktop and browser opens; one `rustyfiles.exe` instead of a pile of copies.
+
+---
+
 ## 1.1.3-stinger.3 — 2026-12-06 (base: upstream v1.1.3)
 
 Third fork build: SF-008 fixes the massive clipboard bottleneck. Ctrl+X/Ctrl+V on 356,000 folders now

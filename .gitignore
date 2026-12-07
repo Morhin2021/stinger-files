@@ -10,3 +10,19 @@
 /macos/Sources/rf_macFFI/include/
 /crates/rf-mac/target/
 /.agent-screenshots/
+
+# Local test data, harness output, build artefacts and secrets (never committed)
+/sf-test/
+/.sf-*/
+/tmp/
+/temp/
+/backups/
+/dist/
+*.log
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
