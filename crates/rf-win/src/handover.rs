@@ -414,7 +414,7 @@ pub fn serve_with(app: &str, gate: &'static Gate, on_message: impl Fn(String, Ac
                         4096,
                         64 * 1024,
                         0,
-                        None,
+                        crate::single_instance::security(),
                     )
                 };
                 if pipe.is_invalid() {
@@ -497,6 +497,9 @@ enum Sent {
     /// Written to a pipe of the old kind.
     Old,
     Failed(Why),
+    /// The pipe is there but belongs to somebody we may not write to (another integrity level, or another account): it will never
+    /// become ours by waiting.
+    Denied,
     /// No pipe to talk to (not up yet, gone, or all instances busy).
     NoPipe,
 }
@@ -528,6 +531,7 @@ fn request(pipe_name: &str, message: &str, lim: &Limits) -> Sent {
         Ok(h) => (h, true),
         Err(e) if e == denied => match open_pipe(&w, GENERIC_WRITE.0) {
             Ok(h) => (h, false),
+            Err(e) if e == denied => return Sent::Denied,
             Err(_) => return Sent::NoPipe,
         },
         Err(_) => return Sent::NoPipe,
@@ -602,7 +606,7 @@ enum Taken {
 /// one that keeps the mutex alive after the first instance has gone.
 fn take_mutex(w: &[u16]) -> Taken {
     unsafe {
-        let h = CreateMutexW(None, false, PCWSTR(w.as_ptr()));
+        let h = CreateMutexW(crate::single_instance::security(), false, PCWSTR(w.as_ptr()));
         let exists = GetLastError() == ERROR_ALREADY_EXISTS;
         match h {
             Ok(h) if !exists => Taken::Fresh(h),
@@ -675,6 +679,10 @@ pub fn acquire_in(app: &str, message: &str, lim: &Limits) -> Role {
                 no_pipe_since = None;
                 why.into()
             }
+            Sent::Denied => {
+                trace("second: the first instance's pipe is out of reach (another integrity level), showing the folder beside it");
+                First::Unresponsive
+            }
             Sent::NoPipe => {
                 // (it may be starting and has no pipe yet, or ending and has none any more: the mutex is looked at again)
                 if no_pipe_since.get_or_insert_with(Instant::now).elapsed() < lim.connect {
@@ -702,7 +710,7 @@ pub fn acquire_in(app: &str, message: &str, lim: &Limits) -> Role {
         // beside a first instance that does not answer: a handle to the same mutex, as before
         return match take_mutex(&w) {
             Taken::Fresh(h) => Role::Primary(InstanceGuard(h)),
-            _ => Role::Primary(InstanceGuard(unsafe { CreateMutexW(None, false, PCWSTR(w.as_ptr())) }.unwrap_or_default())),
+            _ => Role::Primary(InstanceGuard(unsafe { CreateMutexW(crate::single_instance::security(), false, PCWSTR(w.as_ptr())) }.unwrap_or_default())),
         };
     }
 }
@@ -1074,6 +1082,39 @@ mod tests {
         let role = acquire_in(&name, "folder-d", &quick());
         assert!(matches!(role, Role::Primary(_)));
         assert!(t.elapsed() >= quick().connect && t.elapsed() < ms(2_000), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_first_instance_we_may_not_write_to_is_not_waited_for() {
+        // The pipe is there, but Windows refuses this process (the first instance was started elevated, this one by Explorer): no
+        // waiting can make it ours, so the folder is shown here at once instead of after the whole connect limit, with a rival
+        // process started beside the first one.
+        use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+        use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+        let name = app("denied");
+        let Role::Primary(_guard) = acquire_in(&name, "x", &quick()) else { panic!("nobody ran") };
+        let (_, pipe_name) = names_for(&name);
+        // the same name, with a DACL that leaves this account out
+        let text = wide("D:P(D;;GA;;;WD)");
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        assert!(unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(text.as_ptr()), SDDL_REVISION_1, &mut sd, None) }.is_ok());
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: false.into(),
+        };
+        let w = wide(&pipe_name);
+        let pipe = unsafe {
+            CreateNamedPipeW(PCWSTR(w.as_ptr()), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0, Some(&attrs))
+        };
+        assert!(!pipe.is_invalid(), "the test pipe could not be made: {:?}", unsafe { GetLastError() });
+        let t = Instant::now();
+        let role = acquire_in(&name, "folder-f", &quick());
+        assert!(matches!(role, Role::Primary(_)), "a pipe we cannot write to must not be taken for one that took the request");
+        assert!(t.elapsed() < quick().connect, "denied is known at once, not after the connect limit: {:?}", t.elapsed());
+        unsafe {
+            let _ = CloseHandle(pipe);
+        }
     }
 
     #[test]

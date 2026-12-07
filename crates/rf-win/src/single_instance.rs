@@ -9,6 +9,8 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
     PIPE_WAIT, WaitNamedPipeW,
 };
+use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::System::Threading::{CreateMutexW, INFINITE, OpenMutexW, ReleaseMutex, SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject};
 use windows::core::PCWSTR;
 
@@ -98,7 +100,7 @@ fn presence_name(what: &str) -> Vec<u16> {
 pub fn announce(what: &str) -> Option<Presence> {
     let w = presence_name(what);
     unsafe {
-        let h = CreateMutexW(None, true, PCWSTR(w.as_ptr())).ok()?;
+        let h = CreateMutexW(security(), true, PCWSTR(w.as_ptr())).ok()?;
         // (it was there already: a waiter of the last one holds it for a moment before letting go; ours once that is done)
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let got = WaitForSingleObject(h, 1000);
@@ -154,11 +156,56 @@ pub fn instance_name() -> String {
     }
 }
 
+/// The security of this instance group's mutex and pipes.
+///
+/// Windows gives a named object the integrity level of the process that made it, and a process of the same user at a lower level
+/// may not write to it. rustyfiles can well be running elevated (the user started it as administrator) while Explorer — and so a
+/// folder double-click, an app's "show in folder", or the next rustyfiles.exe — is medium. Every such launch then found the pipe
+/// and could not open it, waited out the whole "the first one may still be starting" time (3 s) and started a copy of its own,
+/// which then could not make its pipe either: 5–15 s to the window, a second tray icon and another 200 MB each time.
+///
+/// Given to the user who runs us and marked Medium, the object is reachable by every process of that user at the usual level
+/// (Explorer, browsers, the next rustyfiles.exe) even when an elevated first instance made it, while a Low one (a sandboxed
+/// renderer) is still kept out, and so is every other account. `None` when the user's SID cannot be read: the plain default
+/// security is used then, which is what the objects had before.
+pub fn security() -> Option<*const SECURITY_ATTRIBUTES> {
+    struct Secure {
+        /// Kept alive for the whole process: `attrs` points into it and Windows reads it at every make.
+        _sd: PSECURITY_DESCRIPTOR,
+        attrs: SECURITY_ATTRIBUTES,
+    }
+    // SAFETY: the descriptor is made once and never changed afterwards; the attributes only carry a pointer to it.
+    unsafe impl Send for Secure {}
+    unsafe impl Sync for Secure {}
+    static SECURITY: std::sync::OnceLock<Option<Secure>> = std::sync::OnceLock::new();
+    SECURITY
+        .get_or_init(|| {
+            let sid = crate::dock::startuser::current_sid()?;
+            // P: the DACL is final (nothing is inherited); GA: full access; ML: the mandatory label;
+            // ME: the object is Medium, as Explorer and the processes it starts are, and NW keeps the writing up to Higher out.
+            // (The same choice as the administrator helper's pipe in rf-elevate; it was measured to work from an elevated object.)
+            let text = wide(&format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)(A;;GA;;;BA)S:(ML;;NW;;;ME)"));
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            // SAFETY: `text` is a NUL-terminated SDDL string, and the descriptor stays for the life of the process.
+            unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(text.as_ptr()), SDDL_REVISION_1, &mut sd, None) }.ok()?;
+            Some(Secure {
+                attrs: SECURITY_ATTRIBUTES {
+                    nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                    lpSecurityDescriptor: sd.0,
+                    bInheritHandle: false.into(),
+                },
+                _sd: sd,
+            })
+        })
+        .as_ref()
+        .map(|s| &s.attrs as *const SECURITY_ATTRIBUTES)
+}
+
 /// [`acquire`] for another application of the bundle (e.g. "directlook").
 pub fn acquire_app(app: &str, message: &str) -> Role {
     let (mutex_name, pipe_name) = names_for(app);
     let w = wide(&mutex_name);
-    let handle = unsafe { CreateMutexW(None, false, PCWSTR(w.as_ptr())) };
+    let handle = unsafe { CreateMutexW(security(), false, PCWSTR(w.as_ptr())) };
     let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     match handle {
         Ok(h) if !exists => Role::Primary(InstanceGuard(h)),
@@ -234,7 +281,7 @@ pub fn serve_app(app: &str, on_message: impl Fn(String) + Send + Sync + 'static)
         .name("rf-instance-pipe".into())
         .spawn(move || {
             let w = wide(&pipe_name);
-            let make = || unsafe { CreateNamedPipeW(PCWSTR(w.as_ptr()), PIPE_ACCESS_INBOUND, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, PIPE_UNLIMITED_INSTANCES, 0, 64 * 1024, 0, None) };
+            let make = || unsafe { CreateNamedPipeW(PCWSTR(w.as_ptr()), PIPE_ACCESS_INBOUND, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, PIPE_UNLIMITED_INSTANCES, 0, 64 * 1024, 0, security()) };
             let mut listening = make();
             loop {
                 let pipe = listening;
