@@ -186,7 +186,7 @@ impl FolderView {
             let (open_with_later, own_later) = cx.update(|cx| {
                 // "Open with" left for later: its row waits for it, and the user's own programs with it
                 let mut open_with_later = None;
-                let (more, open_with, new) = match result {
+                let (more, open_with, new, pinned) = match result {
                     Ok((session, mut shell)) => {
                         if let Some(ix) = shell.iter().position(|it| it.deferred.is_some() && it.verb.eq_ignore_ascii_case("openas")) {
                             open_with_later = shell.remove(ix).deferred;
@@ -196,7 +196,7 @@ impl FolderView {
                     }
                     Err(e) => {
                         log::warn!("shell menu: {e}");
-                        (Pending::Failed, Pending::Failed, Pending::Failed)
+                        (Pending::Failed, Pending::Failed, Pending::Failed, Pending::Failed)
                     }
                 };
                 let (open_with, own_later) = if open_with_later.is_some() { (None, own) } else { (Some(with_own_programs(&me, own, open_with)), Vec::new()) };
@@ -208,6 +208,9 @@ impl FolderView {
                 if let Some(m) = menu_weak.upgrade() {
                     m.update(cx, |m, cx| {
                         m.set_pending("more", more, cx);
+                        // SF-006: the pinned extensions join the menu's own level (the row goes if none came).
+                        m.set_pending("pinned", pinned, cx);
+                        m.inline_pending("pinned", cx);
                         if let Some(open_with) = open_with {
                             m.set_pending("openwith", open_with, cx);
                         }
@@ -727,6 +730,12 @@ impl FolderView {
             );
         }
         v.push(Item::Separator);
+        // SF-006: the extensions the user pinned are shown here, at the menu's own level; the row is replaced by
+        // them when the shell answers, and goes when none of this menu's extensions is pinned.
+        if has_pinned_exts(cx) {
+            v.push(pinned_exts_row());
+            v.push(Item::Separator);
+        }
         v.push(Item::Sub { hint: (!full).then(|| "Shift".into()),
             mnemonic: None,
             label: t!("Diğer seçenekleri göster").into(),
@@ -827,6 +836,10 @@ impl FolderView {
             v.push(Item::sub("Git", icon(L::GitBranch), git_items));
         }
         v.push(Item::Separator);
+        if has_pinned_exts(cx) {
+            v.push(pinned_exts_row());
+            v.push(Item::Separator);
+        }
         v.push(Item::Sub { hint: None, mnemonic: None, label: t!("Diğer seçenekleri göster").into(), icon: icon(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None });
         own_access_keys(&mut v);
         Menu { quick: self.quick_clipboard(me, false), items: v }
@@ -851,6 +864,25 @@ impl FolderView {
     pub(crate) fn folder_properties(&self, cx: &mut App) {
         let Some(dir) = self.current_dir() else { return };
         crate::properties_view::open(vec![dir], self.images.clone(), cx);
+    }
+}
+
+/// Whether any Windows extension is pinned (SF-006): only then does the menu hold a row for them, so a
+/// menu with nothing pinned opens exactly as before.
+fn has_pinned_exts(cx: &App) -> bool {
+    cx.global::<crate::settings::Settings>().menu.shell_exts.iter().any(|e| e.pinned)
+}
+
+/// The row that becomes the pinned extensions once the shell answers: `inline_pending("pinned")` puts
+/// them here, at the menu's own level, and `set_pending` takes the row away when nothing came.
+fn pinned_exts_row() -> Item {
+    Item::Sub {
+        hint: None,
+        mnemonic: None,
+        label: t!("Kabuk uzantıları").into(),
+        icon: icon(L::Puzzle),
+        items: Sub::Pending { key: "pinned", fallback: None },
+        click: None,
     }
 }
 
@@ -1015,7 +1047,7 @@ impl FolderView {
                 cx.spawn(async move |_, cx| {
                     let Ok(Some((session, shell))) = rx.await else { return };
                     let _ = cx.update(|cx| {
-                        if let (_, _, Pending::Ready(items)) = split_shell_items(&me, session, shell, true, &[], cx) {
+                        if let (_, _, Pending::Ready(items), _) = split_shell_items(&me, session, shell, true, &[], cx) {
                             if let Some(m) = weak.upgrade() {
                                 m.update(cx, |m, cx| m.set_root((*items).clone(), cx));
                             }
@@ -1980,7 +2012,7 @@ mod send_to_tests {
     }
 }
 
-fn split_shell_items(me: &Me, session: u64, shell: Vec<ShellItem>, background: bool, send_to_names: &[String], cx: &mut App) -> (Pending, Pending, Pending) {
+fn split_shell_items(me: &Me, session: u64, shell: Vec<ShellItem>, background: bool, send_to_names: &[String], cx: &mut App) -> (Pending, Pending, Pending, Pending) {
     let is_hidden = |it: &ShellItem| !it.verb.is_empty() && HIDDEN_VERBS.contains(&it.verb.to_ascii_lowercase().as_str());
     let has_child_verb = |it: &ShellItem, verb: &str| it.children.iter().any(|c| c.verb.eq_ignore_ascii_case(verb));
 
@@ -2006,7 +2038,12 @@ fn split_shell_items(me: &Me, session: u64, shell: Vec<ShellItem>, background: b
         more_src.push(it);
     }
     let more_prefs = crate::shell_exts::current(cx, &more_src);
-    let more_src = crate::shell_exts::apply(more_src, &more_prefs);    let more = to_items(me, session, &tidy(more_src), cx);
+    let more_src = crate::shell_exts::apply(more_src, &more_prefs);
+    // SF-006: the pinned rows go to the menu's own top level (see `pinned_exts_row`); the rest stays under
+    // "Show more options". Each pinned row keeps its children and icon.
+    let (pinned_src, more_src) = crate::shell_exts::pinned_and_rest(more_src, &more_prefs);
+    let pinned = Pending::Ready(Rc::new(to_items(me, session, &tidy(pinned_src), cx)));
+    let more = to_items(me, session, &tidy(more_src), cx);
 
     let open_with = match open_with {
         Some(v) => Pending::Ready(Rc::new(to_items(me, session, &tidy(v), cx))),
@@ -2041,7 +2078,7 @@ fn split_shell_items(me: &Me, session: u64, shell: Vec<ShellItem>, background: b
         }
         None => Pending::Failed,
     };
-    (Pending::Ready(Rc::new(more)), open_with, new)
+    (Pending::Ready(Rc::new(more)), open_with, new, pinned)
 }
 
 /// No leading/trailing/double separators.

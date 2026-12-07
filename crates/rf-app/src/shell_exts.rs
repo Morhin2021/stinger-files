@@ -149,6 +149,18 @@ pub fn apply(items: Vec<ShellItem>, prefs: &[ShellExtPref]) -> Vec<ShellItem> {
     out
 }
 
+/// Splits an arranged list (the output of [`apply`]) into the rows the user pinned and the rest.
+/// The pinned ones are shown at the context menu's own top level, not under "Show more options";
+/// each keeps its children, so a pinned extension with a submenu keeps that submenu, and its icon
+/// comes along in the same `ShellItem`.
+pub fn pinned_and_rest(items: Vec<ShellItem>, prefs: &[ShellExtPref]) -> (Vec<ShellItem>, Vec<ShellItem>) {
+    if !prefs.iter().any(|p| p.pinned) {
+        return (Vec::new(), items);
+    }
+    let pinned: std::collections::HashSet<&str> = prefs.iter().filter(|p| p.pinned).map(|p| p.key.as_str()).collect();
+    items.into_iter().partition(|it| is_an_entry(it) && pinned.contains(key_of(it).as_str()))
+}
+
 fn group_of<'a>(it: &ShellItem, by_key: &'a HashMap<&str, &'a ShellExtPref>) -> Option<&'a str> {
     if !is_an_entry(it) {
         return None;
@@ -268,6 +280,27 @@ mod tests {
         let items = vec![item("A", "a"), item("B", "b"), item("C", "c")];
         let p = prefs(&[("a", false, false, ""), ("b", true, false, ""), ("c", false, true, "")]);
         assert_eq!(labels(&apply(items, &p)), ["C", "---", "A"]);
+    }
+
+    #[test]
+    fn a_pinned_extension_leaves_the_more_list_whole_with_its_submenu() {
+        let mut a = item("A", "a");
+        a.children = vec![item("A1", "a1"), item("A2", "a2")];
+        let items = vec![a, item("B", "b"), separator(), item("C", "c")];
+        let p = prefs(&[("a", false, true, ""), ("b", false, false, ""), ("c", false, false, "")]);
+        let (pinned, rest) = super::pinned_and_rest(apply(items, &p), &p);
+        assert_eq!(labels(&pinned), ["A"]);
+        assert_eq!(labels(&pinned[0].children), ["A1", "A2"], "the submenu stays with its row");
+        assert_eq!(labels(&rest), ["---", "B", "---", "C"], "the rest keeps the shell's sections");
+    }
+
+    #[test]
+    fn with_nothing_pinned_every_row_stays_in_the_more_list() {
+        let items = vec![item("A", "a"), item("B", "b")];
+        let p = prefs(&[("a", false, false, ""), ("b", true, false, "")]);
+        let (pinned, rest) = super::pinned_and_rest(apply(items, &p), &p);
+        assert!(pinned.is_empty());
+        assert_eq!(labels(&rest), ["A"]);
     }
 
     #[test]
