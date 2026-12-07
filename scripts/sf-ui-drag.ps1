@@ -1,4 +1,4 @@
-# SF-007/SF-008 real two-window drag test, driven by synthetic input on the installed app.
+﻿# SF-007/SF-008 real two-window drag test, driven by synthetic input on the installed app.
 #
 #   powershell -File scripts\sf-ui-drag.ps1 -Src <folder> -Dst <folder> -Tag <name> [-HoldMs 1500] [-SelectAll]
 #
@@ -18,6 +18,7 @@ param(
     [int]$PollSec = 12,
     [int]$WiggleSec = 20,
     [int]$PicWaitSec = 90,
+    [string]$MoveMode = 'jump',
     [string]$Exe = 'C:\Users\user\AppData\Local\Programs\Stinger Files\rustyfiles.exe',
     [switch]$KeepOpen
 )
@@ -113,6 +114,40 @@ function Hand([int]$x, [int]$y) {
     }
 }
 function Key([byte]$vk, [bool]$up) { [U]::keybd_event($vk, 0, $(if ($up) { 2 } else { 0 }), [IntPtr]::Zero) }
+# Safety: a drop is delivered to whatever window is under the pointer when the button goes up. If the test's destination
+# lost the top spot, the files would go to the editor or a browser instead (it happened twice). So the window under the
+# press point, the path the pointer takes and the drop point are checked against the destination's own HWND and PID, and
+# the drag is cancelled with Escape, never released, the moment anything else is there.
+function RootAt([int]$x, [int]$y) {
+    $pt = New-Object U+POINT; $pt.X = $x; $pt.Y = $y
+    $h = [U]::WindowFromPoint($pt)
+    if ($h -eq [IntPtr]::Zero) { return [IntPtr]::Zero }
+    return [U]::GetAncestor($h, 2)
+}
+function PidOf([IntPtr]$h) { $q = 0; [U]::GetWindowThreadProcessId($h, [ref]$q) | Out-Null; return [int]$q }
+function ClassOf([IntPtr]$h) {
+    $sb = New-Object System.Text.StringBuilder 128
+    [U]::GetClassName($h, $sb, 128) | Out-Null
+    return $sb.ToString()
+}
+# Is `h` the window we mean (same HWND, same process, the app's own class)? Anything else is a refusal.
+function CheckTarget([IntPtr]$h, [IntPtr]$want, [int]$procId, [string]$label) {
+    if ($h -eq [IntPtr]::Zero) { Write-Host "${label}: nothing is under the pointer"; return $false }
+    $ok = ($h -eq $want) -and ((PidOf $h) -eq $procId) -and ((ClassOf $h) -eq 'Zed::Window')
+    if (-not $ok) { Write-Host "${label}: another window is there: $([U]::Describe($h))" }
+    return $ok
+}
+$script:target = [IntPtr]::Zero
+function CancelDrag([string]$why) {
+    # (Escape ends the shell's drag loop; the button then goes up over the source window, never over another program)
+    Write-Host "CANCELLED: $why"
+    Key 0x1B $false; Start-Sleep -Milliseconds 60; Key 0x1B $true
+    Start-Sleep -Milliseconds 250
+    [U]::SetCursorPos($script:pressX, $script:pressY) | Out-Null
+    Start-Sleep -Milliseconds 100
+    [U]::mouse_event(0x0004, 0, 0, 0, [IntPtr]::Zero)
+    throw "drag cancelled: $why"
+}
 function GrabScreen {
     $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
     $bmp = New-Object System.Drawing.Bitmap $vs.Width, $vs.Height
@@ -159,18 +194,31 @@ try {
         throw 'could not find both windows'
     }
     $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
-    $w = [int](($b.Width - 20) / 2); $h = [int]($b.Height - 60)
+    # (the two windows sit edge to edge: a gap between them would be some other program at the pointer, and a drag that
+    # crosses it is cancelled by the safety check below)
+    $w = [int](($b.Width - 2) / 2); $h = [int]($b.Height - 60)
     [U]::ShowWindow($srcH, 3) | Out-Null; [U]::ShowWindow($dstH, 3) | Out-Null
     # (topmost for the test: otherwise the editor window stays above them and the drop would land on the editor)
-    [U]::SetWindowPos($srcH, [IntPtr](-1), $b.X + 5, $b.Y + 40, $w, $h, 0x0040) | Out-Null
-    [U]::SetWindowPos($dstH, [IntPtr](-1), $b.X + 15 + $w, $b.Y + 40, $w, $h, 0x0040) | Out-Null
+    [U]::SetWindowPos($srcH, [IntPtr](-1), $b.X, $b.Y + 40, $w, $h, 0x0040) | Out-Null
+    [U]::SetWindowPos($dstH, [IntPtr](-1), $b.X + $w, $b.Y + 40, $w, $h, 0x0040) | Out-Null
     Start-Sleep -Milliseconds 800
     # (the rows of the listing start about 280 px below the top of the window: measured with sf-ui-probe.ps1)
-    $sx = $b.X + 5 + [int]($w / 2); $sy = $b.Y + 40 + 340
-    $dx = $b.X + 15 + $w + [int]($w / 2); $dy = $b.Y + 40 + 340
+    $sx = $b.X + [int]($w / 2); $sy = $b.Y + 40 + 340
+    $dx = $b.X + $w + [int]($w / 2); $dy = $b.Y + 40 + 340
+    $script:pressX = $sx; $script:pressY = $sy
     [U]::keybd_event(0x12, 0, 0, [IntPtr]::Zero); [U]::keybd_event(0x12, 0, 2, [IntPtr]::Zero)
     [U]::SetForegroundWindow($srcH) | Out-Null
     Start-Sleep -Milliseconds 500
+    # the press must land on the source window: never click into whatever happens to be in front
+    if (-not (CheckTarget (RootAt $sx $sy) $srcH $srcP.Id 'press point')) {
+        [U]::SetWindowPos($srcH, [IntPtr](-1), $b.X, $b.Y + 40, $w, $h, 0x0040) | Out-Null
+        [U]::ShowWindow($srcH, 3) | Out-Null
+        [U]::SetForegroundWindow($srcH) | Out-Null
+        Start-Sleep -Milliseconds 500
+        if (-not (CheckTarget (RootAt $sx $sy) $srcH $srcP.Id 'press point')) {
+            throw 'the source window is not under the press point: nothing was clicked (the test window lost the top spot)'
+        }
+    }
     Click $sx $sy
     Start-Sleep -Milliseconds 300
     if ($SelectAll) {
@@ -178,6 +226,13 @@ try {
         Start-Sleep -Seconds 4
     }
     Sample $srcP; Sample $dstP
+    # the destination has to be the window at the drop point before the drag even begins: if the editor or a browser is
+    # there, stop here instead of dragging the files over it
+    [U]::SetWindowPos($dstH, [IntPtr](-1), $b.X + $w, $b.Y + 40, $w, $h, 0x0040) | Out-Null
+    Start-Sleep -Milliseconds 300
+    if (-not (CheckTarget (RootAt $dx $dy) $dstH $dstP.Id 'drop point')) {
+        throw 'the destination window is not under the drop point: the drag was not started (no files are released anywhere)'
+    }
     # press on the row and move in small steps, as a hand does
     $beforeDrag = GrabScreen
     [U]::mouse_event(0x0002, 0, 0, 0, [IntPtr]::Zero)
@@ -205,9 +260,24 @@ try {
     $steps = 24
     for ($i = 1; $i -le $steps; $i++) {
         $x = [int]($sx + ($dx - $sx) * $i / $steps); $y = [int]($sy + ($dy - $sy) * $i / $steps)
-        [U]::SetCursorPos($x, $y) | Out-Null
+        if ($MoveMode -eq 'hand') { Hand $x $y } else { [U]::SetCursorPos($x, $y) | Out-Null }
         Start-Sleep -Milliseconds 45
+        # (nothing but the two test windows may be under the pointer on the way: a browser or the editor ends the test here)
+        $under = RootAt $x $y
+        if ($under -ne [IntPtr]::Zero -and $under -ne $srcH -and $under -ne $dstH) {
+            CancelDrag ("the pointer crossed another program at $x,$y : " + [U]::Describe($under))
+        }
         Sample $srcP; Sample $dstP
+    }
+    # the destination must still own the drop point before the pointer comes to rest there
+    if (-not (CheckTarget (RootAt $dx $dy) $dstH $dstP.Id 'drop point')) {
+        [U]::SetWindowPos($dstH, [IntPtr](-1), $b.X + $w, $b.Y + 40, $w, $h, 0x0040) | Out-Null
+        Start-Sleep -Milliseconds 350
+        [U]::SetCursorPos($dx, $dy) | Out-Null
+        Start-Sleep -Milliseconds 150
+        if (-not (CheckTarget (RootAt $dx $dy) $dstH $dstP.Id 'drop point')) {
+            CancelDrag 'the destination window is not under the drop point'
+        }
     }
     # (a hand keeps moving over the target; a still pointer lets a slow handler catch up and hides the freeze. Keep moving until
     # the OLE loop has certainly begun: the picture window is created before `SHDoDragDrop`, and a 256,000-item payload can take
@@ -215,9 +285,16 @@ try {
     $wiggleUntil = [Diagnostics.Stopwatch]::StartNew()
     $i = 0
     while ($wiggleUntil.Elapsed.TotalSeconds -lt $WiggleSec) {
-        [U]::SetCursorPos($dx + $(if ($i % 2) { 12 } else { -12 }), $dy + $(if ($i % 3) { 8 } else { -8 })) | Out-Null
+        $wx = $dx + $(if ($i % 2) { 12 } else { -12 }); $wy = $dy + $(if ($i % 3) { 8 } else { -8 })
+        if ($MoveMode -eq 'hand') { Hand $wx $wy } else { [U]::SetCursorPos($wx, $wy) | Out-Null }
         Start-Sleep -Milliseconds 40
-        if (($i % 10) -eq 0) { Sample $srcP; Sample $dstP }
+        if (($i % 10) -eq 0) {
+            Sample $srcP; Sample $dstP
+            $under = RootAt $wx $wy
+            if ($under -ne [IntPtr]::Zero -and $under -ne $dstH) {
+                CancelDrag ("another program came under the pointer at $wx,$wy : " + [U]::Describe($under))
+            }
+        }
         $i++
     }
     Write-Host "moved over the destination for $([int]$wiggleUntil.Elapsed.TotalSeconds) s ($i moves)"
@@ -265,6 +342,21 @@ try {
     Write-Host "destination window answers while dragging: $([bool]$aliveDst) after $($sw.ElapsedMilliseconds) ms (3000 ms timeout = frozen)"
     $dropAt = [Diagnostics.Stopwatch]::StartNew()
     if ($Drop) {
+        # (the last look before the files go to someone: the pointer is put back on the checked point, and only a
+        # destination window with the destination's PID may receive the release)
+        [U]::SetCursorPos($dx, $dy) | Out-Null
+        Start-Sleep -Milliseconds 120
+        if (-not (CheckTarget (RootAt $dx $dy) $dstH $dstP.Id 'drop point')) {
+            [U]::SetWindowPos($dstH, [IntPtr](-1), $b.X + $w, $b.Y + 40, $w, $h, 0x0040) | Out-Null
+            Start-Sleep -Milliseconds 350
+            [U]::SetCursorPos($dx, $dy) | Out-Null
+            Start-Sleep -Milliseconds 150
+            if (-not (CheckTarget (RootAt $dx $dy) $dstH $dstP.Id 'drop point')) {
+                CancelDrag 'refusing to release the button over another program'
+            }
+        }
+        # (the moment of the release, for the caller's own timing: written before the button goes up)
+        Set-Content -LiteralPath (Join-Path $env:TEMP "sf-ui-$Tag-drop.txt") -Value (Get-Date).ToUniversalTime().ToString('o') -Encoding utf8
         [U]::mouse_event(0x0004, 0, 0, 0, [IntPtr]::Zero)
     } else {
         Key 0x1B $false; Start-Sleep -Milliseconds 60; Key 0x1B $true
@@ -287,7 +379,9 @@ try {
     $afterPng = Join-Path $env:TEMP "sf-ui-$Tag-after.png"
     Shot $afterPng
     # the picture's own rectangle during the drag against the same place with the app gone: "a window exists" is not a picture
-    if ($pics -and $picRect) {
+    # (the comparison needs the app gone; with -KeepOpen the windows are left for the caller's own measurement, so the
+    # picture is checked only when this script is allowed to end the app)
+    if ($pics -and $picRect -and -not $KeepOpen) {
         try { $srcP.Kill() } catch {}
         Start-Sleep -Seconds 2
         $gone = GrabScreen
@@ -315,9 +409,15 @@ try {
     Write-Host "screenshots: $dragPng ; $afterPng"
 }
 finally {
+    # (a cleanup that fails must not hide the test's own error: a window that has just closed cannot be killed)
+    $old = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
     Remove-Item Env:RUSTYFILES_MULTI_INSTANCE, Env:RUSTYFILES_NO_INDEX, Env:RUSTYFILES_CONFIG_DIR -ErrorAction SilentlyContinue
     if (-not $KeepOpen) {
         foreach ($id in $started) { Stop-Process -Id $id -ErrorAction SilentlyContinue }
-        Get-Process rustyfiles -ErrorAction SilentlyContinue | Where-Object { $started -contains $_.Id } | ForEach-Object { $_.Kill() }
+        foreach ($q in @(Get-Process rustyfiles -ErrorAction SilentlyContinue)) {
+            if ($started -contains $q.Id) { try { $q.Kill() } catch {} }
+        }
     }
+    $ErrorActionPreference = $old
 }

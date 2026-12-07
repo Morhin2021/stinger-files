@@ -1,4 +1,4 @@
-# Watches the memory of the test's Stinger Files windows while a mass transfer runs, and stops the test before the PC
+﻿# Watches the memory of the test's Stinger Files windows while a mass transfer runs, and stops the test before the PC
 # runs out of RAM.
 #
 #   powershell -File scripts\sf-memwatch.ps1 [-Sec 120] [-StopAt 85] [-Kill]
@@ -44,19 +44,20 @@ while (((Get-Date) - $t0).TotalSeconds -lt $Sec) {
     $procs = @(Get-Process rustyfiles -ErrorAction SilentlyContinue)
     foreach ($p in $procs) {
         # A test window that is just closing has no handle to ask: skip it, keep watching the rest.
-        try { $m = [Mem]::Of($p.Handle) } catch { continue }
+        # (every access to a closed process can throw, the title too: one dead window must not end the guard)
+        try { $m = [Mem]::Of($p.Handle); $title = $p.MainWindowTitle } catch { continue }
         $ws = [math]::Round($m.WorkingSetSize / 1MB, 1)
         $pws = [math]::Round($m.PeakWorkingSetSize / 1MB, 1)
         $commit = [math]::Round($m.PrivateUsage / 1MB, 1)
         $pcommit = [math]::Round($m.PeakPagefileUsage / 1MB, 1)
-        $key = "$($p.Id) $($p.MainWindowTitle)"
+        $key = "$($p.Id) $title"
         if (-not $peak.ContainsKey($key)) { $peak[$key] = @{ ws = 0; pws = 0; commit = 0; pcommit = 0 } }
         $k = $peak[$key]
         if ($ws -gt $k.ws) { $k.ws = $ws }
         if ($pws -gt $k.pws) { $k.pws = $pws }
         if ($commit -gt $k.commit) { $k.commit = $commit }
         if ($pcommit -gt $k.pcommit) { $k.pcommit = $pcommit }
-        if ([math]::Floor($now * 2) % 4 -eq 0) { Note(("{0,6:N1}s load {1,5:N1}%  pid {2} ws {3,8:N1} MB (peak {4,8:N1}) commit {5,8:N1} MB (peak {6,8:N1})  '{7}'" -f $now, $load, $p.Id, $ws, $pws, $commit, $pcommit, $p.MainWindowTitle)) }
+        if ([math]::Floor($now * 2) % 4 -eq 0) { Note(("{0,6:N1}s load {1,5:N1}%  pid {2} ws {3,8:N1} MB (peak {4,8:N1}) commit {5,8:N1} MB (peak {6,8:N1})  '{7}'" -f $now, $load, $p.Id, $ws, $pws, $commit, $pcommit, $title)) }
     }
     if ($load -ge $StopAt) {
         Note(("STOPPED at {0:N1}s: memory load {1:N1}% reached {2}%" -f $now, $load, $StopAt))
