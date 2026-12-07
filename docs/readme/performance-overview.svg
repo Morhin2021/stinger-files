@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" width="1600" height="1000">
+  <rect width="1600" height="1000" fill="#101012"/>
+  <text x="70" y="92" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="17" font-weight="600" letter-spacing="4.5" fill="#ff6a1a">STINGER FILES</text>
+  <text x="70" y="164" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="54" font-weight="700" letter-spacing="-0.5" fill="#f4f2ee">Performance Overview</text>
+  <text x="70" y="204" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" fill="#a9a9b2">Rusty Files v1.1.3 code path (grey) vs Stinger Files (ember). One machine, same scenario.</text>
+  <rect x="1198" y="74" width="13" height="13" rx="2" fill="#6b6b76"/>
+  <text x="1222" y="86" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="17" fill="#a9a9b2">Before · same v1.1.3 code path</text>
+  <rect x="1198" y="106" width="13" height="13" rx="2" fill="#ff6a1a"/>
+  <text x="1222" y="118" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="17" fill="#a9a9b2">After · Stinger Files</text>
+  <line x1="70" y1="238" x2="1530" y2="238" stroke="#2a2a30" stroke-width="1"/>
+  <text x="70" y="272" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="600" letter-spacing="2" fill="#8a8a94">SCENARIO</text>
+  <text x="600" y="272" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="600" letter-spacing="2" fill="#8a8a94">TIME · LOGARITHMIC SCALE</text>
+  <text x="1530" y="272" text-anchor="end" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="600" letter-spacing="2" fill="#8a8a94">SPEED-UP</text>
+  <line x1="629.6" y1="290" x2="629.6" y2="816" stroke="#2a2a30" stroke-width="1"/>
+  <text x="629.6" y="842" text-anchor="middle" font-family="'Cascadia Mono', Consolas, 'Courier New', monospace" font-size="17" fill="#8a8a94">10 ms</text>
+  <line x1="728.0" y1="290" x2="728.0" y2="816" stroke="#2a2a30" stroke-width="1"/>
+  <text x="728.0" y="842" text-anchor="middle" font-family="'Cascadia Mono', Consolas, 'Courier New', monospace" font-size="17" fill="#8a8a94">100 ms</text>
+  <line x1="826.4" y1="290" x2="826.4" y2="816" stroke="#2a2a30" stroke-width="1"/>
+  <text x="826.4" y="842" text-anchor="middle" font-family="'Cascadia Mono', Consolas, 'Courier New', monospace" font-size="17" fill="#8a8a94">1 s</text>
+  <line x1="924.8" y1="290" x2="924.8" y2="816" stroke="#2a2a30" stroke-width="1"/>
+  <text x="924.8" y="842" text-anchor="middle" font-family="'Cascadia Mono', Consolas, 'Courier New', monospace" font-size="17" fill="#8a8a94">10 s</text>
+  <line x1="1023.2" y1="290" x2="1023.2" y2="816" stroke="#2a2a30" stroke-width="1"/>
+  <text x="1023.2" y="842" text-anchor="middle" font-family="'Cascadia Mono', Consolas, 'Courier New', monospace" font-size="17" fill="#8a8a94">100 s</text>
+  <line x1="1121.6" y1="290" x2="1121.6" y2="816" stroke="#2a2a30" stroke-width="1"/>
+  <text x="1121.6" y="842" text-anchor="middle" font-family="'Cascadia Mono', Consolas, 'Courier New', monospace" font-size="17" fill="#8a8a94">1000 s</text>
+  <line x1="1220.0" y1="290" x2="1220.0" y2="816" stroke="#2a2a30" stroke-width="1"/>
+  <text x="1220.0" y="842" text-anchor="middle" font-family="'Cascadia Mono', Consolas, 'Courier New', monospace" font-size="17" fill="#8a8a94">10 000 s</text>
+  <text x="70" y="334" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="27" font-weight="600" fill="#f4f2ee">Folder open</text>
+  <text x="70" y="362" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" fill="#8a8a94">Elevated instance · one folder</text>
+  <rect x="600" y="316" width="288.6" height="16" rx="2" fill="#6b6b76"/>
+  <text x="900.6" y="329" font-family="'Cascadia Mono', Consolas, 'Courier New', monospace" font-size="21" font-weight="600" fill="#d6d6de">4282 ms</text>
+  <rect x="600" y="346" width="108.9" height="16" rx="2" fill="#ff6a1a"/>
+  <text x="720.9" y="359" font-family="'Cascadia Mono', Consolas, 'Courier New', monospace" font-size="21" font-weight="600" fill="#ff6a1a">64 ms</text>
+  <text x="1530" y="348" text-anchor="end" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="32" font-weight="700" fill="#ff6a1a">67×</text>
+  <text x="70" y="470" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="27" font-weight="600" fill="#f4f2ee">Drag payload</text>
+  <text x="70" y="498" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" fill="#8a8a94">50,000 items</text>
+  <rect x="600" y="452" width="260.3" height="16" rx="2" fill="#6b6b76"/>
+  <text x="872.3" y="465" font-family="'Cascadia Mono', Consolas, 'Courier New', monospace" font-size="21" font-weight="600" fill="#d6d6de">2.21 s</text>
+  <rect x="600" y="482" width="29.6" height="16" rx="2" fill="#ff6a1a"/>
+  <text x="641.6" y="495" font-family="'Cascadia Mono', Consolas, 'Courier New', monospace" font-size="21" font-weight="600" fill="#ff6a1a">0.01 s</text>
+  <text x="1530" y="484" text-anchor="end" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="32" font-weight="700" fill="#ff6a1a">221×</text>
+  <text x="70" y="606" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="27" font-weight="600" fill="#f4f2ee">Read drop list</text>
+  <text x="70" y="634" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" fill="#8a8a94">256,000 items</text>
+  <rect x="600" y="588" width="523.2" height="16" rx="2" fill="#6b6b76"/>
+  <text x="1135.2" y="601" font-family="'Cascadia Mono', Consolas, 'Courier New', monospace" font-size="21" font-weight="600" fill="#d6d6de">1037 s</text>
+  <rect x="600" y="618" width="79.3" height="16" rx="2" fill="#ff6a1a"/>
+  <text x="691.3" y="631" font-family="'Cascadia Mono', Consolas, 'Courier New', monospace" font-size="21" font-weight="600" fill="#ff6a1a">0.032 s</text>
+  <text x="1530" y="620" text-anchor="end" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="32" font-weight="700" fill="#ff6a1a">≈32,400×</text>
+  <text x="70" y="742" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="27" font-weight="600" fill="#f4f2ee">Clipboard set</text>
+  <text x="70" y="770" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" fill="#8a8a94">356,000 items</text>
+  <rect x="600" y="724" width="522.4" height="16" rx="2" fill="#6b6b76"/>
+  <text x="1134.4" y="737" font-family="'Cascadia Mono', Consolas, 'Courier New', monospace" font-size="21" font-weight="600" fill="#d6d6de">≈17 min*</text>
+  <rect x="600" y="754" width="140.8" height="16" rx="2" fill="#ff6a1a"/>
+  <text x="752.8" y="767" font-family="'Cascadia Mono', Consolas, 'Courier New', monospace" font-size="21" font-weight="600" fill="#ff6a1a">0.135 s</text>
+  <text x="1530" y="756" text-anchor="end" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="32" font-weight="700" fill="#ff6a1a">≈7,500×*</text>
+  <line x1="70" y1="866" x2="1530" y2="866" stroke="#2a2a30" stroke-width="1"/>
+  <text x="70" y="896" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="17" fill="#8a8a94">Measured on one Windows 11 x64 machine (SSD). Bars share a logarithmic time scale, so rows are comparable.</text>
+  <text x="70" y="922" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="17" fill="#8a8a94">* Before clipboard value estimated from the CIDA cost. Baseline is the v1.1.3 code path before each fix, not a re-run of the official build.</text>
+  <text x="70" y="948" font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="17" fill="#8a8a94">Absolute times vary by hardware; methods and commands are in BENCHMARKS.md.</text>
+</svg>

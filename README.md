@@ -14,7 +14,7 @@ belong here, not upstream.
 - **Windows 10 and 11**, x64.
 - **MIT licence**, the upstream copyright notice preserved in [LICENSE](LICENSE).
 - **No account, no telemetry.** Settings stay on your PC.
-- **Download:** [latest release](../../releases/latest) →
+- **Download:** [latest release](https://github.com/Morhin2021/stinger-files/releases/latest) →
   `stinger-files-<version>-win-x64.zip`.
 
 ## What Stinger Files changes
@@ -26,12 +26,12 @@ Each change has an `SF-*` id and a full technical note in [CUSTOMIZATIONS.md](CU
 |----|--------|----------------|
 | SF-001 | Independent archives | "Create archive" can split a selection into 1–10 independent archives. |
 | SF-002 | Fork identity | The app, About card, window title and installer say **Stinger Files**. |
-| SF-003 | Updater disabled | Velopack's official updater is off: an upstream release can never replace this build. |
-| SF-004 | Upstream notifications | A newer upstream release is only *reported*, never installed automatically. |
+| SF-003 | Updater disabled | Velopack's official updater is off: an upstream release cannot replace this build. |
+| SF-004 | Upstream notifications | A newer upstream release is only *reported*, not installed automatically. |
 | SF-005 | Conflict manager | Windows 11-style conflict handling: keep newer/older, bulk apply, content compare. |
 | SF-006 | Shell extensions | Hide, pin, order and group third-party right-click entries in Settings. |
-| SF-007 | Mass drag-and-drop | Large selections no longer freeze while hovering over a drop target. |
-| SF-008 | Massive clipboard | Ctrl+X/Ctrl+V on 356,000+ items no longer blocks the clipboard or eats 11 GB RAM. |
+| SF-007 | Mass drag-and-drop | Large selections no longer freeze the window while hovering over a drop target. |
+| SF-008 | Massive clipboard | Ctrl+X/Ctrl+V on 356,000+ items no longer blocks the clipboard or uses ~11 GB RAM. |
 | SF-009 | One resume per operation | An interrupted transfer is offered once and resumes once, not three times. |
 | SF-010 | Instant folder opens | Opening a folder from Explorer or a browser takes ~0.1 s, even with an elevated instance running. |
 | SF-011 | Unified branding | Own icon, wordmark, EXE metadata and installer identity. |
@@ -39,68 +39,32 @@ Each change has an `SF-*` id and a full technical note in [CUSTOMIZATIONS.md](CU
 
 ## Why it is worth switching from Explorer
 
-- **Never waits on the disk.** Listing, icons, thumbnails, the context menu and every copy run off the window's
-  thread. A slow network share or a folder of 100,000 files cannot freeze it.
-- **Explorer's work, done faster.** Tabs, dual panes, archives that open like folders, an index for instant search,
-  bulk rename, undo, and its own copy engine (17× File Explorer on small files, upstream measurement).
-- **A safer shell around it.** Upstream fixes plus a conflict manager that shows what actually changes, a clipboard
-  and drag-and-drop engine that survives six-figure selections, and one instance that answers folder opens in
-  ~0.1 s whether or not it runs elevated.
+- **Work stays off the interface thread.** Listing, icons, thumbnails, the context menu and every copy run on a
+  background executor, so a slow network share or a very large folder is far less likely to stall the window.
+- **Explorer's job, with more tools.** Tabs, dual panes, archives that open like folders, indexed search, bulk
+  rename, undo and its own copy engine — measured by upstream at 17× File Explorer on small files.
+- **Fixes for very large operations.** A conflict manager that shows what actually changes, clipboard and
+  drag-and-drop paths that stay responsive at six-figure selections, and one instance that hands a folder over in
+  about 0.1 s whether or not it runs elevated.
 
-## Folders open instantly
+## Performance Overview
 
-With SF-010 the instance mutex and hand-over pipe use a shared security descriptor (Medium integrity label).
-A medium-integrity Explorer or browser can reach an elevated Stinger Files instance directly — no 3 s wait,
-no extra processes spawned.
+The chart compares the upstream v1.1.3 code path with the same operation after each fork fix, measured on one
+Windows 11 x64 machine. Bars share a logarithmic time axis, so the rows are comparable; lower is better.
+The baseline is the pre-fix code, not a re-run of the official build.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/promo-open-speed.png">
-  <img alt="Folders open instantly — 64 ms handoff, up to 67× faster with elevated instance" src="docs/readme/promo-open-speed.png" width="100%">
-</picture>
+<p align="center">
+  <img alt="Performance overview: folder open 4282 ms to 64 ms, drag payload 2.21 s to 0.01 s, read drop list 1037 s to 0.032 s, clipboard set about 17 minutes to 0.135 s" src="docs/readme/performance-overview.png" width="100%">
+</p>
 
-<sub>Measured on one Windows 11 x64 machine. Relative results vary by hardware. See <a href="BENCHMARKS.md">BENCHMARKS.md</a> for methodology.</sub>
-
-## Massive drag-and-drop without UI freeze
-
-SF-007 replaces the per-frame O(N²) drop-target validation with a single cached verdict per target, and serves
-large selections as a plain CF_HDROP block instead of a shell item list. The UI thread never walks the selection.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/promo-massive-ops.png">
-  <img alt="Massive drag-and-drop — 256,000 folders, max UI latency 111 ms, 0 timeouts" src="docs/readme/promo-massive-ops.png" width="100%">
-</picture>
-
-<sub>256,000 folders tested (768,000 objects). 356,000 folders also verified. Single NTFS volume, warm SSD cache. See <a href="BENCHMARKS.md">BENCHMARKS.md</a> for methodology.</sub>
-
-## Large selections handled in milliseconds
-
-SF-008 skips the expensive CIDA (Shell IDList Array) for selections > 4,096 items. A linear CF_HDROP list is
-built in one pass — the system clipboard stays responsive, RAM stays in MBs, CPU stays idle.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/promo-large-selections.png">
-  <img alt="Large selections — clipboard set 0.135 s, get 0.075 s, 356,000 folders" src="docs/readme/promo-large-selections.png" width="100%">
-</picture>
-
-<sub>CIDA skipped for >4,096 items. System clipboard never blocked. See <a href="BENCHMARKS.md">BENCHMARKS.md</a> for methodology.</sub>
-
-## Screenshots
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/projects-dark.png">
-  <img alt="Stinger Files showing a Projects folder in details view, with tabs, a breadcrumb bar and pinned folders in the sidebar" src="docs/readme/projects-light.png" width="100%">
-</picture>
-
-<sub>The default Mica backdrop, as in Explorer. Settings → Appearance switches it (e.g. to HyperGlass).</sub>
-
-| | |
-|---|---|
-| <img alt="Opening folders: Stinger Files against File Explorer, Files, Arke and Sigma" src="docs/readme/compare-speed.png"> | <img alt="The copy engine: 17 times faster than File Explorer on small files" src="docs/readme/copy-speed.png"> |
-| <img alt="The built-in speed test card" src="docs/readme/speed.png"> | <img alt="Tabs, previews and the archive browser" src="docs/readme/shell.png"> |
+<sub>Folder open: elevated instance, one folder. Drag payload and drop list: 50,000 and 256,000 items. Clipboard:
+356,000 items; the pre-fix value is estimated from the CIDA cost. Absolute times vary by hardware — methods and
+exact commands are in [BENCHMARKS.md](BENCHMARKS.md).</sub>
 
 ## Install
 
-1. Download `stinger-files-<version>-win-x64.zip` from the [latest release](../../releases/latest).
+1. Download `stinger-files-<version>-win-x64.zip` from the
+   [latest release](https://github.com/Morhin2021/stinger-files/releases/latest).
 2. Extract it and keep the files together.
 3. Run, in that folder:
 
@@ -154,8 +118,8 @@ scripts\install-stinger.ps1 -NoBuild
   (MIT).
 
 `LICENSE` is MIT with the original notice:
-`Copyright (c) 2026 Özer Güzel (gelenmedya)`. The fork's changes are distributed under the same terms. Full
-dependency licences are listed by `cargo install cargo-about` (`cargo about generate`) or in each vendored crate.
+`Copyright (c) 2026 Özer Güzel (gelenmedya)`. The fork's changes are distributed under the same terms. The release
+archive also carries the Apache-2.0 licence of GPUI and the OFL notice of the brand fonts.
 
 ---
 
