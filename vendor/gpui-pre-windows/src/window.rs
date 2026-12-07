@@ -1212,9 +1212,6 @@ thread_local! {
     static DRAG_OVER: Cell<isize> = const { Cell::new(0) };
 }
 
-/// SF-007: how many `DragOver`s a drag has delivered (logged every 50th, to see whether the target is being tracked).
-static DRAG_OVER_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
 impl WindowsWindowInner {
     /// rustyfiles fork: called before this window's drop target is revoked. If a drag is over the window, the helper is told the
     /// drag left it, so the drag's picture is put away (see `DRAG_OVER`).
@@ -1249,7 +1246,6 @@ unsafe fn read_hdrop_paths(idata_obj: &IDataObject) -> Option<SmallVec<[PathBuf;
     unsafe {
         let query = idata_obj.QueryGetData(&config as _);
         if query != S_OK {
-            log::info!("SF007 read_hdrop_paths: no CF_HDROP (QueryGetData={query:?})");
             return None;
         }
         let mut idata = idata_obj.GetData(&config as _).log_err()?;
@@ -1257,7 +1253,6 @@ unsafe fn read_hdrop_paths(idata_obj: &IDataObject) -> Option<SmallVec<[PathBuf;
             return None;
         }
         let hdrop = HDROP(idata.u.hGlobal.0);
-        let began = std::time::Instant::now();
         let mut paths = SmallVec::<[PathBuf; 2]>::new();
         with_file_names(hdrop, |file_name| {
             if let Some(path) = PathBuf::from_str(&file_name).log_err() {
@@ -1265,9 +1260,6 @@ unsafe fn read_hdrop_paths(idata_obj: &IDataObject) -> Option<SmallVec<[PathBuf;
             }
         });
         ReleaseStgMedium(&mut idata);
-        if paths.len() > 1024 {
-            log::info!("SF007 read_hdrop_paths: {} paths in {:?}", paths.len(), began.elapsed());
-        }
         Some(paths)
     }
 }
@@ -1302,10 +1294,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         unsafe {
             let idata_obj = pdataobj.ok()?;
             let cursor_position = POINT { x: pt.x, y: pt.y };
-            let began = std::time::Instant::now();
             let read = read_drag_paths(idata_obj, false);
-            let count = read.as_ref().map_or(0, |p| p.len());
-            log::info!("SF007 DragEnter: {} paths read in {:?}", count, began.elapsed());
             if let Some(paths) = read {
                 // rustyfiles fork: app-chosen effect, one the source allows (see dnd_hint.rs)
                 crate::dnd_hint::set_allowed(*pdweffect);
@@ -1325,9 +1314,6 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                     paths: ExternalPaths(paths),
                 });
                 self.handle_drag_drop(input);
-                if began.elapsed().as_millis() > 200 {
-                    log::info!("SF007 DragEnter: handled in {:?}", began.elapsed());
-                }
             } else {
                 *pdweffect = DROPEFFECT_NONE;
             }
@@ -1347,7 +1333,6 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
         let mut cursor_position = POINT { x: pt.x, y: pt.y };
-        let began = std::time::Instant::now();
         unsafe {
             // rustyfiles fork: app-chosen effect, one the source allows (see dnd_hint.rs)
             crate::dnd_hint::set_allowed(*pdweffect);
@@ -1369,19 +1354,11 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
             ),
         });
         self.handle_drag_drop(input);
-        let n = DRAG_OVER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        if n % 50 == 1 {
-            log::info!("SF007 DragOver #{n} at {},{}", pt.x, pt.y);
-        }
-        if began.elapsed().as_millis() > 200 {
-            log::info!("SF007 DragOver: handled in {:?}", began.elapsed());
-        }
 
         Ok(())
     }
 
     fn DragLeave(&self) -> windows::core::Result<()> {
-        log::info!("SF007 DragLeave");
         unsafe {
             self.0.drop_target_helper.DragLeave().log_err();
         }
@@ -1401,8 +1378,6 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
         let idata_obj = pdataobj.ok()?;
-        let began = std::time::Instant::now();
-        log::info!("SF007 Drop: arrived");
         // rustyfiles fork: a drop while a mouse button is still held is not the user's. A drop comes when the drag's source takes
         // the button for released; when it is wrong about that (rustyfiles issue 1072: "passing over a folder tab can move the
         // file into that tab's folder before I release the mouse button") the files would be moved to wherever the pointer
@@ -1466,7 +1441,6 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         // (the application reads `dnd_hint::allowed()` while it handles the drop, inside this call)
         self.handle_drag_drop(input);
         crate::dnd_hint::clear_allowed();
-        log::info!("SF007 Drop: handled in {:?}", began.elapsed());
 
         Ok(())
     }

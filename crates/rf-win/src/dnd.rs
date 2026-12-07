@@ -134,10 +134,8 @@ impl windows::Win32::System::Com::IDataObject_Impl for HdropObject_Impl {
             // (a copy: the caller owns what it gets and frees it through ReleaseStgMedium; our block stays ours)
             let dup = unsafe { OleDuplicateData(HANDLE(self.hdrop.0), CF_HDROP, GLOBAL_ALLOC_FLAGS(0)) };
             if dup.is_invalid() {
-                log::warn!("SF007 GetData CF_HDROP: OleDuplicateData failed");
                 return Err(E_OUTOFMEMORY.into());
             }
-            log::info!("SF007 GetData CF_HDROP: a copy in {:?}", began.elapsed());
             return Ok(STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: HGLOBAL(dup.0) }, pUnkForRelease: core::mem::ManuallyDrop::new(None) });
         }
         // the drag picture, when one was set
@@ -153,7 +151,7 @@ impl windows::Win32::System::Com::IDataObject_Impl for HdropObject_Impl {
             }
         }
         if began.elapsed().as_millis() > 20 {
-            log::warn!("SF007 GetData cf={} refused after {:?}", f.cfFormat, began.elapsed());
+            log::warn!("GetData cf={} refused after {:?}", f.cfFormat, began.elapsed());
         }
         Err(DV_E_FORMATETC.into())
     }
@@ -408,7 +406,6 @@ fn drag_out_allowing(owner: HWND, ui_thread: u32, items: &[PathBuf], allowed: DR
     } else {
         None
     };
-    let has_picture = picture.is_some();
     let waiter = picture.as_mut().map(DragPicture::follow_pointer);
     let waited = asked_ms_ago();
     unsafe {
@@ -427,7 +424,6 @@ fn drag_out_allowing(owner: HWND, ui_thread: u32, items: &[PathBuf], allowed: DR
         let serial = DRAGS.fetch_add(1, Ordering::SeqCst) + 1;
         DRAGGING.store(true, Ordering::SeqCst);
         let began = Instant::now();
-        log::info!("SF007 drag: SHDoDragDrop with {} items, picture {}", items.len(), has_picture);
         let r = SHDoDragDrop(Some(owner), &data, None, allowed);
         DRAGGING.store(false, Ordering::SeqCst);
         drop(waiter);
@@ -436,8 +432,6 @@ fn drag_out_allowing(owner: HWND, ui_thread: u32, items: &[PathBuf], allowed: DR
         let took = began.elapsed().as_millis();
         if took < 60 {
             log::warn!("drag: Windows ended it after {took} ms ({r:?}); the thread's input was {}", if attached { "joined to the window's" } else { "NOT joined to the window's" });
-        } else {
-            log::info!("SF007 drag: the OLE loop ran {took} ms, result {r:?}");
         }
         if attached {
             let _ = AttachThreadInput(me, ui_thread, false);
