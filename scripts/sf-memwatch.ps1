@@ -33,6 +33,8 @@ function Load {
     [math]::Round(100 * (1 - $os.FreePhysicalMemory / $os.TotalVisibleMemorySize), 1)
 }
 $lines = New-Object System.Collections.Generic.List[string]
+Set-Content -LiteralPath $Report -Value '' -Encoding utf8
+function Note([string]$s) { $script:lines.Add($s); Add-Content -LiteralPath $Report -Value $s -Encoding utf8 }
 $peak = @{}
 $ended = $false
 $t0 = Get-Date
@@ -41,7 +43,8 @@ while (((Get-Date) - $t0).TotalSeconds -lt $Sec) {
     $now = [math]::Round(((Get-Date) - $t0).TotalSeconds, 1)
     $procs = @(Get-Process rustyfiles -ErrorAction SilentlyContinue)
     foreach ($p in $procs) {
-        $m = [Mem]::Of($p.Handle)
+        # A test window that is just closing has no handle to ask: skip it, keep watching the rest.
+        try { $m = [Mem]::Of($p.Handle) } catch { continue }
         $ws = [math]::Round($m.WorkingSetSize / 1MB, 1)
         $pws = [math]::Round($m.PeakWorkingSetSize / 1MB, 1)
         $commit = [math]::Round($m.PrivateUsage / 1MB, 1)
@@ -53,13 +56,13 @@ while (((Get-Date) - $t0).TotalSeconds -lt $Sec) {
         if ($pws -gt $k.pws) { $k.pws = $pws }
         if ($commit -gt $k.commit) { $k.commit = $commit }
         if ($pcommit -gt $k.pcommit) { $k.pcommit = $pcommit }
-        if ([math]::Floor($now * 2) % 4 -eq 0) { $lines.Add(("{0,6:N1}s load {1,5:N1}%  pid {2} ws {3,8:N1} MB (peak {4,8:N1}) commit {5,8:N1} MB (peak {6,8:N1})  '{7}'" -f $now, $load, $p.Id, $ws, $pws, $commit, $pcommit, $p.MainWindowTitle)) }
+        if ([math]::Floor($now * 2) % 4 -eq 0) { Note(("{0,6:N1}s load {1,5:N1}%  pid {2} ws {3,8:N1} MB (peak {4,8:N1}) commit {5,8:N1} MB (peak {6,8:N1})  '{7}'" -f $now, $load, $p.Id, $ws, $pws, $commit, $pcommit, $p.MainWindowTitle)) }
     }
     if ($load -ge $StopAt) {
-        $lines.Add(("STOPPED at {0:N1}s: memory load {1:N1}% reached {2}%" -f $now, $load, $StopAt))
-        $lines.Add('top processes at the stop:')
+        Note(("STOPPED at {0:N1}s: memory load {1:N1}% reached {2}%" -f $now, $load, $StopAt))
+        Note('top processes at the stop:')
         Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 8 | ForEach-Object {
-            $lines.Add(("  pid {0} {1} {2:N0} MB  '{3}'" -f $_.Id, $_.ProcessName, ($_.WorkingSet64 / 1MB), $_.MainWindowTitle))
+            Note(("  pid {0} {1} {2:N0} MB  '{3}'" -f $_.Id, $_.ProcessName, ($_.WorkingSet64 / 1MB), $_.MainWindowTitle))
         }
         if ($Kill) {
             # Only the test's own windows: the installed app may be the user's, and it is not ours to end.
@@ -67,8 +70,8 @@ while (((Get-Date) - $t0).TotalSeconds -lt $Sec) {
                 $test = $p.MainWindowTitle -like 'sf-*' -or $p.MainWindowTitle -like 'src*'
                 try { $test = $test -or ($p.Path -like '*stinger-files\target\release\rustyfiles.exe') } catch {}
                 if ($test) {
-                    $lines.Add(("  ending the test's pid {0} ({1:N0} MB) '{2}'" -f $p.Id, ($p.WorkingSet64 / 1MB), $p.MainWindowTitle))
-                    try { Stop-Process -Id $p.Id -Force -ErrorAction Stop } catch { $lines.Add("  could not end pid $($p.Id): $_") }
+                    Note(("  ending the test's pid {0} ({1:N0} MB) '{2}'" -f $p.Id, ($p.WorkingSet64 / 1MB), $p.MainWindowTitle))
+                    try { Stop-Process -Id $p.Id -Force -ErrorAction Stop } catch { Note("  could not end pid $($p.Id): $_") }
                 }
             }
         }
@@ -77,11 +80,11 @@ while (((Get-Date) - $t0).TotalSeconds -lt $Sec) {
     }
     Start-Sleep -Milliseconds 500
 }
-$lines.Add('--- peaks')
+Note('--- peaks')
 foreach ($key in $peak.Keys) {
     $k = $peak[$key]
-    $lines.Add(("pid/title {0}: ws max {1:N1} MB, peak ws {2:N1} MB, commit max {3:N1} MB, peak commit {4:N1} MB" -f $key, $k.ws, $k.pws, $k.commit, $k.pcommit))
+    Note(("pid/title {0}: ws max {1:N1} MB, peak ws {2:N1} MB, commit max {3:N1} MB, peak commit {4:N1} MB" -f $key, $k.ws, $k.pws, $k.commit, $k.pcommit))
 }
-$lines.Add($(if ($ended) { 'ended: memory guard' } else { 'ended: time' }))
-$lines | Set-Content -Path $Report -Encoding utf8
+Note($(if ($ended) { 'ended: memory guard' } else { 'ended: time' }))
+$lines | Set-Content -LiteralPath $Report -Encoding utf8
 $lines | Select-Object -Last 20
