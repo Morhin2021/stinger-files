@@ -528,6 +528,9 @@ pub struct MenuPrefs {
     /// The shell's extensions in our own menus, each as the user arranged it (SF-006). Empty until a
     /// menu is first built: the shell's own order stands, and every extension seen joins this list.
     pub shell_exts: Vec<ShellExtPref>,
+    /// SF-014: WinRAR's add/extract rows were already brought to the menu's own level once. Kept apart
+    /// from `shell_exts` so the automatic pinning is not repeated after the user unpins them by hand.
+    pub winrar_pinned: bool,
 }
 
 /// One entry of Windows' shell extensions in our menus ("7-Zip", "Scan with Defender"…): whether it
@@ -575,6 +578,7 @@ impl Default for MenuPrefs {
             refresh: true,
             show_hidden: true,
             shell_exts: Vec::new(),
+            winrar_pinned: false,
         }
     }
 }

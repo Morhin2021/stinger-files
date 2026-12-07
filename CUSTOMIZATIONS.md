@@ -386,6 +386,36 @@ which now also prove that a busy shell thread no longer blocks them. `rf-app`: `
 
 ---
 
+## SF-014 — WinRAR's add and extract rows in our context menu ✅
+
+**Problem.** With WinRAR installed, its commands ("Add to archive…", "Extract Here", "Extract to
+<folder>\", "Extract files…") only appeared in the shell's classic menu, which our menu shows under
+"Show more options". Reaching them took two clicks, and the SF-006 pinning that could lift them was a manual
+trip through Settings.
+
+**Fix.** The first menu that offers WinRAR's entries pins its four add/extract rows by default, so they stand at
+the top level of our menu like our own commands:
+- `crates/rf-app/src/shell_exts.rs` — `WINRAR_PINNED` (the language-independent verbs `WinRAR.AddOptions`,
+  `WinRAR.ExtractHere`, `WinRAR.ExtractFolder`, `WinRAR.ExtractOptions`), `pin_winrar_once` and
+  `pin_winrar_entries`. The four rows are added or pinned in the existing `shell_exts` list, so the SF-006
+  hide/pin/group/order settings keep working and Settings › Context menu shows them.
+- `crates/rf-app/src/settings.rs` — `MenuPrefs::winrar_pinned`, a persisted marker set when the pinning ran.
+  It is what makes the automatic choice a *one-time* default: a user who unpins a row (or all of them) is not
+  overruled on the next right click. A machine without WinRAR's shell integration leaves the marker false.
+- `crates/rf-app/src/shell_exts.rs` — `note_in_app` now runs the pinning whether or not the menu also brought a
+  new extension, and writes the settings once.
+
+**Why these four.** WinRAR's verbs keep their names in every language (`WinRAR.*`), while its email, convert,
+test and profile entries are rarely what a right click is for; pinning all eight would bury everything else.
+
+**Tests.** `shell_exts::tests::winrar_add_and_extract_rows_are_pinned_once` (an existing unpinned row is pinned
+rather than duplicated, the other WinRAR rows are left alone, and after the marker is set an unpinned row stays
+unpinned) and `no_winrar_rows_leave_the_marker_alone` (no WinRAR entries: no prefs, marker still false).
+
+**Commit.** `Stinger SF-014: WinRAR's add and extract rows in our menu`
+
+---
+
 ## SF-015 — Any number of independent archives ✅
 
 **Problem.** SF-001 offered a fixed list (`1, 2, 3, 4, 5, 6, 8, 10`). A selection of 25 folders could not be cut

@@ -11,6 +11,13 @@ base tag is noted per release. IDs refer to `CUSTOMIZATIONS.md`.
 
 Public-release preparation: one Stinger Files identity, and a README that says what this fork is.
 
+### Added
+- **SF-014 — WinRAR in our context menu.** With WinRAR installed, its add/extract rows ("Add to archive…",
+  "Extract Here", "Extract to <folder>\", "Extract files…") are pinned to the top level of our own context
+  menu the first time the shell offers them, instead of hiding under "Show more options". The choice is made
+  once and recorded, so unpinning one in Settings › Context menu keeps it unpinned. WinRAR's email, convert,
+  test and profile rows stay where the shell put them.
+
 ### Fixed
 - **SF-013 — Hanging shell extensions.** A third-party context-menu or property-sheet handler that never returns
   used to hold the single shell STA thread for the rest of the session: the menu it was building stayed empty,

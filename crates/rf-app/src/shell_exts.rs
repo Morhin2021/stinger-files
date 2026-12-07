@@ -48,6 +48,46 @@ fn is_an_entry(it: &ShellItem) -> bool {
     !it.separator && !it.label.trim().is_empty()
 }
 
+/// SF-014: the WinRAR rows that belong at the menu's own level: add to an archive and the three ways of
+/// extracting. WinRAR's verbs are the same in every language (`WinRAR.AddOptions`,
+/// `WinRAR.ExtractHere`…); its email, convert, test and profile rows stay in "Show more options", where
+/// eight entries at the top would bury the commands a right click is usually for.
+const WINRAR_PINNED: &[&str] = &["winrar.addoptions", "winrar.extracthere", "winrar.extractfolder", "winrar.extractoptions"];
+
+/// SF-014: brings WinRAR's rows to the menu itself, once, the first time a menu shows them. `done` is the
+/// persisted marker, so a user who unpins them afterwards is not overruled on the next right click.
+pub fn pin_winrar_once(prefs: &mut Vec<ShellExtPref>, items: &[ShellItem], done: &mut bool) -> bool {
+    if crate::archive_view::winrar().is_none() {
+        return false;
+    }
+    pin_winrar_entries(prefs, items, done)
+}
+
+/// The decision of [`pin_winrar_once`] without the "is WinRAR installed" question, so the test does not
+/// depend on the machine's software.
+fn pin_winrar_entries(prefs: &mut Vec<ShellExtPref>, items: &[ShellItem], done: &mut bool) -> bool {
+    if *done {
+        return false;
+    }
+    let mut touched = false;
+    for it in items.iter().filter(|it| is_an_entry(it)) {
+        if !WINRAR_PINNED.contains(&it.verb.to_ascii_lowercase().as_str()) {
+            continue;
+        }
+        touched = true;
+        let key = key_of(it);
+        match prefs.iter_mut().find(|p| p.key == key) {
+            Some(p) if !p.pinned => p.pinned = true,
+            Some(_) => {}
+            None => prefs.push(ShellExtPref { key, label: it.label.trim().to_string(), pinned: true, ..ShellExtPref::default() }),
+        }
+    }
+    if touched {
+        *done = true;
+    }
+    touched
+}
+
 /// Adds the extensions in `items` that the list does not know yet (at its end, in the shell's order)
 /// and refreshes the labels of the known ones. Returns whether anything changed, so the caller only
 /// writes the settings file when a menu brought something new.
@@ -213,10 +253,17 @@ fn separator() -> ShellItem {
 pub fn note_in_app(cx: &mut App, items: &[ShellItem]) {
     use std::sync::atomic::{AtomicU64, Ordering};
     let mut prefs = cx.global::<Settings>().menu.shell_exts.clone();
-    if !remember(&mut prefs, items) {
+    let mut winrar_pinned = cx.global::<Settings>().menu.winrar_pinned;
+    let remembered = remember(&mut prefs, items);
+    // SF-014: WinRAR's add/extract rows join the menu's own level without a trip through the settings.
+    let pinned = pin_winrar_once(&mut prefs, items, &mut winrar_pinned);
+    if !remembered && !pinned {
         return;
     }
-    cx.update_global::<Settings, _>(|s, _| s.menu.shell_exts = prefs);
+    cx.update_global::<Settings, _>(|s, _| {
+        s.menu.shell_exts = prefs;
+        s.menu.winrar_pinned = winrar_pinned;
+    });
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     let mine = SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
     cx.spawn(async move |cx| {
@@ -275,9 +322,48 @@ mod tests {
         assert!(!remember(&mut p, &[item("7-Zip 25", "7zip")]));
     }
 
+    /// SF-014: WinRAR's add/extract rows are pinned once; its other rows stay in "Show more options".
     #[test]
-    fn hiding_takes_an_extension_out_and_pinning_puts_it_first_after_a_separator() {
-        let items = vec![item("A", "a"), item("B", "b"), item("C", "c")];
+    fn winrar_add_and_extract_rows_are_pinned_once() {
+        let items = vec![
+            item("Extract Here", "WinRAR.ExtractHere"),
+            item("Add to archive...", "WinRAR.AddOptions"),
+            item("Extract to folder", "WinRAR.ExtractFolder"),
+            item("Extract files...", "WinRAR.ExtractOptions"),
+            item("Test", "WinRAR.Test"),
+            item("7-Zip", "7zip"),
+        ];
+        let mut p = prefs(&[("winrar.extracthere", false, false, ""), ("7zip", false, false, "")]);
+        let mut done = false;
+        assert!(super::pin_winrar_entries(&mut p, &items, &mut done));
+        assert!(done, "the marker says it was done");
+        let is_pinned = |p: &Vec<ShellExtPref>, k: &str| p.iter().find(|e| e.key == k).is_some_and(|e| e.pinned);
+        assert!(is_pinned(&p, "winrar.extracthere"), "an existing row is pinned, not duplicated");
+        assert!(is_pinned(&p, "winrar.addoptions"));
+        assert!(is_pinned(&p, "winrar.extractfolder"));
+        assert!(is_pinned(&p, "winrar.extractoptions"));
+        assert!(!is_pinned(&p, "winrar.test"), "the other WinRAR rows stay in Show more options");
+        assert!(!is_pinned(&p, "7zip"));
+        assert_eq!(p.iter().filter(|e| e.key == "winrar.extracthere").count(), 1, "no duplicate row");
+        // the user unpins one afterwards: the marker stops the next menu from pinning it again
+        p.iter_mut().find(|e| e.key == "winrar.addoptions").unwrap().pinned = false;
+        assert!(!super::pin_winrar_entries(&mut p, &items, &mut done));
+        assert!(!p.iter().find(|e| e.key == "winrar.addoptions").unwrap().pinned);
+    }
+
+    /// SF-014: a machine with WinRAR's shell integration off shows no WinRAR rows, and the marker stays
+    /// false, so the first menu that does show them can still pin them.
+    #[test]
+    fn no_winrar_rows_leave_the_marker_alone() {
+        let mut p = Vec::new();
+        let mut done = false;
+        assert!(!super::pin_winrar_entries(&mut p, &[item("7-Zip", "7zip")], &mut done));
+        assert!(!done);
+        assert!(p.is_empty());
+    }
+
+    #[test]
+    fn hiding_takes_an_extension_out_and_pinning_puts_it_first_after_a_separator() {        let items = vec![item("A", "a"), item("B", "b"), item("C", "c")];
         let p = prefs(&[("a", false, false, ""), ("b", true, false, ""), ("c", false, true, "")]);
         assert_eq!(labels(&apply(items, &p)), ["C", "---", "A"]);
     }
