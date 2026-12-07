@@ -15,6 +15,10 @@ param(
     [int]$HoldMs = 1500,
     [switch]$SelectAll,
     [switch]$Drop,
+    [int]$PollSec = 12,
+    [int]$WiggleSec = 20,
+    [int]$PicWaitSec = 90,
+    [string]$Exe = 'C:\Users\user\AppData\Local\Programs\Stinger Files\rustyfiles.exe',
     [switch]$KeepOpen
 )
 $ErrorActionPreference = 'Stop'
@@ -38,10 +42,22 @@ public class U {
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, int d, IntPtr e);
+  [DllImport("user32.dll", EntryPoint = "mouse_event")] public static extern void mouse_event_rel(uint f, int dx, int dy, uint d, IntPtr e);
   [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint f, IntPtr e);
   [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, IntPtr l, uint f, uint t, out IntPtr r);
+  [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
+  [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint f);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
   public delegate bool EnumProc(IntPtr h, IntPtr l);
   public struct RECT { public int Left, Top, Right, Bottom; }
+  public struct POINT { public int X, Y; }
+  public static string Describe(IntPtr h) {
+    var sb = new StringBuilder(256); GetClassName(h, sb, 256);
+    var tb = new StringBuilder(256); GetWindowTextW(h, tb, 256);
+    uint pid; GetWindowThreadProcessId(h, out pid);
+    return "hwnd=" + h + " pid=" + pid + " class='" + sb + "' title='" + tb + "'";
+  }
   public static List<IntPtr> Top(uint pid, string cls) {
     var list = new List<IntPtr>();
     EnumWindows((h, l) => {
@@ -56,7 +72,7 @@ public class U {
   }
 }
 '@
-$exe = 'C:\Users\user\AppData\Local\Programs\Stinger Files\rustyfiles.exe'
+$exe = $Exe
 function Shot([string]$path) {
     $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
     $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
@@ -66,10 +82,35 @@ function Shot([string]$path) {
     $g.Dispose(); $bmp.Dispose()
 }
 function Click([int]$x, [int]$y) {
+    # (the press point itself is set with SetCursorPos: the app takes a press there just as it does for a hand. The moves that
+    # follow the press go through `Warp`, so the shell's drag loop sees them.)
     [U]::SetCursorPos($x, $y) | Out-Null
     Start-Sleep -Milliseconds 120
     [U]::mouse_event(0x0002, 0, 0, 0, [IntPtr]::Zero); Start-Sleep -Milliseconds 60
     [U]::mouse_event(0x0004, 0, 0, 0, [IntPtr]::Zero)
+}
+# Moves the pointer with real mouse input (MOUSEEVENTF_MOVE | ABSOLUTE | VIRTUALDESK), as a hand does. `SetCursorPos` sets the
+# position without the input the shell's drag loop watches: the pointer was seen where it started and never over the target, so
+# the target got no DragEnter at all (SF-007 checks).
+function Warp([int]$x, [int]$y) {
+    $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
+    $nx = [int][math]::Round(($x - $vs.Left) * 65535 / [math]::Max(1, $vs.Width - 1))
+    $ny = [int][math]::Round(($y - $vs.Top) * 65535 / [math]::Max(1, $vs.Height - 1))
+    [U]::mouse_event(0x0001 -bor 0x8000 -bor 0x4000, [uint32]$nx, [uint32]$ny, 0, [IntPtr]::Zero)
+}
+# Moves the pointer toward (x, y) in small relative mouse moves, as a hand pushes the mouse across a desk. Relative moves go
+# through the same input path as a real mouse, so a window that has taken the mouse for a drag keeps hearing them.
+function Hand([int]$x, [int]$y) {
+    $p = New-Object U+POINT
+    [U]::GetCursorPos([ref]$p) | Out-Null
+    $dx = $x - $p.X; $dy = $y - $p.Y
+    $steps = [math]::Max(1, [math]::Ceiling([math]::Max([math]::Abs($dx), [math]::Abs($dy)) / 8))
+    for ($k = 1; $k -le $steps; $k++) {
+        $sx = [int][math]::Round($dx / $steps); $sy = [int][math]::Round($dy / $steps)
+        if ($k -eq $steps) { $sx = $dx - $sx * ($steps - 1); $sy = $dy - $sy * ($steps - 1) }
+        [U]::mouse_event_rel(0x0001, $sx, $sy, 0, [IntPtr]::Zero)
+        Start-Sleep -Milliseconds 2
+    }
 }
 function Key([byte]$vk, [bool]$up) { [U]::keybd_event($vk, 0, $(if ($up) { 2 } else { 0 }), [IntPtr]::Zero) }
 function GrabScreen {
@@ -99,9 +140,17 @@ try {
     $srcP = Start-Process $exe -ArgumentList "`"$Src`"" -PassThru; $started += $srcP.Id
     $env:RUSTYFILES_CONFIG_DIR = Join-Path $cfgRoot 'dst'
     $dstP = Start-Process $exe -ArgumentList "`"$Dst`"" -PassThru; $started += $dstP.Id
-    Start-Sleep -Seconds 7
-    $srcH = [U]::Top([uint32]$srcP.Id, 'Zed::Window') | Select-Object -First 1
-    $dstH = [U]::Top([uint32]$dstP.Id, 'Zed::Window') | Select-Object -First 1
+    Start-Sleep -Seconds 12
+    # (Start-Process may return a launcher that exits and leaves the window to a child: the window's own process is the one
+    # whose memory and CPU the test must read, and the one whose death reveals the drag picture's pixels)
+    $srcName = Split-Path $Src -Leaf
+    $dstName = Split-Path $Dst -Leaf
+    $srcProc = Get-Process rustyfiles -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -like "$srcName*" } | Select-Object -First 1
+    $dstProc = Get-Process rustyfiles -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -like "$dstName*" } | Select-Object -First 1
+    if ($srcProc) { $srcP = $srcProc }
+    if ($dstProc) { $dstP = $dstProc }
+    $srcH = if ($srcProc) { $srcProc.MainWindowHandle } else { [U]::Top([uint32]$srcP.Id, 'Zed::Window') | Select-Object -First 1 }
+    $dstH = if ($dstProc) { $dstProc.MainWindowHandle } else { [U]::Top([uint32]$dstP.Id, 'Zed::Window') | Select-Object -First 1 }
     if (-not $srcH -or -not $dstH) {
         # single-instance: the second start may have handed the folder to the first window
         $all = Get-Process rustyfiles
@@ -119,18 +168,40 @@ try {
     # (the rows of the listing start about 280 px below the top of the window: measured with sf-ui-probe.ps1)
     $sx = $b.X + 5 + [int]($w / 2); $sy = $b.Y + 40 + 340
     $dx = $b.X + 15 + $w + [int]($w / 2); $dy = $b.Y + 40 + 340
+    [U]::keybd_event(0x12, 0, 0, [IntPtr]::Zero); [U]::keybd_event(0x12, 0, 2, [IntPtr]::Zero)
     [U]::SetForegroundWindow($srcH) | Out-Null
     Start-Sleep -Milliseconds 500
     Click $sx $sy
     Start-Sleep -Milliseconds 300
     if ($SelectAll) {
         Key 0x11 $false; Key 0x41 $false; Start-Sleep -Milliseconds 80; Key 0x41 $true; Key 0x11 $true
-        Start-Sleep -Seconds 3
+        Start-Sleep -Seconds 4
     }
     Sample $srcP; Sample $dstP
     # press on the row and move in small steps, as a hand does
     $beforeDrag = GrabScreen
     [U]::mouse_event(0x0002, 0, 0, 0, [IntPtr]::Zero)
+    # A press alone starts nothing: the app begins the drag when the pointer moves past its threshold. Nudge it, then wait
+    # for the drag to really run. Moving all the way to the target before that leaves the pointer already there, and Windows
+    # then never sends the target a DragEnter: the target would not see the drag at all (the small picture window appears
+    # when the drag is about to start).
+    foreach ($nudge in @(6, -6, 10)) {
+        [U]::SetCursorPos($sx + $nudge, $sy + 2) | Out-Null
+        Start-Sleep -Milliseconds 40
+    }
+    $dragBegan = [Diagnostics.Stopwatch]::StartNew()
+    $picAtStart = $null
+    while ($dragBegan.Elapsed.TotalSeconds -lt $PicWaitSec) {
+        foreach ($q in Get-Process rustyfiles -ErrorAction SilentlyContinue) {
+            $ph = [U]::Top([uint32]$q.Id, 'rustyfiles.DragPicture') | Select-Object -First 1
+            if ($ph) { $picAtStart = $ph; break }
+        }
+        if ($picAtStart) { break }
+        Start-Sleep -Milliseconds 50
+    }
+    Write-Host "drag began $($dragBegan.ElapsedMilliseconds) ms after the nudge (picture: $(if ($picAtStart) { 'yes' } else { "none after $PicWaitSec s" }))"
+    # let the OLE loop take the mouse before moving
+    Start-Sleep -Milliseconds 250
     $steps = 24
     for ($i = 1; $i -le $steps; $i++) {
         $x = [int]($sx + ($dx - $sx) * $i / $steps); $y = [int]($sy + ($dy - $sy) * $i / $steps)
@@ -138,6 +209,18 @@ try {
         Start-Sleep -Milliseconds 45
         Sample $srcP; Sample $dstP
     }
+    # (a hand keeps moving over the target; a still pointer lets a slow handler catch up and hides the freeze. Keep moving until
+    # the OLE loop has certainly begun: the picture window is created before `SHDoDragDrop`, and a 256,000-item payload can take
+    # seconds to hand over, during which the pointer would otherwise sit still and Windows would never send a DragEnter.)
+    $wiggleUntil = [Diagnostics.Stopwatch]::StartNew()
+    $i = 0
+    while ($wiggleUntil.Elapsed.TotalSeconds -lt $WiggleSec) {
+        [U]::SetCursorPos($dx + $(if ($i % 2) { 12 } else { -12 }), $dy + $(if ($i % 3) { 8 } else { -8 })) | Out-Null
+        Start-Sleep -Milliseconds 40
+        if (($i % 10) -eq 0) { Sample $srcP; Sample $dstP }
+        $i++
+    }
+    Write-Host "moved over the destination for $([int]$wiggleUntil.Elapsed.TotalSeconds) s ($i moves)"
     Start-Sleep -Milliseconds $HoldMs
     Sample $srcP; Sample $dstP
     $pics = @()
@@ -165,16 +248,40 @@ try {
     Write-Host "pixels at the pointer that changed while dragging: $near sampled (largest colour difference $maxd of 765)"
     $beforeDrag.Dispose()
     Write-Host "drag held at $dx,$dy; DragPicture windows: $(if ($pics) { $pics -join '; ' } else { 'NONE' })"
+    $sr = New-Object U+RECT; [U]::GetWindowRect($srcH, [ref]$sr) | Out-Null
+    $dr = New-Object U+RECT; [U]::GetWindowRect($dstH, [ref]$dr) | Out-Null
+    $cp = New-Object U+POINT; [U]::GetCursorPos([ref]$cp) | Out-Null
+    $under = [U]::WindowFromPoint($cp); $root = [U]::GetAncestor($under, 2)
+    Write-Host "windows: src $($sr.Left),$($sr.Top)-$($sr.Right),$($sr.Bottom); dst $($dr.Left),$($dr.Top)-$($dr.Right),$($dr.Bottom); cursor $($cp.X),$($cp.Y) is over $([U]::Describe($root)) (direct $(if ($under -eq $root) { 'yes' } else { [U]::Describe($under) }))"
     # the window must still answer while the drag is held (no freeze)
     $r = [IntPtr]::Zero
+    $sw = [Diagnostics.Stopwatch]::StartNew()
     $alive = [U]::SendMessageTimeout($srcH, 0, [IntPtr]::Zero, [IntPtr]::Zero, 1, 800, [ref]$r)
-    Write-Host "source window answers while dragging: $([bool]$alive) (0 = frozen)"
+    Write-Host "source window answers while dragging: $([bool]$alive) after $($sw.ElapsedMilliseconds) ms (0 ms timeout = frozen)"
+    # (the target is where the drop happens: its answer is the one the user sees as "Not responding")
+    $r = [IntPtr]::Zero
+    $sw.Restart()
+    $aliveDst = [U]::SendMessageTimeout($dstH, 0, [IntPtr]::Zero, [IntPtr]::Zero, 1, 3000, [ref]$r)
+    Write-Host "destination window answers while dragging: $([bool]$aliveDst) after $($sw.ElapsedMilliseconds) ms (3000 ms timeout = frozen)"
+    $dropAt = [Diagnostics.Stopwatch]::StartNew()
     if ($Drop) {
         [U]::mouse_event(0x0004, 0, 0, 0, [IntPtr]::Zero)
     } else {
         Key 0x1B $false; Start-Sleep -Milliseconds 60; Key 0x1B $true
         [U]::mouse_event(0x0004, 0, 0, 0, [IntPtr]::Zero)
     }
+    # how long the window takes to answer, every 100 ms after the release: the freeze the user sees
+    $worst = 0; $timeouts = 0; $samples = 0
+    while ($dropAt.Elapsed.TotalSeconds -lt $PollSec) {
+        $r3 = [IntPtr]::Zero
+        $sw3 = [Diagnostics.Stopwatch]::StartNew()
+        $a3 = [U]::SendMessageTimeout($dstH, 0, [IntPtr]::Zero, [IntPtr]::Zero, 1, 500, [ref]$r3)
+        $sw3.Stop(); $samples++
+        if (-not $a3) { $timeouts++; $worst = 500 } elseif ($sw3.ElapsedMilliseconds -gt $worst) { $worst = $sw3.ElapsedMilliseconds }
+        Start-Sleep -Milliseconds 100
+    }
+    Write-Host "after the release: $samples probes in $([int]$dropAt.Elapsed.TotalSeconds) s, $timeouts timed out at 500 ms, worst answer $worst ms"
+    foreach ($q in @($srcP, $dstP)) { if ($q) { $q.Refresh(); Write-Host ("now pid {0}: {1:N1} MB, CPU {2:N1} s, responding {3}" -f $q.Id, ($q.WorkingSet64 / 1MB), $q.TotalProcessorTime.TotalSeconds, $q.Responding) } }
     Start-Sleep -Seconds 2
     Sample $srcP; Sample $dstP
     $afterPng = Join-Path $env:TEMP "sf-ui-$Tag-after.png"
