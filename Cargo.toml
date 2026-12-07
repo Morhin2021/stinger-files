@@ -204,5 +204,6 @@ incremental = true
 [patch.crates-io]
 # Velopack with one change: its downloads trust the Windows certificate store (issue 121), see vendor/velopack/VENDORED.md
 velopack = { path = "vendor/velopack" }
-# our fork of GPUI's Windows layer (GPU/CPU hot-swap renderer), see its FORK.md
-gpui-pre-windows = { git = "https://github.com/gelenmedya/gpui-pre-windows", rev = "3386e2b5a2c5a85763387885d1ac9756989dc672" }
+# our fork of GPUI's Windows layer (GPU/CPU hot-swap renderer), see its FORK.md; vendored from
+# github.com/gelenmedya/gpui-pre-windows @3386e2b5a2c5a85763387885d1ac9756989dc672 with SF-007's one-pass CF_HDROP reader
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
