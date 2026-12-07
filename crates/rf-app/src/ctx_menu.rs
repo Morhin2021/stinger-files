@@ -124,6 +124,20 @@ fn cursor() -> (i32, i32) {
     (pt.x, pt.y)
 }
 
+/// SF-013: how long the interface waits for the shell's menu data before opening the menu without it. A
+/// third-party extension that hangs inside `QueryContextMenu` used to leave the section loading for ever.
+const SHELL_WAIT: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// `rx`'s answer, or `None` once `wait` has passed (the shell job may still end; its answer is dropped).
+async fn shell_answer<T>(cx: &mut gpui_kit::AsyncApp, wait: std::time::Duration, rx: oneshot::Receiver<T>) -> Option<T> {
+    let timer = cx.background_executor().timer(wait);
+    futures::pin_mut!(rx, timer);
+    match futures::future::select(rx, timer).await {
+        futures::future::Either::Left((answer, _)) => answer.ok(),
+        futures::future::Either::Right(_) => None,
+    }
+}
+
 impl FolderView {
     /// Opens our context menu for the selection (or the folder background) at the mouse.
     pub fn show_context_menu(&mut self, background: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -181,7 +195,9 @@ impl FolderView {
         let MenuJob { first: rx, later: rx_later } = job;
         let menu_weak = menu_view.downgrade();
         cx.spawn(async move |_, cx| {
-            let (result, own, targets, packaged) = rx.await.unwrap_or_else(|_| (Err("cancelled".into()), Vec::new(), Vec::new(), Vec::new()));
+            let (result, own, targets, packaged) = shell_answer(cx, SHELL_WAIT, rx)
+                .await
+                .unwrap_or_else(|| (Err("the shell menu did not answer in time (SF-013)".into()), Vec::new(), Vec::new(), Vec::new()));
             let session = result.as_ref().ok().map(|(s, _)| *s);
             let (open_with_later, own_later) = cx.update(|cx| {
                 // "Open with" left for later: its row waits for it, and the user's own programs with it
@@ -227,7 +243,9 @@ impl FolderView {
                 (open_with_later, own_later)
             });
             // the submenus left for later, filled by the worker right after the rest
-            let filled = rx_later.await.unwrap_or_else(|_| Err("cancelled".into()));
+            let filled = shell_answer(cx, SHELL_WAIT, rx_later)
+                .await
+                .unwrap_or_else(|| Err("the shell submenus did not answer in time (SF-013)".into()));
             let Some(session) = session else { return };
             let _ = cx.update(|cx| {
                 let Some(m) = menu_weak.upgrade() else { return };
@@ -1045,7 +1063,7 @@ impl FolderView {
                 });
                 let weak = view.downgrade();
                 cx.spawn(async move |_, cx| {
-                    let Ok(Some((session, shell))) = rx.await else { return };
+                    let Some(Some((session, shell))) = shell_answer(cx, SHELL_WAIT, rx).await else { return };
                     let _ = cx.update(|cx| {
                         if let (_, _, Pending::Ready(items), _) = split_shell_items(&me, session, shell, true, &[], cx) {
                             if let Some(m) = weak.upgrade() {
@@ -2119,7 +2137,9 @@ pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTar
         let _ = tx.send(rf_win::ctxmenu::build(owner, &target, false).map_err(|e| format!("{e:#}")));
     });
     cx.spawn(async move |cx| {
-        let r = rx.await.unwrap_or_else(|_| Err("cancelled".into()));
+        let r = shell_answer(cx, SHELL_WAIT, rx)
+            .await
+            .unwrap_or_else(|| Err("the shell menu did not answer in time (SF-013)".into()));
         let _ = cx.update(|cx| {
             let pending = match r {
                 Ok((session, shell)) => {
@@ -2169,7 +2189,8 @@ fn to_items(me: &Me, session: u64, items: &[ShellItem], cx: &mut App) -> Vec<Ite
 
 fn invoke_shell(me: &Me, session: u64, id: u32, cx: &mut App) {
     let (tx, rx) = oneshot::channel();
-    rf_win::sta::run(move |owner| {
+    // (a menu session lives on the thread that built it: never move this job to a fresh thread)
+    rf_win::sta::run_session(move |owner| {
         let r = rf_win::ctxmenu::invoke(owner, session, id, cursor());
         if let Err(e) = &r {
             log::warn!("shell command: {e:#}");
@@ -2178,17 +2199,17 @@ fn invoke_shell(me: &Me, session: u64, id: u32, cx: &mut App) {
     });
     let me = me.clone();
     cx.spawn(async move |cx| {
-        let outcome = rx.await;
+        let outcome = shell_answer(cx, SHELL_WAIT, rx).await;
         let _ = me.update(cx, |v, cx| {
             let shell_folder = matches!(v.location(), Location::Shell { .. });
             match outcome {
                 // a phone's folder has no inline rename here
-                Ok(Some(MenuOutcome::Rename)) if !shell_folder => {
+                Some(Some(MenuOutcome::Rename)) if !shell_folder => {
                     v.request_rename();
                     cx.notify();
                 }
                 // what the shell did on a device (a deletion, a new folder) isn't watched: list again
-                Ok(Some(MenuOutcome::Invoked(_) | MenuOutcome::Rename)) if shell_folder => v.refresh(cx),
+                Some(Some(MenuOutcome::Invoked(_) | MenuOutcome::Rename)) if shell_folder => v.refresh(cx),
                 _ => {}
             }
         });
@@ -2233,7 +2254,9 @@ impl FolderView {
         });
         let menu_weak = menu_view.downgrade();
         cx.spawn(async move |_, cx| {
-            let result = rx.await.unwrap_or_else(|_| Err("cancelled".into()));
+            let result = shell_answer(cx, SHELL_WAIT, rx)
+                .await
+                .unwrap_or_else(|| Err("the shell menu did not answer in time (SF-013)".into()));
             let _ = cx.update(|cx| {
                 let more = match result {
                     Ok((session, shell)) => Pending::Ready(Rc::new(to_items(&me, session, &tidy(shell), cx))),

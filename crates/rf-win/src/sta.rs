@@ -4,7 +4,8 @@
 //! extension can't freeze rustyfiles.
 
 use std::collections::VecDeque;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -18,9 +19,39 @@ use windows::core::w;
 
 type Job = Box<dyn FnOnce(HWND) + Send>;
 
+/// SF-013: a shell job that has run longer than this is presumed stuck inside a third-party extension. The next
+/// job that is not tied to a menu session then goes to a fresh shell thread, so one hung extension can no longer
+/// stop every later menu, icon and property sheet for the rest of the session.
+const SHELL_JOB_LIMIT: Duration = Duration::from_secs(5);
+
 struct ShellThread {
     hwnd: isize,
     queue: Mutex<VecDeque<Job>>,
+    /// How many jobs are running now, and when the outermost one began. A job that is still here after
+    /// [`SHELL_JOB_LIMIT`] is the one that hung the thread.
+    running: Mutex<(usize, Option<Instant>)>,
+}
+
+impl ShellThread {
+    fn enter(&self) {
+        let mut r = self.running.lock();
+        if r.0 == 0 {
+            r.1 = Some(Instant::now());
+        }
+        r.0 += 1;
+    }
+
+    fn leave(&self) {
+        let mut r = self.running.lock();
+        r.0 = r.0.saturating_sub(1);
+        if r.0 == 0 {
+            r.1 = None;
+        }
+    }
+
+    fn hung(&self, now: Instant, limit: Duration) -> bool {
+        self.running.lock().1.is_some_and(|start| now.saturating_duration_since(start) >= limit)
+    }
 }
 
 thread_local! {
@@ -28,7 +59,9 @@ thread_local! {
     static ON_SHELL_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-static THREAD: OnceLock<ShellThread> = OnceLock::new();
+/// The shell thread. It is replaceable on purpose (SF-013): a job that never returns takes the thread with it,
+/// and the next job gets one of its own rather than waiting behind it for ever.
+static THREAD: OnceLock<Mutex<Option<Arc<ShellThread>>>> = OnceLock::new();
 /// The thread of [`run_drag`]: a second one of the same kind, for drags only.
 static DRAG_THREAD: OnceLock<ShellThread> = OnceLock::new();
 /// The thread of [`run_preview`]: a dedicated STA for `preview_host` (preview handlers and MFPlay).
@@ -54,12 +87,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 fn drain(hwnd: HWND) {
-    // (all STA threads share this window procedure: the window says whose queue it is)
-    let Some(t) = [THREAD.get(), DRAG_THREAD.get(), PREVIEW_THREAD.get()].into_iter().flatten().find(|t| t.hwnd == hwnd.0 as isize) else { return };
+    // (all STA threads share this window procedure: the window says whose queue it is. The shell thread may
+    // have been replaced by a newer one after a hang, so only the live one is searched there.)
+    let target = hwnd.0 as isize;
+    if let Some(slot) = THREAD.get() {
+        // (the lock is released before any job runs: a job may take long, and no other thread must wait for it)
+        let t = slot.lock().as_ref().cloned();
+        if let Some(t) = t.filter(|t| t.hwnd == target) {
+            drain_one(&t, hwnd);
+            return;
+        }
+    }
+    if let Some(t) = [DRAG_THREAD.get(), PREVIEW_THREAD.get()].into_iter().flatten().find(|t| t.hwnd == target) {
+        drain_one(t, hwnd);
+    }
+}
+
+fn drain_one(t: &ShellThread, hwnd: HWND) {
     loop {
         let job = t.queue.lock().pop_front();
         match job {
-            Some(j) => j(hwnd),
+            Some(j) => {
+                t.enter();
+                j(hwnd);
+                t.leave();
+            }
             None => break,
         }
     }
@@ -105,12 +157,54 @@ fn start(name: &str, shell_thread: bool) -> ShellThread {
         })
         .expect("spawn shell thread");
     let hwnd = rx.recv().unwrap_or(0);
-    ShellThread { hwnd, queue: Mutex::new(VecDeque::new()) }
+    ShellThread { hwnd, queue: Mutex::new(VecDeque::new()), running: Mutex::new((0, None)) }
 }
 
 /// Runs `f` on the shell STA thread. `f` receives the hidden owner window.
+///
+/// A shell thread whose current job has been running for [`SHELL_JOB_LIMIT`] is presumed hung in an extension:
+/// this job goes to a new thread instead. The old thread is left alone (its queue is dropped; the job still runs
+/// to its end there if the extension ever returns), so nothing that follows waits for it.
 pub fn run(f: impl FnOnce(HWND) + Send + 'static) {
-    post(THREAD.get_or_init(|| start("rf-shell-sta", true)), Box::new(f));
+    run_with_limit(Box::new(f), SHELL_JOB_LIMIT);
+}
+
+fn run_with_limit(job: Job, limit: Duration) {
+    let slot = THREAD.get_or_init(|| Mutex::new(None));
+    let mut g = slot.lock();
+    let replace = match g.as_ref() {
+        None => true,
+        Some(t) => t.hung(Instant::now(), limit),
+    };
+    if replace {
+        // Carry the jobs still waiting to the new thread: they are worth keeping, and the thread they were
+        // queued on will not take them while it is stuck.
+        let mut carried = VecDeque::new();
+        if let Some(old) = g.take() {
+            log::warn!("shell thread has run a job for over {limit:?}: starting a new one (SF-013)");
+            carried = std::mem::take(&mut *old.queue.lock());
+        }
+        let fresh = start("rf-shell-sta", true);
+        fresh.queue.lock().extend(carried);
+        *g = Some(Arc::new(fresh));
+    }
+    if let Some(t) = g.as_ref() {
+        post(t, job);
+    }
+}
+
+/// Runs `f` on the shell thread that is current now, without ever replacing it. For work that belongs to a menu
+/// session: the shell's `IContextMenu` and the session table live on the thread that built the menu, so moving the
+/// job to a fresh thread would lose the session. Such a job still needs the caller's own limit.
+pub fn run_session(f: impl FnOnce(HWND) + Send + 'static) {
+    let slot = THREAD.get_or_init(|| Mutex::new(None));
+    let mut g = slot.lock();
+    if g.is_none() {
+        *g = Some(Arc::new(start("rf-shell-sta", true)));
+    }
+    if let Some(t) = g.as_ref() {
+        post(t, Box::new(f));
+    }
 }
 
 /// Runs `f` on the drag thread: a thread like the shell thread (OLE, a message pump, a hidden owner window that `f` receives) that
@@ -173,8 +267,13 @@ fn _unused(_: WINDOW_EX_STYLE) {}
 mod tests {
     use std::time::Duration;
 
+    /// These tests share one shell thread and sometimes replace it on purpose: one at a time, so the timing each
+    /// one checks is its own.
+    static ONE_AT_A_TIME: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
     #[test]
     fn a_call_gives_its_answer_and_a_call_from_inside_a_call_does_not_wait_for_itself() {
+        let _one = ONE_AT_A_TIME.lock();
         assert_eq!(super::call(Duration::from_secs(10), || 6 * 7), Some(42));
         let nested = super::call(Duration::from_secs(10), || super::call(Duration::from_secs(10), || "inner"));
         assert_eq!(nested, Some(Some("inner")));
@@ -182,6 +281,7 @@ mod tests {
 
     #[test]
     fn a_drag_does_not_wait_for_the_work_of_the_shell_thread() {
+        let _one = ONE_AT_A_TIME.lock();
         // the shell thread is busy for a long while (a slow property handler, a menu being built)
         super::run(|_| std::thread::sleep(Duration::from_millis(1500)));
         let (tx, rx) = std::sync::mpsc::channel();
@@ -210,6 +310,7 @@ mod tests {
 
     #[test]
     fn a_preview_job_does_not_wait_for_the_shell_thread() {
+        let _one = ONE_AT_A_TIME.lock();
         super::run(|_| std::thread::sleep(Duration::from_millis(1200)));
         let (tx, rx) = std::sync::mpsc::channel();
         super::run_preview(move |owner| {
@@ -227,9 +328,40 @@ mod tests {
 
     #[test]
     fn a_call_that_takes_too_long_gives_none_and_the_thread_lives_on() {
+        let _one = ONE_AT_A_TIME.lock();
         let slow = super::call(Duration::from_millis(30), || std::thread::sleep(Duration::from_millis(300)));
         assert_eq!(slow, None);
         // the slow job ends; the next call is answered
         assert_eq!(super::call(Duration::from_secs(10), || 1), Some(1));
+    }
+
+    /// SF-013: a shell extension that never returns takes its thread with it. The next job gets a new thread
+    /// instead of waiting behind the stuck one, so menus, icons and property sheets keep working.
+    #[test]
+    fn a_hung_shell_job_does_not_hold_the_next_one() {
+        let _one = ONE_AT_A_TIME.lock();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        super::run_with_limit(
+            Box::new(move |_| {
+                let _ = started_tx.send(());
+                std::thread::sleep(Duration::from_millis(1500));
+            }),
+            Duration::from_millis(80),
+        );
+        started_rx.recv_timeout(Duration::from_secs(5)).expect("the stuck job started");
+        std::thread::sleep(Duration::from_millis(150));
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::run_with_limit(
+            Box::new(move |_| {
+                let _ = tx.send(std::thread::current().name().map(str::to_string));
+            }),
+            Duration::from_millis(80),
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(500)).expect("a new thread answered while the old one was stuck").as_deref(),
+            Some("rf-shell-sta")
+        );
+        // the new thread is the one later work uses
+        assert_eq!(super::call(Duration::from_secs(5), || 1), Some(1));
     }
 }

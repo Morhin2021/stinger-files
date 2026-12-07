@@ -354,6 +354,38 @@ assertions run.
 
 ---
 
+## SF-013 — Hanging shell extensions ✅
+
+**Problem.** Context menus, property sheets and shell icons all run on one long-lived STA thread
+(`rf_win::sta`). A third-party handler that never returns inside `QueryContextMenu` (or a verb) held that thread
+for the rest of the session: the menu it was building never got its "Show more options" items, and every later
+shell job queued behind the hung one, so the whole shell side of the app effectively stopped until a restart.
+The app's own waits on the answer had no limit either.
+
+**Fix.**
+- `crates/rf-win/src/sta.rs` — the shell thread is now replaceable. Each job is timed from the moment it starts;
+  when a `run` finds the current job has been running for `SHELL_JOB_LIMIT` (5 s), it takes the jobs still queued
+  on that thread, starts a fresh `rf-shell-sta`, and posts them and the new job there. The hung job is left on its
+  abandoned thread (it still finishes if the extension ever returns). `run_session` always posts to the current
+  thread and never replaces it: `IContextMenu` and the session table are thread-local, so a menu command must stay
+  where its session was built. The thread mutex is released before a job runs, so drags/previews never wait on it.
+- `crates/rf-app/src/ctx_menu.rs` — `shell_answer` bounds every wait on the shell (menu build, deferred submenus,
+  "New" templates, sidebar/shell-folder menus, and command invocation) by `SHELL_WAIT` (6 s). On timeout the menu
+  opens with our own commands and the shell sections marked failed instead of loading for ever; the shell command
+  is still sent.
+
+**Where.** `crates/rf-win/src/sta.rs` (`ShellThread::running`, `SHELL_JOB_LIMIT`, `run_with_limit`,
+`run_session`, `drain`/`drain_one`), `crates/rf-app/src/ctx_menu.rs` (`SHELL_WAIT`, `shell_answer`, the five
+awaits, `invoke_shell`).
+
+**Tests.** `rf-win`: `sta::tests::a_hung_shell_job_does_not_hold_the_next_one` (a job that outlives the limit is
+left behind; the next job answers on a fresh `rf-shell-sta`), plus the existing drag/preview/long-call tests,
+which now also prove that a busy shell thread no longer blocks them. `rf-app`: `ctx_menu::*` tests pass.
+
+**Commit.** `Stinger SF-013: a hung shell extension no longer blocks the shell`
+
+---
+
 ## SF-015 — Any number of independent archives ✅
 
 **Problem.** SF-001 offered a fixed list (`1, 2, 3, 4, 5, 6, 8, 10`). A selection of 25 folders could not be cut
