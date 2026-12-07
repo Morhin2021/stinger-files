@@ -21,6 +21,18 @@ Fork rules that add to the ones below:
   notification-only and one request per interval.
 - **Keep the fork's changes modular** and anchored in `CUSTOMIZATIONS.md`; a change without an `SF-*` entry is
   incomplete.
+- **Finish every change the same way** (no exceptions for small fixes):
+  1. run the tests the change needs (`cargo test -p rf-app -p rf-win -p rf-core`, plus the affected
+     crates and any real two-window / integration run the change touches), and write the results in
+     `BENCHMARKS.md` when they are measurements;
+  2. update `CHANGELOG_STINGER.md` and `CUSTOMIZATIONS.md` (the `SF-*` entry with cause, fix, files, tests);
+  3. commit, then `git push origin stinger/main` to the fork on GitHub (branch `stinger/main` here,
+     `origin` = the fork, `upstream` = rustyfiles);
+  4. for a **stable** version, create and push a tag (`v1.1.3-stinger.N`) and a GitHub Release with the built
+     Windows zip (`rustyfiles.exe`, `directlook.exe`, `rustyfiles_dialog.dll`, `rustyfiles-shellguard.exe`,
+     `install-stinger.ps1`, `VERSION`, licence and notes), with the notes from `docs/RELEASE_<tag>.md` and
+     SHA-256 of every asset. Unfinished or experimental work is committed but not released.
+  Do not leave finished work only in the working tree: a change that is not pushed is not done.
 - The general rules below (one change per commit, no `cargo fmt`, comments say why, tests for logic) apply
   here too.
 
