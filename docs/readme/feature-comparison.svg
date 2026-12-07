@@ -1,0 +1,178 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1100" width="1600" height="1100">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0f0f11"/><stop offset="1" stop-color="#080809"/>
+    </linearGradient>
+    <linearGradient id="cardGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1a1a1d"/><stop offset="1" stop-color="#131315"/>
+    </linearGradient>
+    <filter id="dotGlow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="3" result="blur"/><feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <rect width="1600" height="1100" fill="url(#bgGrad)"/>
+  
+  <!-- Header -->
+  <text x="800" y="56" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="28" font-weight="700" fill="#f2f0ec" text-anchor="middle">Feature Comparison: Rusty Files vs Stinger Files</text>
+  <text x="800" y="92" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="15" fill="#a0a0a5" text-anchor="middle">Upstream features (●) and fork additions (◆). Base: Rusty Files v1.1.3 → Stinger Files v1.1.3-stinger.2</text>
+  
+  <!-- Column headers -->
+  <g transform="translate(80, 124)">
+    <rect width="720" height="40" rx="8" fill="#161618" stroke="#2a2a2e"/>
+    <text x="360" y="26" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="600" fill="#e8e8ea" text-anchor="middle">Feature / Возможность</text>
+  </g>
+  <g transform="translate(840, 124)">
+    <rect width="300" height="40" rx="8" fill="#161618" stroke="#2a2a2e"/>
+    <text x="150" y="26" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="600" fill="#e8e8ea" text-anchor="middle">Rusty Files (upstream)</text>
+  </g>
+  <g transform="translate(1180, 124)">
+    <rect width="300" height="40" rx="8" fill="#161618" stroke="#2a2a2e"/>
+    <text x="150" y="26" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="600" fill="#e8e8ea" text-anchor="middle">Stinger Files (fork)</text>
+  </g>
+  <g transform="translate(1520, 124)">
+    <rect width="80" height="40" rx="8" fill="#161618" stroke="#2a2a2e"/>
+    <text x="40" y="26" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="13" font-weight="600" fill="#6a6a70" text-anchor="middle">Ref</text>
+  </g>
+  
+  <!-- Rows -->
+  <rect x="80" y="160" width="720" height="38" rx="6" fill="#161618" stroke="#2a2a2e" stroke-width="0.5"/>
+  <text x="100" y="186" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="500" fill="#e8e8ea">Up to 10 independent archives per operation</text>
+  <circle cx="990" cy="187" r="8" fill="#2a2a2e44" stroke="#2a2a2e" stroke-width="1.5"/>
+  <text x="990" y="190" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" fill="#6a6a70" text-anchor="middle">—</text>
+  <circle cx="1330" cy="187" r="8" fill="#ff6a1a" filter="url(#dotGlow)"/>
+  <text x="1330" y="190" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="700" fill="#0d0d0f" text-anchor="middle">◆</text>
+  <text x="1560" y="186" font-family="'JetBrains Mono', 'Fira Code', 'Consolas', monospace" font-size="12" fill="#6a6a70" text-anchor="middle">SF-001</text>
+  <rect x="80" y="204" width="720" height="38" rx="6" fill="#111113" stroke="#2a2a2e" stroke-width="0.5"/>
+  <text x="100" y="230" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="500" fill="#e8e8ea">Conflict manager (Keep newer/older, bulk, compare)</text>
+  <circle cx="990" cy="231" r="8" fill="#2eb872" filter="url(#dotGlow)"/>
+  <text x="990" y="234" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="700" fill="#0d0d0f" text-anchor="middle">●</text>
+  <circle cx="1330" cy="231" r="8" fill="#ff6a1a" filter="url(#dotGlow)"/>
+  <text x="1330" y="234" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="700" fill="#0d0d0f" text-anchor="middle">◆</text>
+  <text x="1560" y="230" font-family="'JetBrains Mono', 'Fira Code', 'Consolas', monospace" font-size="12" fill="#6a6a70" text-anchor="middle">SF-005</text>
+  <rect x="80" y="248" width="720" height="38" rx="6" fill="#161618" stroke="#2a2a2e" stroke-width="0.5"/>
+  <text x="100" y="274" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="500" fill="#e8e8ea">Customizable shell extensions in context menu</text>
+  <circle cx="990" cy="275" r="8" fill="#2a2a2e44" stroke="#2a2a2e" stroke-width="1.5"/>
+  <text x="990" y="278" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" fill="#6a6a70" text-anchor="middle">—</text>
+  <circle cx="1330" cy="275" r="8" fill="#ff6a1a" filter="url(#dotGlow)"/>
+  <text x="1330" y="278" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="700" fill="#0d0d0f" text-anchor="middle">◆</text>
+  <text x="1560" y="274" font-family="'JetBrains Mono', 'Fira Code', 'Consolas', monospace" font-size="12" fill="#6a6a70" text-anchor="middle">SF-006</text>
+  <rect x="80" y="292" width="720" height="38" rx="6" fill="#111113" stroke="#2a2a2e" stroke-width="0.5"/>
+  <text x="100" y="318" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="500" fill="#e8e8ea">Pin 3rd-party extensions to first menu level</text>
+  <circle cx="990" cy="319" r="8" fill="#2a2a2e44" stroke="#2a2a2e" stroke-width="1.5"/>
+  <text x="990" y="322" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" fill="#6a6a70" text-anchor="middle">—</text>
+  <circle cx="1330" cy="319" r="8" fill="#ff6a1a" filter="url(#dotGlow)"/>
+  <text x="1330" y="322" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="700" fill="#0d0d0f" text-anchor="middle">◆</text>
+  <text x="1560" y="318" font-family="'JetBrains Mono', 'Fira Code', 'Consolas', monospace" font-size="12" fill="#6a6a70" text-anchor="middle">SF-006</text>
+  <rect x="80" y="336" width="720" height="38" rx="6" fill="#161618" stroke="#2a2a2e" stroke-width="0.5"/>
+  <text x="100" y="362" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="500" fill="#e8e8ea">Optimized massive drag-and-drop (&gt;4096 items)</text>
+  <circle cx="990" cy="363" r="8" fill="#2a2a2e44" stroke="#2a2a2e" stroke-width="1.5"/>
+  <text x="990" y="366" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" fill="#6a6a70" text-anchor="middle">—</text>
+  <circle cx="1330" cy="363" r="8" fill="#ff6a1a" filter="url(#dotGlow)"/>
+  <text x="1330" y="366" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="700" fill="#0d0d0f" text-anchor="middle">◆</text>
+  <text x="1560" y="362" font-family="'JetBrains Mono', 'Fira Code', 'Consolas', monospace" font-size="12" fill="#6a6a70" text-anchor="middle">SF-007</text>
+  <rect x="80" y="380" width="720" height="38" rx="6" fill="#111113" stroke="#2a2a2e" stroke-width="0.5"/>
+  <text x="100" y="406" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="500" fill="#e8e8ea">Optimized clipboard (&gt;4096, CIDA skipped)</text>
+  <circle cx="990" cy="407" r="8" fill="#2a2a2e44" stroke="#2a2a2e" stroke-width="1.5"/>
+  <text x="990" y="410" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" fill="#6a6a70" text-anchor="middle">—</text>
+  <circle cx="1330" cy="407" r="8" fill="#ff6a1a" filter="url(#dotGlow)"/>
+  <text x="1330" y="410" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="700" fill="#0d0d0f" text-anchor="middle">◆</text>
+  <text x="1560" y="406" font-family="'JetBrains Mono', 'Fira Code', 'Consolas', monospace" font-size="12" fill="#6a6a70" text-anchor="middle">SF-008</text>
+  <rect x="80" y="424" width="720" height="38" rx="6" fill="#161618" stroke="#2a2a2e" stroke-width="0.5"/>
+  <text x="100" y="450" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="500" fill="#e8e8ea">Background indexing resource limits</text>
+  <circle cx="990" cy="451" r="8" fill="#2a2a2e44" stroke="#2a2a2e" stroke-width="1.5"/>
+  <text x="990" y="454" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" fill="#6a6a70" text-anchor="middle">—</text>
+  <circle cx="1330" cy="451" r="8" fill="#ff6a1a" filter="url(#dotGlow)"/>
+  <text x="1330" y="454" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="700" fill="#0d0d0f" text-anchor="middle">◆</text>
+  <text x="1560" y="450" font-family="'JetBrains Mono', 'Fira Code', 'Consolas', monospace" font-size="12" fill="#6a6a70" text-anchor="middle">SF-007/010</text>
+  <rect x="80" y="468" width="720" height="38" rx="6" fill="#111113" stroke="#2a2a2e" stroke-width="0.5"/>
+  <text x="100" y="494" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="500" fill="#e8e8ea">Duplicate resume protection</text>
+  <circle cx="990" cy="495" r="8" fill="#2a2a2e44" stroke="#2a2a2e" stroke-width="1.5"/>
+  <text x="990" y="498" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" fill="#6a6a70" text-anchor="middle">—</text>
+  <circle cx="1330" cy="495" r="8" fill="#ff6a1a" filter="url(#dotGlow)"/>
+  <text x="1330" y="498" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="700" fill="#0d0d0f" text-anchor="middle">◆</text>
+  <text x="1560" y="494" font-family="'JetBrains Mono', 'Fira Code', 'Consolas', monospace" font-size="12" fill="#6a6a70" text-anchor="middle">SF-009</text>
+  <rect x="80" y="512" width="720" height="38" rx="6" fill="#161618" stroke="#2a2a2e" stroke-width="0.5"/>
+  <text x="100" y="538" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="500" fill="#e8e8ea">Fixed cross-integrity-level IPC</text>
+  <circle cx="990" cy="539" r="8" fill="#2a2a2e44" stroke="#2a2a2e" stroke-width="1.5"/>
+  <text x="990" y="542" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" fill="#6a6a70" text-anchor="middle">—</text>
+  <circle cx="1330" cy="539" r="8" fill="#ff6a1a" filter="url(#dotGlow)"/>
+  <text x="1330" y="542" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="700" fill="#0d0d0f" text-anchor="middle">◆</text>
+  <text x="1560" y="538" font-family="'JetBrains Mono', 'Fira Code', 'Consolas', monospace" font-size="12" fill="#6a6a70" text-anchor="middle">SF-010</text>
+  <rect x="80" y="556" width="720" height="38" rx="6" fill="#111113" stroke="#2a2a2e" stroke-width="0.5"/>
+  <text x="100" y="582" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="500" fill="#e8e8ea">Fork changes protected from upstream updates</text>
+  <circle cx="990" cy="583" r="8" fill="#2a2a2e44" stroke="#2a2a2e" stroke-width="1.5"/>
+  <text x="990" y="586" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" fill="#6a6a70" text-anchor="middle">—</text>
+  <circle cx="1330" cy="583" r="8" fill="#ff6a1a" filter="url(#dotGlow)"/>
+  <text x="1330" y="586" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="700" fill="#0d0d0f" text-anchor="middle">◆</text>
+  <text x="1560" y="582" font-family="'JetBrains Mono', 'Fira Code', 'Consolas', monospace" font-size="12" fill="#6a6a70" text-anchor="middle">SF-003/004</text>
+  <rect x="80" y="600" width="720" height="38" rx="6" fill="#161618" stroke="#2a2a2e" stroke-width="0.5"/>
+  <text x="100" y="626" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="500" fill="#e8e8ea">Tabs and dual-pane mode</text>
+  <circle cx="990" cy="627" r="8" fill="#2eb872" filter="url(#dotGlow)"/>
+  <text x="990" y="630" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="700" fill="#0d0d0f" text-anchor="middle">●</text>
+  <circle cx="1330" cy="627" r="8" fill="#ff6a1a" filter="url(#dotGlow)"/>
+  <text x="1330" y="630" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="700" fill="#0d0d0f" text-anchor="middle">◆</text>
+  <text x="1560" y="626" font-family="'JetBrains Mono', 'Fira Code', 'Consolas', monospace" font-size="12" fill="#6a6a70" text-anchor="middle">upstream</text>
+  <rect x="80" y="644" width="720" height="38" rx="6" fill="#111113" stroke="#2a2a2e" stroke-width="0.5"/>
+  <text x="100" y="670" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="500" fill="#e8e8ea">Archives as folders (ZIP, RAR, 7z, tar)</text>
+  <circle cx="990" cy="671" r="8" fill="#2eb872" filter="url(#dotGlow)"/>
+  <text x="990" y="674" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="700" fill="#0d0d0f" text-anchor="middle">●</text>
+  <circle cx="1330" cy="671" r="8" fill="#ff6a1a" filter="url(#dotGlow)"/>
+  <text x="1330" y="674" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="700" fill="#0d0d0f" text-anchor="middle">◆</text>
+  <text x="1560" y="670" font-family="'JetBrains Mono', 'Fira Code', 'Consolas', monospace" font-size="12" fill="#6a6a70" text-anchor="middle">upstream</text>
+  <rect x="80" y="688" width="720" height="38" rx="6" fill="#161618" stroke="#2a2a2e" stroke-width="0.5"/>
+  <text x="100" y="714" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="500" fill="#e8e8ea">Instant indexed search</text>
+  <circle cx="990" cy="715" r="8" fill="#2eb872" filter="url(#dotGlow)"/>
+  <text x="990" y="718" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="700" fill="#0d0d0f" text-anchor="middle">●</text>
+  <circle cx="1330" cy="715" r="8" fill="#ff6a1a" filter="url(#dotGlow)"/>
+  <text x="1330" y="718" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="700" fill="#0d0d0f" text-anchor="middle">◆</text>
+  <text x="1560" y="714" font-family="'JetBrains Mono', 'Fira Code', 'Consolas', monospace" font-size="12" fill="#6a6a70" text-anchor="middle">upstream</text>
+  <rect x="80" y="732" width="720" height="38" rx="6" fill="#111113" stroke="#2a2a2e" stroke-width="0.5"/>
+  <text x="100" y="758" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="500" fill="#e8e8ea">Bulk rename</text>
+  <circle cx="990" cy="759" r="8" fill="#2eb872" filter="url(#dotGlow)"/>
+  <text x="990" y="762" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="700" fill="#0d0d0f" text-anchor="middle">●</text>
+  <circle cx="1330" cy="759" r="8" fill="#ff6a1a" filter="url(#dotGlow)"/>
+  <text x="1330" y="762" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="700" fill="#0d0d0f" text-anchor="middle">◆</text>
+  <text x="1560" y="758" font-family="'JetBrains Mono', 'Fira Code', 'Consolas', monospace" font-size="12" fill="#6a6a70" text-anchor="middle">upstream</text>
+  <rect x="80" y="776" width="720" height="38" rx="6" fill="#161618" stroke="#2a2a2e" stroke-width="0.5"/>
+  <text x="100" y="802" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="500" fill="#e8e8ea">Custom copy engine</text>
+  <circle cx="990" cy="803" r="8" fill="#2eb872" filter="url(#dotGlow)"/>
+  <text x="990" y="806" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="700" fill="#0d0d0f" text-anchor="middle">●</text>
+  <circle cx="1330" cy="803" r="8" fill="#ff6a1a" filter="url(#dotGlow)"/>
+  <text x="1330" y="806" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="700" fill="#0d0d0f" text-anchor="middle">◆</text>
+  <text x="1560" y="802" font-family="'JetBrains Mono', 'Fira Code', 'Consolas', monospace" font-size="12" fill="#6a6a70" text-anchor="middle">upstream</text>
+  <rect x="80" y="820" width="720" height="38" rx="6" fill="#111113" stroke="#2a2a2e" stroke-width="0.5"/>
+  <text x="100" y="846" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="500" fill="#e8e8ea">Operation undo</text>
+  <circle cx="990" cy="847" r="8" fill="#2eb872" filter="url(#dotGlow)"/>
+  <text x="990" y="850" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="700" fill="#0d0d0f" text-anchor="middle">●</text>
+  <circle cx="1330" cy="847" r="8" fill="#ff6a1a" filter="url(#dotGlow)"/>
+  <text x="1330" y="850" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="700" fill="#0d0d0f" text-anchor="middle">◆</text>
+  <text x="1560" y="846" font-family="'JetBrains Mono', 'Fira Code', 'Consolas', monospace" font-size="12" fill="#6a6a70" text-anchor="middle">upstream</text>
+  <rect x="80" y="864" width="720" height="38" rx="6" fill="#161618" stroke="#2a2a2e" stroke-width="0.5"/>
+  <text x="100" y="890" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="500" fill="#e8e8ea">Default file manager registration</text>
+  <circle cx="990" cy="891" r="8" fill="#2eb872" filter="url(#dotGlow)"/>
+  <text x="990" y="894" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="700" fill="#0d0d0f" text-anchor="middle">●</text>
+  <circle cx="1330" cy="891" r="8" fill="#ff6a1a" filter="url(#dotGlow)"/>
+  <text x="1330" y="894" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="700" fill="#0d0d0f" text-anchor="middle">◆</text>
+  <text x="1560" y="890" font-family="'JetBrains Mono', 'Fira Code', 'Consolas', monospace" font-size="12" fill="#6a6a70" text-anchor="middle">upstream</text>
+  <rect x="80" y="908" width="720" height="38" rx="6" fill="#111113" stroke="#2a2a2e" stroke-width="0.5"/>
+  <text x="100" y="934" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="500" fill="#e8e8ea">Open/Save dialogs (DLL)</text>
+  <circle cx="990" cy="935" r="8" fill="#2eb872" filter="url(#dotGlow)"/>
+  <text x="990" y="938" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="700" fill="#0d0d0f" text-anchor="middle">●</text>
+  <circle cx="1330" cy="935" r="8" fill="#ff6a1a" filter="url(#dotGlow)"/>
+  <text x="1330" y="938" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="700" fill="#0d0d0f" text-anchor="middle">◆</text>
+  <text x="1560" y="934" font-family="'JetBrains Mono', 'Fira Code', 'Consolas', monospace" font-size="12" fill="#6a6a70" text-anchor="middle">upstream</text>
+  <g transform="translate(80, 992)">
+    <text x="0" y="0" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="13" font-weight="600" fill="#a0a0a5">● — from upstream</text>
+    <circle cx="220" cy="-4" r="8" fill="#2eb872" filter="url(#dotGlow)"/>
+    <text x="220" y="3" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="12" font-weight="700" fill="#0d0d0f" text-anchor="middle">●</text>
+    <text x="250" y="0" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="13" font-weight="600" fill="#a0a0a5">◆ — fork addition</text>
+    <circle cx="530" cy="-4" r="8" fill="#ff6a1a" filter="url(#dotGlow)"/>
+    <text x="530" y="3" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="12" font-weight="700" fill="#0d0d0f" text-anchor="middle">◆</text>
+  </g>
+  
+  <!-- Footer -->
+  <g transform="translate(700, 1050)">
+    <text x="100" y="28" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif" font-size="14" font-weight="600" fill="#6a6a70" text-anchor="middle">Stinger Files</text>
+  </g>
+</svg>

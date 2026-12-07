@@ -34,6 +34,8 @@ Each change has an `SF-*` id and a full technical note in [CUSTOMIZATIONS.md](CU
 | SF-008 | Massive clipboard | Ctrl+X/Ctrl+V on 356,000+ items no longer blocks the clipboard or eats 11 GB RAM. |
 | SF-009 | One resume per operation | An interrupted transfer is offered once and resumes once, not three times. |
 | SF-010 | Instant folder opens | Opening a folder from Explorer or a browser takes ~0.1 s, even with an elevated instance running. |
+| SF-011 | Unified branding | Own icon, wordmark, EXE metadata and installer identity. |
+| SF-012 | CI example fix | Fork example `index_busy_gate.rs` now compiles and runs in CI. |
 
 ## Why it is worth switching from Explorer
 
@@ -45,27 +47,45 @@ Each change has an `SF-*` id and a full technical note in [CUSTOMIZATIONS.md](CU
   and drag-and-drop engine that survives six-figure selections, and one instance that answers folder opens in
   ~0.1 s whether or not it runs elevated.
 
-## Benchmarks
+## Performance: Stinger Files vs Rusty Files
 
 All numbers measured on the fork's development machine (Windows 11 x64, SSD). Methods, test names and the exact
 commands are in [BENCHMARKS.md](BENCHMARKS.md) — they are indicative, not a promise.
 
-| Scenario | Before | After | Where |
-|----------|-------:|------:|-------|
-| Drag payload for 50,000 files (off the UI thread) | 2.21 s | **0.01 s** | SF-007, `dnd::data_object` |
-| Hovering a drop target with the same selection | every frame, whole selection walked twice | **one scan per target** | SF-007, `is_invalid_drop_as` |
-| Reading a 50,000-item drop list | 37.7 s | **0.010 s** | SF-007, `dnd::hdrop_paths` |
-| Reading a 256,000-item drop list | 1037 s | **0.032 s** | SF-007 |
-| Ctrl+X on 356,000 items | ~17 min, 11 GB RAM, clipboard locked | **0.135 s, MBs of RAM** | SF-008, `clipboard::set_files` |
-| Paste (read back) 356,000 items | — | **0.075 s** | SF-008 |
-| Ctrl+X on 500,000 items | — | **0.194 s** | SF-008 |
-| Folder open from a browser, elevated instance running | 4282 ms | **64 ms** in-app, **131 ms** real open | SF-010 |
-| Four opens in a row | one new process each | **95/122/154/169 ms**, one process | SF-010 |
-| Right-click menu with 60 shell extensions | — | **16.9 µs** of fork work per menu | SF-006 |
-| Upstream release check | — | one small GET per day, idle | SF-004 |
+> **Note:** path-list processing speedup ≠ physical move speedup. Indexing load reduction partly from smaller scan scope.
 
-Upstream's own headline numbers still apply to this build, e.g. a 100,000-file folder opens in 105 ms in the
-background and 211 ms from a cold start (File Explorer: 1.15 s). You can re-check them in **Settings → Speed test**.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/perf-comparison.png">
+  <img alt="Performance comparison: Stinger Files vs Rusty Files — horizontal bars with before/after values and speedup factors" src="docs/readme/perf-comparison.png" width="100%">
+</picture>
+
+<sub>Key improvements: drag payload 50k files 2.21 s → 0.01 s (221×); reading 256k drop list 1037 s → 0.032 s (32,400×);
+Ctrl+X 356k items ~17 min → 0.135 s (7,500×); folder open with elevated instance 4282 ms → 64 ms (67×);
+background indexing RAM 1358+ MB → 204–211 MB (6.4×↓). See BENCHMARKS.md for methodology.</sub>
+
+## Massive File Operations — Real Measurements
+
+Stinger Files v1.1.3-stinger.2. Windows 11 x64, SSD, 256,000 folders (each with subfolder + file) = 768,000 objects.
+Single NTFS volume, warm SSD cache. Synthetic test — not a universal guarantee.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/massive-ops.png">
+  <img alt="Massive file operations: copy/move/cancel times, clipboard set/get speeds, peak RAM, UI latency, timeouts" src="docs/readme/massive-ops.png" width="100%">
+</picture>
+
+<sub>256k folder copy 89.9 s, move 79.8 s; clipboard set 356k items 0.135 s, get 0.075 s;
+peak receiver RAM 598 MB at 356k; max UI latency 111 ms; zero UI timeouts.</sub>
+
+## Feature Comparison
+
+Upstream features (●) and fork additions (◆). Base: Rusty Files v1.1.3 → Stinger Files v1.1.3-stinger.2
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/feature-comparison.png">
+  <img alt="Feature comparison table: Rusty Files vs Stinger Files with checkmarks for upstream and fork additions" src="docs/readme/feature-comparison.png" width="100%">
+</picture>
+
+<sub>● — from upstream &nbsp; ◆ — fork addition (SF-001…SF-012)</sub>
 
 ## Screenshots
 
@@ -78,7 +98,7 @@ background and 211 ms from a cold start (File Explorer: 1.15 s). You can re-chec
 
 | | |
 |---|---|
-| <img alt="Opening folders: rustyfiles against File Explorer, Files, Arke and Sigma" src="docs/readme/compare-speed.png"> | <img alt="The copy engine: 17 times faster than File Explorer on small files" src="docs/readme/copy-speed.png"> |
+| <img alt="Opening folders: Stinger Files against File Explorer, Files, Arke and Sigma" src="docs/readme/compare-speed.png"> | <img alt="The copy engine: 17 times faster than File Explorer on small files" src="docs/readme/copy-speed.png"> |
 | <img alt="The built-in speed test card" src="docs/readme/speed.png"> | <img alt="Tabs, previews and the archive browser" src="docs/readme/shell.png"> |
 
 ## Install
@@ -122,12 +142,12 @@ scripts\install-stinger.ps1 -NoBuild
   published with SHA-256 hashes in the release notes. A digital signature from upstream does not apply to these files.
 - **Upstream features are inherited as they are.** Bugs not listed above are upstream's; fixes come in when
   upstream merges.
-- **The fork is young.** SF-001 to SF-010 have unit and integration tests, but the long-term maintenance of every
+- **The fork is young.** SF-001 to SF-012 have unit and integration tests, but the long-term maintenance of every
   upstream subsystem is not part of this fork's promise.
 
 ## Credits and licence
 
-- **Fork, packaging and SF-001–SF-010:** Stinger (Stinger Files).
+- **Fork, packaging and SF-001–SF-012:** Stinger (Stinger Files).
 - **Original program, design, all upstream features:** Özer Güzel ([@gelenmedya](https://github.com/gelenmedya)) and
   the [rustyfiles contributors](https://github.com/gelenmedya/rustyfiles/graphs/contributors).
 - **GUI layer:** [GPUI](https://github.com/zed-industries/zed) by Zed Industries and contributors (Apache-2.0;
