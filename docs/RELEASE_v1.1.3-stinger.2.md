@@ -50,11 +50,11 @@ official `rustyfiles` or `%APPDATA%\rustyfiles`. Rollback: `install-stinger.ps1 
 
 | File | SHA-256 |
 |------|---------|
-| `stinger-files-v1.1.3-stinger.2-win-x64.zip` | `<pending>` |
-| `rustyfiles.exe` | `<pending>` |
-| `directlook.exe` | `<pending>` |
-| `rustyfiles_dialog.dll` | `<pending>` |
-| `rustyfiles-shellguard.exe` | `<pending>` |
+| `stinger-files-v1.1.3-stinger.2-win-x64.zip` | `385dde9664c9c6c181f8270c9434882ffaff66ddccb38529b3f5c2162004a9b8` |
+| `rustyfiles.exe` | `e0167ff4c39f26151a5d79abdd47634b715d748c61a2fde7b12a3d7be95ea30c` |
+| `directlook.exe` | `e9bdd5aa4cb7822d75f1d04b72a41a28d3b4be3fea8943e9b27fdf2968c3e5df` |
+| `rustyfiles_dialog.dll` | `a519fe43d627f7e83c69823e8ec0b2397fbef4b748f9b5c0e245d44d84dc09f7` |
+| `rustyfiles-shellguard.exe` | `abc8cb9a3735012501de5d3730924755beae04c1774c7c2a320c83a43e5947ca` |
 
 ## License
 
