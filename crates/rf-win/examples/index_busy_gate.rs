@@ -47,7 +47,7 @@ fn main() -> anyhow::Result<()> {
     println!("after the transfer ended: ready in {:.1} s, {} entries, {} KB", t.elapsed().as_secs_f32(), ready.0, ready.1 / 1024);
     assert!(ready.0 >= 50, "the walk found the tree: {} entries", ready.0);
     let found = indexer::search("a.txt", &root_for_search, true, 10);
-    println!("search in the built index: {} hits", found.map_or(0, |v| v.len()));
+    println!("search in the built index: {} hits", found.as_ref().map_or(0, |v| v.len()));
     assert!(found.is_some_and(|v| !v.is_empty()), "the built index answers a search");
     // (the saved file appears once the walk is saved)
     let ok = (0..100).any(|_| {

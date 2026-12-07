@@ -1,2 +1,5 @@
-# Changes to the workflows and to this file are looked at by the owner.
-/.github/ @gelenmedya
+# The fork owner keeps the workflows, the release notes and the branding.
+/.github/ @Morhin2021
+/crates/rf-app/assets/ @Morhin2021
+/tools/make_icon.py @Morhin2021
+/tools/make_wordmark.py @Morhin2021
