@@ -258,7 +258,7 @@ first one was already copying.
 `resume`, `ALREADY_RUNNING`; tests in the same file; `crates/rf-win/examples/resume_probe.rs`,
 `resume_race.rs`, `interrupted_probe.rs`; `scripts/sf-ui-transfer.ps1`.
 
-**Commits.** `3801e592`, `a102ddff`, `75d43bd6`.
+**Commits.** `3801e592`, `a102ddff`, `e2a04479`.
 
 ---
 
@@ -295,4 +295,4 @@ hand-over/single-instance suites (21 + 5 passed). Real runs: elevated first inst
 application pipe; the same user's medium process opens it read/write and the mutex with `MUTEX_ALL_ACCESS`.
 
 **Commit.** `Stinger SF-010: the instance mutex and pipes are reachable across integrity levels, and a pipe we
-may not write to is not waited for` (`06f43ce0`).
+may not write to is not waited for` (`242f1a0d`).
