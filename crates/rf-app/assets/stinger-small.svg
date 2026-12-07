@@ -1,0 +1,18 @@
+<!-- Stinger Files logo, 16-24 px version: the same folder and stinger, the glow and rim light left out so the shapes
+     stay whole. Source of tools/make_stinger_icons.py. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-0.00 -53.09 1027.28 1027.28">
+  <defs>
+    <linearGradient id="backd1201" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="801">
+      <stop offset="0" stop-color="#4a4a4f"/><stop offset="1" stop-color="#1c1c1f"/>
+    </linearGradient>
+    <linearGradient id="frontd1201" gradientUnits="userSpaceOnUse" x1="0" y1="159" x2="0" y2="800">
+      <stop offset="0" stop-color="#2c2c31"/><stop offset="1" stop-color="#050506"/>
+    </linearGradient>
+    <linearGradient id="boltzd1201" x1="0" y1="0" x2="0.3" y2="1">
+      <stop offset="0" stop-color="#ffd2a6"/><stop offset="1" stop-color="#ff6a1a"/>
+    </linearGradient>
+  </defs>
+  <path d="M129.37 0l157.46 0c35.27,0 65.63,12.57 90.57,37.52l14.27 14.27c24.94,24.94 55.3,37.52 90.57,37.52l415.66 0c70.55,0 128.09,57.54 128.09,128.09l0 504.27c0,70.55 -57.54,128.09 -128.09,128.09l-768.54 0c-70.55,0 -128.09,-57.54 -128.09,-128.09l0 -593.58c0,-70.55 57.54,-128.09 128.09,-128.09z" fill="url(#backd1201)"/>
+  <path d="M129.37 159.36l768.54 0c70.55,0 128.09,57.54 128.09,128.09l0 504.27c0,70.55 -57.54,128.09 -128.09,128.09l-768.54 0c-70.55,0 -128.09,-57.54 -128.09,-128.09l0 -504.27c0,-70.55 57.54,-128.09 128.09,-128.09z" fill="url(#frontd1201)"/>
+  <path d="M8 6l6 6-6 6h2l6-6-6-6z" transform="translate(165.0 191.5) scale(29)" fill="url(#boltzd1201)"/>
+</svg>

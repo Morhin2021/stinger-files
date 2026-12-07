@@ -1,9 +1,10 @@
-"""Builds crates/rf-app/assets/rustyfiles.ico (and rustyfiles.png) from the SVG logo.
+"""Builds crates/rf-app/assets/stinger.ico (and stinger.png) from the SVG logo.
 
-Every icon size is rendered from vector (no downscaling): rustyfiles.svg for 32 px and up,
-rustyfiles-small.svg (no glow / rim light, larger bolt) for 16–24 px, which is what the
+Every icon size is rendered from vector (no downscaling): stinger.svg for 32 px and up,
+stinger-small.svg (no glow / rim light, larger stinger) for 16-24 px, which is what the
 taskbar and Explorer show. Rendering uses headless Chrome or Edge (transparent background);
 packing uses Pillow. Usage: python tools/make_icon.py
+(Fork of the upstream tool: the same pipeline, the fork's own logo.)
 """
 import os
 import shutil
@@ -13,8 +14,8 @@ import tempfile
 from PIL import Image
 
 ASSETS = os.path.join(os.path.dirname(__file__), "..", "crates", "rf-app", "assets")
-BIG = os.path.join(ASSETS, "rustyfiles.svg")
-SMALL = os.path.join(ASSETS, "rustyfiles-small.svg")
+BIG = os.path.join(ASSETS, "stinger.svg")
+SMALL = os.path.join(ASSETS, "stinger-small.svg")
 SIZES = [16, 20, 24, 32, 40, 48, 64, 128, 256]
 SMALL_MAX = 24
 
@@ -60,15 +61,15 @@ def render(svg_path, size, work, exe):
 
 def main():
     exe = browser()
-    work = tempfile.mkdtemp(prefix="rf-icon-")
+    work = tempfile.mkdtemp(prefix="sf-icon-")
     try:
         images = [render(SMALL if s <= SMALL_MAX else BIG, s, work, exe) for s in SIZES]
         biggest = images[-1]
-        out = os.path.join(ASSETS, "rustyfiles.ico")
+        out = os.path.join(ASSETS, "stinger.ico")
         # each size is its own rendering (Pillow keeps appended images whose size matches)
         # plain BMP frames: every Windows API and tool reads them (some choke on PNG frames)
         biggest.save(out, sizes=[(s, s) for s in SIZES], append_images=images[:-1], bitmap_format="bmp")
-        biggest.save(os.path.join(ASSETS, "rustyfiles.png"))
+        biggest.save(os.path.join(ASSETS, "stinger.png"))
         print("wrote", os.path.abspath(out))
     finally:
         shutil.rmtree(work, ignore_errors=True)

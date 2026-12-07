@@ -1,5 +1,6 @@
 // App icon: id 1 is what GPUI loads for its windows (platform.rs load_icon).
-1 ICON "assets/rustyfiles.ico"
+// Stinger Files: the fork's own folder with the ember stinger (assets/stinger.svg, tools/make_icon.py).
+1 ICON "assets/stinger.ico"
 
 // The name Windows shows (Open with, Default apps, Task Manager).
 1 VERSIONINFO
@@ -17,6 +18,7 @@ BEGIN
       VALUE "ProductName", "Stinger Files"
       VALUE "FileVersion", "0.1.0"
       VALUE "ProductVersion", "0.1.0"
+      VALUE "LegalCopyright", "© 2026 Özer Güzel (gelenmedya) and Stinger Files contributors. MIT."
       VALUE "OriginalFilename", "rustyfiles.exe"
       VALUE "InternalName", "rustyfiles"
     END

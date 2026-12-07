@@ -3,7 +3,8 @@
 // (Discord, 2026-11-23). Drawn from assets/directlook.svg and directlook-small.svg (24 px and below).
 1 ICON "assets/directlook.ico"
 
-// The name Windows shows (Open with, Default apps, Task Manager).
+// The name Windows shows (Open with, Default apps, Task Manager). Stinger Files: the fork's name, so Explorer's
+// properties do not credit the upstream company for this build.
 1 VERSIONINFO
 FILEVERSION 0,1,0,0
 PRODUCTVERSION 0,1,0,0
@@ -15,10 +16,11 @@ BEGIN
     BLOCK "041F04B0"
     BEGIN
       VALUE "FileDescription", "DirectLook"
-      VALUE "CompanyName", "Gelen Medya"
-      VALUE "ProductName", "rustyfiles"
+      VALUE "CompanyName", "Stinger Files (fork of rustyfiles by Gelen Medya)"
+      VALUE "ProductName", "Stinger Files"
       VALUE "FileVersion", "0.1.0"
       VALUE "ProductVersion", "0.1.0"
+      VALUE "LegalCopyright", "© 2026 Özer Güzel (gelenmedya) and Stinger Files contributors. MIT."
       VALUE "OriginalFilename", "directlook.exe"
       VALUE "InternalName", "directlook"
     END
