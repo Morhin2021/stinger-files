@@ -33,6 +33,23 @@ tests and the 28 conflict-engine tests, passes.
   configuration) and `look::pdf::tests::renders_a_page` (PDF/font rasterization). These modules are untouched by
   the fork, so the failures are not from it; none of them touch drag-and-drop.
 
+## Public-release preparation (2026-12-07, `v1.1.3-stinger.2`)
+
+Same machine, SF-011 branch. The code changed is the compile-time assets (icon, wordmark, version resources) plus
+one fork example that never compiled; the affected tests are the `brand` ones.
+
+| Command | Result |
+|---------|--------|
+| `cargo build --release --locked -p rf-app --bins -p rf-dialog -p rf-shellguard` | ✅ 4 m 05 s (incremental, remapped paths) |
+| `cargo test -p rf-app --lib brand::` (debug) | ✅ 2 passed / 0 failed |
+| `cargo test --release -p rf-app --lib brand::` | ✅ 2 passed / 0 failed |
+| `cargo test --workspace --locked` | see below |
+
+The ready icon is checked in the built files, not only in the source: all 9 frames (16–256 px) of `stinger.ico`
+appear verbatim in `rustyfiles.exe`'s resource section, and its version resource reports
+`ProductName = Stinger Files`, `CompanyName = Stinger Files (fork of rustyfiles by Gelen Medya)` and the MIT
+copyright line. Settings, registry and single-instance names are untouched (compile-time assets only).
+
 ## Mass drag-and-drop scenario (SF-007)
 
 **Setup.** A folder tree of **256,000 folders**, each with **one subfolder and one file** = **768,000

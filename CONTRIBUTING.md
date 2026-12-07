@@ -1,59 +1,33 @@
-# Contributing to rustyfiles
+# Contributing to Stinger Files
 
-Thanks for wanting to help! rustyfiles has had pull requests from more than thirty people in its
-first month; here is what makes yours easy to take.
+Stinger Files is a small fork of [rustyfiles](https://github.com/gelenmedya/rustyfiles), not its home. Before you
+write code, pick the right place:
 
-## Where to start
+- **A fix or feature that is really upstream's** (a file-manager, archive, copy-engine or interface change):
+  send it to [gelenmedya/rustyfiles](https://github.com/gelenmedya/rustyfiles) — it will reach every rustyfiles
+  user, and this fork picks it up on the next merge. Its [CONTRIBUTING.md](https://github.com/gelenmedya/rustyfiles/blob/main/CONTRIBUTING.md)
+  is the guide there.
+- **Stinger Files itself** — packaging, the installer, SF-003/SF-004 update handling, and anything already under
+  an `SF-*` id — belongs here: [open an issue](../../issues/new/choose) or a pull request.
+- **Security problems:** never in a public issue; see [SECURITY.md](SECURITY.md).
 
-- **Bugs and requests:** [open an issue](https://github.com/gelenmedya/rustyfiles/issues/new/choose).
-  Ideas and questions go to [Discussions](https://github.com/gelenmedya/rustyfiles/discussions).
-- **Security problems:** never in public: see [SECURITY.md](SECURITY.md).
-- **Something to work on:** any open issue is fair game. If it is big, say in the issue that you
-  are on it, so two people don't build the same thing.
+## Building and testing
 
-## Building
+Requires [Rust](https://rustup.rs) (stable) and the Visual Studio Build Tools with "Desktop development with C++".
 
-You need [Rust](https://rustup.rs) (stable) and, on Windows, the Visual Studio Build Tools with the
-"Desktop development with C++" workload.
-
-```
-cargo run --release -p rf-app --bin rustyfiles   # run it
-cargo test -p rf-app -p rf-win -p rf-core        # the main test suites
-```
-
-Try your change in a copy that does not touch your own settings:
-
-```
-$env:RUSTYFILES_CONFIG_DIR = "$env:TEMP\rf-test"; $env:RUSTYFILES_MULTI_INSTANCE = "1"
-cargo run -p rf-app --bin rustyfiles -- C:\some\folder
+```powershell
+cargo run --release -p rf-app --bin rustyfiles                  # run it
+cargo test -p rf-app -p rf-win -p rf-core                       # the main suites
+$env:RUSTYFILES_CONFIG_DIR = "$env:TEMP\rf-test"; $env:RUSTYFILES_MULTI_INSTANCE = "1"   # without your own settings
 ```
 
-The macOS app (`macos/`, `crates/rf-mac`) is built on a Mac only; it is not part of the Windows
-workspace.
+## Rules
 
-## Pull requests
+- **[AGENTS.md](AGENTS.md)** is the complete rule set (also for AI tools): one change per commit, comments say
+  why, tests for logic, and every finished change ends with tests, `CHANGELOG_STINGER.md`, an `SF-*` entry in
+  [CUSTOMIZATIONS.md](CUSTOMIZATIONS.md), a commit and a push. Do not reformat files you did not change.
+- **New settings are off by default**, each with its own switch in Settings.
+- **Keep it compatible:** the settings folder, registry keys and single-instance names are shared with upstream on
+  purpose (see [CUSTOMIZATIONS.md](CUSTOMIZATIONS.md)).
 
-Working with an AI coding tool? Point it at [AGENTS.md](AGENTS.md) first: the same rules, written for it.
-
-- **One change per pull request.** Small and focused PRs are reviewed and merged fastest; a PR that
-  does three things usually waits for the slowest of them.
-- **Say what was wrong and how you tried the fix**, with a picture for anything visible.
-- **New settings are off by default** unless the change fixes something, and each has a switch of its
-  own in Settings.
-- **Commit titles:** short and plain English, under 72 characters.
-- **Code comments** explain *why*, in plain English, the way the code around them does. The project
-  does not run `rustfmt` on the whole tree: please don't reformat files you didn't change.
-- **Tests:** add one for logic that can break (parsing, sorting, file operations). The suites must
-  pass.
-
-## Texts in the interface
-
-The interface is written in Turkish and shown in 49 languages. A new text goes through
-`t!("...")` with its Turkish wording, plus its English in `crates/rf-app/src/i18n_en.rs`; if you
-don't know Turkish, write the English and say so in the PR: the maintainer words the Turkish and
-runs the translations for the other languages (`scripts/i18n_*.py`).
-
-## License
-
-rustyfiles is MIT licensed. By sending a pull request you agree that your contribution is released
-under the same license.
+By sending a pull request you agree that your contribution is released under the MIT license of [LICENSE](LICENSE).

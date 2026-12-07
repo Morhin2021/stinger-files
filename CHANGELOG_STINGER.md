@@ -3,14 +3,41 @@
 Only the fork's own changes are listed here. Upstream's history is in the upstream repository; the fork's
 base tag is noted per release. IDs refer to `CUSTOMIZATIONS.md`.
 
-> **Public release.** The tag `v1.1.3-stinger.1` marks the first public snapshot of the fork. It contains
-> every change in this file through SF-010: the earlier `.1`, `.2` and `.3` headings below were local builds
-> with the same upstream base. The public tag was requested as the first published version; the internal
-> build number of the same code is `.4`.
+> **Public releases.** `v1.1.3-stinger.1` holds every change through SF-010 (local builds `.1`–`.3` were the
+> same upstream base, never published). The public-release preparation — SF-011, the new README set and the
+> repository metadata — is in preparation for `v1.1.3-stinger.2` and is published only after the owner's review.
+
+## 1.1.3-stinger.5 — 2026-12-07 (unreleased, base: upstream v1.1.3)
+
+Public-release preparation: one Stinger Files identity, and a README that says what this fork is.
+
+### Fixed
+- **CI build of the fork-added examples.** `crates/rf-win/examples/index_busy_gate.rs` (added with SF-008) moved
+  the search result before asserting on it, so the example never compiled and `cargo test --workspace` — what CI
+  runs — failed before a single test. It now borrows the result; the example's behaviour is unchanged.
+
+### Changed
+- **SF-011 — Icon, wordmark and metadata.** Windows, taskbar and tray icons come from the new
+  `stinger.ico` (dark folder, ember stinger; a separate 16–24 px drawing), the About and speed-test cards draw
+  `stinger-wordmark.svg` ("Stinger" in ink, "Files" in ember), and `directlook.exe` now declares
+  `CompanyName = Stinger Files (fork of rustyfiles by Gelen Medya)` and `ProductName = Stinger Files`.
+  Settings folder, registry keys, jumplist id and single-instance names are untouched.
+- **README.md / README.ru.md** rewritten for public distribution: "unofficial fork" notice, the SF-001–011 table,
+  a benchmark table taken from `BENCHMARKS.md`, screenshots, install and rollback, known limitations, and
+  credits split between Stinger (fork) and Gelen Medya and contributors (original). The other language
+  READMEs moved unchanged to `docs/upstream/readme-v1.1.3/`.
+- **Repository metadata** prepared: description, topics, and the notice that issues belong to this fork.
+- **Inherited workflows trimmed** (`.github/workflows/`): `ci.yml` and `cache.yml` stay; `release.yml` and
+  `sign-test.yml` (upstream Velopack/SignPath signing), `virustotal.yml` and `badges.yml` are removed because they
+  publish *as upstream* and need upstream's credentials. Upstream's `FUNDING.yml` (its maintainer's donations) is
+  removed too; the fork keeps a link to the original project instead.
+
+### Known limitations (published as such)
+- x64 Windows only; unsigned binaries (SHA-256 in the release notes); upstream features inherited as they are.
 
 ## 1.1.3-stinger.4 — 2026-12-07 (base: upstream v1.1.3)
 
-Public snapshot `v1.1.3-stinger.1`. SF-009 makes an interrupted transfer resume once, and SF-010 removes the
+Published as the tag `v1.1.3-stinger.1`. SF-009 makes an interrupted transfer resume once, and SF-010 removes the
 5–15 s wait when a folder is opened from Explorer or a browser while an elevated instance is running.
 
 ### Fixed

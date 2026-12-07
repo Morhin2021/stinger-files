@@ -296,3 +296,56 @@ application pipe; the same user's medium process opens it read/write and the mut
 
 **Commit.** `Stinger SF-010: the instance mutex and pipes are reachable across integrity levels, and a pipe we
 may not write to is not waited for` (`242f1a0d`).
+
+
+## SF-011 — One Stinger Files identity: icon, wordmark, metadata, installer ✅
+
+**Problem.** SF-002 renamed what the app *says*, but the binaries and docs still carried upstream's picture: the
+window and taskbar icon (resource 1) and the tray icon (the same resource, `rf_win::tray::app_icon`) were
+`rustyfiles.ico`, the About card and speed-test card drew `rustyfiles-wordmark.svg` ("rusty" / "files"), `directlook.exe` still declared `CompanyName = Gelen Medya` and `ProductName = rustyfiles`, and the README
+set was upstream's. A public release under another name must show its own icon and metadata, and must not look
+endorsed by the upstream company.
+
+**Fix.**
+- **Icons.** `crates/rf-app/assets/stinger.svg` and `stinger-small.svg` are the same dark folder with the ember
+  stinger (the Markdown "greater-than" shape, MIT) instead of the lightning bolt; the small variant drops the glow
+  and rim light for 16–24 px. `tools/make_icon.py` (upstream's renderer, pointed at the new pair) writes
+  `stinger.ico` (9 sizes, 16–256) and `stinger.png`. `rustyfiles.rc` embeds `stinger.ico` as resource 1 —
+  windows, taskbar, tray and the exe's own icon all come from it. Upstream's icon files are removed.
+- **Wordmark.** `tools/make_wordmark.py` now shapes "Stinger" in ink and "Files" in ember from the same
+  Bricolage Grotesque outlines and writes `stinger-wordmark.svg`; `brand.rs` embeds it, so the About and speed-test
+  cards show the fork's name. `WORDMARK_INK` (#f2f0ec) and the swap for light themes are unchanged.
+- **EXE properties.** `rustyfiles.rc` already said Stinger Files (SF-002); `directlook.rc` now says
+  `CompanyName = Stinger Files (fork of rustyfiles by Gelen Medya)` and `ProductName = Stinger Files`. File names
+  (`rustyfiles.exe`, `directlook.exe`) stay as they are on purpose: the settings folder, shortcuts, single-instance
+  names and the installer depend on them (see below), and renaming them would split or break existing installs.
+- **Installer.** `scripts/install-stinger.ps1` (unchanged in behaviour) already writes "Stinger Files" shortcuts
+  and clears Explorer's icon cache; the release zip ships the new binaries, so the properties in Apps & features
+  follow.
+
+**Compatibility.** The settings folder (`%APPDATA%\rustyfiles`), the registry keys, the jumplist app id and the
+single-instance/pipe names are untouched — the assets are compile-time only. Verified: `cargo build --release`
+succeeds, `brand::tests` (wordmark draws, aspect, fonts) pass, and the new exe's version resource reports
+`ProductName = Stinger Files`.
+
+**Where.** `crates/rf-app/assets/stinger{.svg,-small.svg,.ico,.png}`, `stinger-wordmark.svg`;
+`crates/rf-app/build.rs` (`rerun-if-changed`, the copy into OUT_DIR), `crates/rf-app/rustyfiles.rc`,
+`crates/rf-app/directlook.rc`, `crates/rf-app/src/brand.rs`, `tools/make_icon.py`, `tools/make_wordmark.py`.
+
+**Commit.** `Stinger SF-011: the fork has its own icon and wordmark`
+
+---
+
+## SF-012 — Fork example `index_busy_gate.rs` compiles and runs in CI ✅
+
+**Problem.** `crates/rf-win/examples/index_busy_gate.rs` (added in SF-008) moved the search result
+into `println!` before asserting on it, so the example never compiled. `cargo test --workspace` —
+what CI runs — failed before a single test could execute.
+
+**Fix.** Changed line 50 from `found.map_or(...)` to `found.as_ref().map_or(...)`, borrowing the
+`Option` instead of moving it. The example's behaviour is unchanged; it now compiles and its
+assertions run.
+
+**Where.** `crates/rf-win/examples/index_busy_gate.rs` (line 50).
+
+**Commit.** `Stinger SF-012: fork example index_busy_gate compiles and runs in CI`
