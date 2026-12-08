@@ -2220,7 +2220,8 @@ mod tests {
         assert_eq!(mine.len(), 1, "one operation, one prompt: {mine:?}");
         assert_eq!(u8::from(pa.exists()) + u8::from(pb.exists()), 1, "the duplicate journal is gone, one stays to resume");
         discard(&mine[0].journal);
-        let _ = std::fs::remove_dir_all(&base);
+        // The journal folder is process-wide and set only once; the resume tests that run after this one write
+        // their journals here too, so it has to stay (removing it made all three of them fail in a full run).
     }
 
     #[test]

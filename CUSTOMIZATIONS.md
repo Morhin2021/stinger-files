@@ -555,3 +555,25 @@ without losing the listing — did nothing useful: the second click even took th
 the 72 existing `folder_view::` tests, which pass.
 
 **Commit.** `Stinger SF-017: Ctrl+double-click on a folder opens a new window`
+
+---
+
+## SF-018 — Test-only: the SF-009 duplicate-journal test keeps the shared journal dir ✅
+
+**Problem.** In a full `cargo test` run the tests of `crates/rf-win/src/fastcopy.rs` share the process-wide
+journal dir: `set_journal_dir` sets it only once, so the later resume tests
+(`resume_after_a_crash`, `resume_does_not_skip_unrecorded_replace_with_same_meta`,
+`resume_cross_volume_move_removes_empty_source_dirs`) write their journals into it. The SF-009 test
+`repeated_journals_of_one_operation_are_offered_once` ended by removing its temp base dir, so in a
+full run those three later resume tests found no journal dir and failed.
+
+**Fix.** That test no longer removes the base dir; a comment says why (the journal folder is
+process-wide and set only once, and the resume tests that run after this one write their journals here
+too).
+
+**Where.** `crates/rf-win/src/fastcopy.rs` — `fastcopy::tests::repeated_journals_of_one_operation_are_offered_once`.
+
+**Tests.** That test plus the three resume tests in the same file, run together (they share the
+process-wide journal dir).
+
+**Commit.** `Stinger SF-018: the SF-009 test keeps the shared journal dir`

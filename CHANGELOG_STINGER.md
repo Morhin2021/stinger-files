@@ -55,6 +55,11 @@ Public-release preparation: one Stinger Files identity, and a README that says w
   the search result before asserting on it, so the example never compiled and `cargo test --workspace` — what CI
   runs — failed before a single test. It now borrows the result; the example's behaviour is unchanged.
 
+- **Test-only: the SF-009 duplicate-journal test.** `fastcopy::tests::repeated_journals_of_one_operation_are_offered_once` in
+  `crates/rf-win/src/fastcopy.rs` removed the temp dir `base` at the end; the journal folder is process-wide
+  (`set_journal_dir` sets it only once), and the resume tests that run after this one write their journals here
+  too, so removing the dir made all three of them fail in a full run.
+
 ### Changed
 - **SF-015 — Any number of independent archives.** The fixed `1..10` list in "Create archive" is replaced by an
   editable whole-number field with − / + buttons and quick chips (1, 2, 4, 10). Any positive count up to the
