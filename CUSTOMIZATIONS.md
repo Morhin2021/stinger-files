@@ -479,3 +479,26 @@ panel in the same dialog:
 `the_diff_stops_at_the_line_cap`, `a_very_long_file_says_it_was_cut`; plus the existing SF-005 answer tests.
 
 **Commit.** `Stinger SF-016: conflict comparison panel with metadata and a line diff`
+
+---
+
+## SF-017 — Ctrl+double-click opens a folder in a new window ✅
+
+**Problem.** A double click on a folder always opened it in place (or in a new tab with the setting), and Ctrl+click
+only toggled the selection. Explorer's Ctrl+double-click — a quick way to open a folder beside the current one
+without losing the listing — did nothing useful: the second click even took the folder back out of the selection.
+
+**Fix.**
+- `crates/rf-app/src/folder_view.rs` — `on_row_mouse_down` checks a Ctrl double click before the plain one and
+  before Ctrl's selection toggle. When the item is a folder, it becomes the only selection and its path is sent
+  as `FolderEvent::OpenInNewWindow` (the same event as "Yeni pencerede aç", Ctrl+Alt+Enter); files keep opening in
+  their program. The decision is a pure helper, `opens_new_window(control, shift, is_dir)`, so Shift still means
+  "select a range".
+- The columns beside the list get the same rule: `column_row_click` passes the Ctrl of the second click to
+  `finish_col_pick(new_window, …)`, which opens the picked folder in a new window instead of navigating to it.
+
+**Tests.** `folder_view::double_click_tests::ctrl_on_a_folder_opens_a_new_window_and_a_file_still_opens_normally`
+(Ctrl+folder yes; Ctrl+file no; plain folder double click stays in place; Ctrl+Shift is the selection range), plus
+the 72 existing `folder_view::` tests, which pass.
+
+**Commit.** `Stinger SF-017: Ctrl+double-click on a folder opens a new window`

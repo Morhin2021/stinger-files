@@ -4544,7 +4544,17 @@ impl FolderView {
         if second && !double {
             // (it landed on this row because the listing changed under the pointer: the user did not aim at it, so it does not even
             // select it; after a click in another column it is that item's double click)
-            self.finish_col_pick(cx);
+            self.finish_col_pick(false, cx);
+            return;
+        }
+        // SF-017: Ctrl+double-click on a folder opens it in a new window, as Explorer does. Files keep
+        // opening in their program, and Shift is left to the selection range.
+        if double && opens_new_window(ev.modifiers.control, ev.modifiers.shift, self.entries[ei as usize].is_dir()) {
+            self.select_only(vi);
+            if let Some(path) = self.path_of(ei) {
+                cx.emit(FolderEvent::OpenInNewWindow(Location::Path(path)));
+            }
+            cx.notify();
             return;
         }
         if plain && double {
@@ -4816,13 +4826,18 @@ impl FolderView {
     /// The second click of a double click whose first one picked an item in another column (`pick_in_column`): it opens that item,
     /// a folder in the list and a file with its program, whatever stands under the pointer by now (the listing is a new one, so
     /// the list itself does not take the pair for a double click). `false`: no such pick was waiting.
-    fn finish_col_pick(&mut self, cx: &mut Context<Self>) -> bool {
+    fn finish_col_pick(&mut self, new_window: bool, cx: &mut Context<Self>) -> bool {
         let wait = std::time::Duration::from_millis(unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() } as u64);
         let Some(pick) = self.col_pick.take().filter(|p| p.at.elapsed() <= wait) else { return false };
         if pick.is_dir {
             self.clear_reselect();
             self.col_carry = None;
-            self.navigate(Location::Path(pick.target), cx);
+            // SF-017: Ctrl+double-click on a folder in another column opens it in a new window too.
+            if new_window {
+                cx.emit(FolderEvent::OpenInNewWindow(Location::Path(pick.target)));
+            } else {
+                self.navigate(Location::Path(pick.target), cx);
+            }
         } else {
             // (a shortcut to a folder opens that folder here, as in the list: a user on Discord, 2026-11-20)
             let view = cx.entity();
@@ -4832,9 +4847,9 @@ impl FolderView {
     }
 
     /// A click on a row of a column beside the list's own (`second`: the second of a double click).
-    fn column_row_click(&mut self, dir: PathBuf, name: String, is_dir: bool, second: bool, cx: &mut Context<Self>) {
+    fn column_row_click(&mut self, dir: PathBuf, name: String, is_dir: bool, second: bool, control: bool, cx: &mut Context<Self>) {
         if second {
-            self.finish_col_pick(cx);
+            self.finish_col_pick(control, cx);
         } else if is_dir && cx.global::<crate::settings::Settings>().single_click != crate::settings::ClickPref::Never {
             // Settings → "Open items with a single click": a folder opens, as it does in the list
             self.col_pick = None;
@@ -4860,7 +4875,7 @@ impl FolderView {
             self.col_no_autoselect = Some(dir.clone());
             self.navigate(Location::Path(dir), cx);
         } else if !double {
-            self.finish_col_pick(cx);
+            self.finish_col_pick(false, cx);
         } else if cx.global::<crate::settings::Settings>().double_click_up {
             self.up(cx);
         }
@@ -7094,7 +7109,7 @@ impl FolderView {
                             this.first_click = (!second).then(|| FirstClick { load: this.load_serial, name: None });
                             if !second {
                                 this.col_pick = None;
-                            } else if !double && this.finish_col_pick(cx) {
+                            } else if !double && this.finish_col_pick(false, cx) {
                                 return;
                             }
                             if double && cx.global::<crate::settings::Settings>().double_click_up {
@@ -8248,7 +8263,7 @@ fn static_column(
                                 let (dir, name) = (dir.clone(), e.name.to_string());
                                 move |ev: &ClickEvent, _, cx| {
                                     let second = is_second_click(ev.click_count());
-                                    view.update(cx, |v, cx| v.column_row_click(dir.clone(), name.clone(), is_dir, second, cx));
+                                    view.update(cx, |v, cx| v.column_row_click(dir.clone(), name.clone(), is_dir, second, ev.modifiers().control, cx));
                                 }
                             });
                         file_drop_target(row, drop_path, is_dir, &pal).into_any_element()
@@ -9130,6 +9145,12 @@ fn completes_double(first: Option<&FirstClick>, load: u64, name: Option<&str>) -
     first.is_some_and(|f| f.load == load && f.name.as_deref() == name)
 }
 
+/// SF-017: Ctrl+double-click on a folder opens it in a new window, as Explorer does. Shift stays
+/// with the selection range, and a file keeps opening in its program.
+fn opens_new_window(control: bool, shift: bool, is_dir: bool) -> bool {
+    control && !shift && is_dir
+}
+
 #[cfg(test)]
 mod marquee_tests {
     use super::{marquee_reach, marquee_scroll_speed};
@@ -9207,7 +9228,7 @@ mod column_tests {
 
 #[cfg(test)]
 mod double_click_tests {
-    use super::{FirstClick, completes_double, is_second_click};
+    use super::{FirstClick, completes_double, is_second_click, opens_new_window};
 
     #[test]
     fn quick_clicks_pair_up_as_windows_counts_them() {
@@ -9232,6 +9253,14 @@ mod double_click_tests {
         assert!(completes_double(Some(&on_empty), 7, None));
         assert!(!completes_double(Some(&on_empty), 8, None), "the folder was just opened: it is not left again");
         assert!(!completes_double(Some(&on_msi), 7, None) && !completes_double(Some(&on_empty), 7, Some("MSI")), "a row and the empty area are not the same thing");
+    }
+
+    #[test]
+    fn ctrl_on_a_folder_opens_a_new_window_and_a_file_still_opens_normally() {
+        assert!(opens_new_window(true, false, true), "Ctrl+double-click on a folder is Explorer's new window");
+        assert!(!opens_new_window(true, false, false), "a file opens in its program");
+        assert!(!opens_new_window(false, false, true), "a plain double click opens the folder here");
+        assert!(!opens_new_window(true, true, true), "Shift keeps the selection range");
     }
 }
 

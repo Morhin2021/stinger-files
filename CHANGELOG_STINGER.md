@@ -12,6 +12,9 @@ base tag is noted per release. IDs refer to `CUSTOMIZATIONS.md`.
 Public-release preparation: one Stinger Files identity, and a README that says what this fork is.
 
 ### Added
+- **SF-017 — Ctrl+double-click opens a folder in a new window.** As in Explorer, holding Ctrl while double-clicking
+  a folder opens it beside the current one, including folders picked in the columns beside the list; files keep
+  opening in their program, and Ctrl+Shift still selects a range.
 - **SF-016 — Conflict comparison panel.** The conflict manager can now compare the two versions in full before
   answering: a new "Ayrıntılı karşılaştır" button (or the row's compare control) opens both versions side by side
   with type, size, modified and created dates and SHA-256, then whether the content is identical and a bounded
