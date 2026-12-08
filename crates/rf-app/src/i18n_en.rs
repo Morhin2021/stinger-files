@@ -2586,4 +2586,18 @@ pub const EN: &[(&str, &str)] = &[
     ("Örneğin: Arşiv araçları", "For example: Archive tools"),
     ("Gruba taşı", "Move to group"),
     ("Grup adı. Boş bırakırsanız uzantı ana menüde kalır.", "A group name. Leave it empty to keep the extension in the main menu."),
+    // SF-016: the conflict comparison panel
+    ("Ayrıntılı karşılaştır", "Compare in detail"),
+    ("Karşılaştırılıyor…", "Comparing…"),
+    ("Karşılaştırma okunamadı", "Couldn't compare"),
+    ("Aynı içerik", "Identical content"),
+    ("Farklı içerik", "Different content"),
+    ("Fark yok", "No differences"),
+    ("Farklar", "Differences"),
+    ("Metin değil: içerik satır satır karşılaştırılmadı", "Not text: content was not compared line by line"),
+    ("Dosya çok büyük: içerik satır satır karşılaştırılmadı", "File too large: content was not compared line by line"),
+    ("İlk 300 fark gösteriliyor", "Showing the first 300 differences"),
+    ("Yalnızca ilk 5000 satır karşılaştırıldı", "Only the first 5,000 lines were compared"),
+    ("Karşılaştırma", "Comparison"),
+    ("Satırlar aynı; fark yalnızca satır sonlarında ya da kodlamada", "The lines are the same; only line endings or encoding differ"),
 ];

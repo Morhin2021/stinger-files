@@ -441,3 +441,41 @@ non-empty, every item in exactly one), plus the updated `independent_archives_di
 empty selection makes no archive).
 
 **Commit.** `Stinger SF-015: any number of independent archives`
+
+---
+
+## SF-016 — Full conflict comparison panel ✅
+
+> **Extends SF-005** (the Windows 11-style conflict manager gained a detailed comparison).
+
+**Problem.** The conflict manager could only say "Aynı"/"Farklı" from two SHA-256 digests. A user deciding
+between two versions of the same file could not see which lines differed, when each file was created, or why a
+small file was reported "different" in the first place (line endings, encoding). The one place that answered
+was the property dialog of each file, one file at a time.
+
+**Fix.** Clicking a row's compare control (or the new "Ayrıntılı karşılaştır" button of a single clash) opens a
+panel in the same dialog:
+- `crates/rf-app/src/conflict_dialog.rs` — the comparison moved into a `Comparison` computed off the UI thread
+  (`compute_comparison`): both versions' created times (`std::fs::metadata(...).created()`), both SHA-256
+  digests when the sizes are equal, and a bounded line diff. `line_diff` is a small positional diff with one
+  line of lookahead, not a dependency: it caps the input at `MAX_DIFF_INPUT_LINES` (5,000) and the shown output at
+  `MAX_DIFF_LINES` (300), keeps `DIFF_CONTEXT` (2) unchanged lines around each change and puts a `Gap` line where
+  a run was left out. Files above `MAX_TEXT_BYTES` (1 MiB) and non-text files (NUL byte or invalid UTF-8) are
+  compared by SHA-256 only, and the panel says so. A pair whose bytes differ but whose lines are identical
+  reports "Satırlar aynı; fark yalnızca satır sonlarında ya da kodlamada".
+- The panel is a step of its own: the list's `Geri`, Escape and the footer's `Geri` return to the answers, while
+  `İptal`/`Devam` keep working. Finished comparisons are kept by item index (`details`), so reopening a row does
+  not read the pair again; a failed one is retried. The row's inline "Aynı/Farklı" label is filled from the same
+  run.
+- The panel shows each version's type, size, modified and created dates and SHA-256 in two side-by-side cards,
+  then the content result and the diff with source/destination line numbers (`Cascadia Mono`) and +/− marks.
+- i18n: `Ayrıntılı karşılaştır`, `Karşılaştırma`, `Karşılaştırılıyor…`, `Karşılaştırma okunamadı`, `Aynı içerik`,
+  `Farklı içerik`, `Fark yok`, `Farklar`, `Metin değil…`, `Dosya çok büyük…`, `Satırlar aynı…`,
+  `İlk 300 fark gösteriliyor`, `Yalnızca ilk 5000 satır karşılaştırıldı` (`crates/rf-app/src/i18n_en.rs`).
+
+**Tests.** `conflict_dialog::tests`: `identical_text_has_no_diff`, `a_removed_line_is_told_from_an_added_one`
+(the lookahead: an inserted line is "added", not a rewritten one), `a_rewritten_line_shows_both_versions`,
+`unchanged_runs_far_from_a_change_are_left_out_behind_a_gap` (the gap at the head and the two context lines),
+`the_diff_stops_at_the_line_cap`, `a_very_long_file_says_it_was_cut`; plus the existing SF-005 answer tests.
+
+**Commit.** `Stinger SF-016: conflict comparison panel with metadata and a line diff`

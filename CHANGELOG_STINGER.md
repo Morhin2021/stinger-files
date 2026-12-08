@@ -12,6 +12,12 @@ base tag is noted per release. IDs refer to `CUSTOMIZATIONS.md`.
 Public-release preparation: one Stinger Files identity, and a README that says what this fork is.
 
 ### Added
+- **SF-016 — Conflict comparison panel.** The conflict manager can now compare the two versions in full before
+  answering: a new "Ayrıntılı karşılaştır" button (or the row's compare control) opens both versions side by side
+  with type, size, modified and created dates and SHA-256, then whether the content is identical and a bounded
+  line-by-line diff with source and destination line numbers. Files over 1 MiB or non-text files are compared by
+  SHA-256 only and the panel says so; a file that differs only in line endings or encoding is named as such.
+  Escape, "Geri" and the footer's "Geri" go back to the answers without losing the per-item choices.
 - **SF-014 — WinRAR in our context menu.** With WinRAR installed, its add/extract rows ("Add to archive…",
   "Extract Here", "Extract to <folder>\", "Extract files…") are pinned to the top level of our own context
   menu the first time the shell offers them, instead of hiding under "Show more options". The choice is made
