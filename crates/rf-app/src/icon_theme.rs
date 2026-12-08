@@ -861,12 +861,24 @@ mod tests {
 
     #[test]
     fn special_folders_get_their_own_icon_names_without_leaking_to_subfolders() {
-        assert_eq!(special_folder_names(Path::new(r"C:\Users\x\Downloads"))[0], "folder-downloads");
-        assert_eq!(special_folder_names(Path::new(r"C:\Users\x\Documents"))[0], "folder-documents");
-        assert_eq!(special_folder_names(Path::new(r"C:\Users\x\OneDrive\Pictures"))[0], "folder-pictures");
-        assert!(special_folder_names(Path::new(r"C:\Users\x\Downloads\Subfolder")).is_empty(), "subfolders inside Downloads stay plain folders");
-        assert!(special_folder_names(Path::new(r"C:\Users\x\Downloads\Pictures")).is_empty(), "a nested Pictures inside Downloads stays a plain folder");
-        assert!(special_folder_names(Path::new(r"H:\Workspace\repo\Documents")).is_empty(), "project folders named Documents stay plain folders");
+        use rf_win::known::KnownFolder;
+        // Windows localizes a redirected known folder's real name ("Документы" on a Russian
+        // profile, not "Documents"), so the test asks Windows for each leaf instead of assuming
+        // the English one; the rule under test is the leaf-under-a-profile-root fallback.
+        let leaf = |k: KnownFolder| {
+            k.path()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| panic!("{k:?} has no path"))
+        };
+        let downloads = leaf(KnownFolder::Downloads);
+        let documents = leaf(KnownFolder::Documents);
+        let pictures = leaf(KnownFolder::Pictures);
+        assert_eq!(special_folder_names(Path::new(&format!(r"C:\Users\x\{downloads}")))[0], "folder-downloads");
+        assert_eq!(special_folder_names(Path::new(&format!(r"C:\Users\x\{documents}")))[0], "folder-documents");
+        assert_eq!(special_folder_names(Path::new(&format!(r"C:\Users\x\OneDrive\{pictures}")))[0], "folder-pictures");
+        assert!(special_folder_names(Path::new(&format!(r"C:\Users\x\{downloads}\Subfolder"))).is_empty(), "subfolders inside Downloads stay plain folders");
+        assert!(special_folder_names(Path::new(&format!(r"C:\Users\x\{downloads}\{pictures}"))).is_empty(), "a nested Pictures inside Downloads stays a plain folder");
+        assert!(special_folder_names(Path::new(&format!(r"H:\Workspace\repo\{documents}"))).is_empty(), "project folders named Documents stay plain folders");
         assert!(special_folder_names(Path::new(r"C:\Users\x\Random")).is_empty());
     }
 

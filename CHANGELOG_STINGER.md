@@ -36,6 +36,12 @@ Public-release preparation: one Stinger Files identity, and a README that says w
   test and profile rows stay where the shell put them.
 
 ### Fixed
+- **Test-only: the special-folder icon test.** `icon_theme::tests::special_folders_get_their_own_icon_names_without_leaking_to_subfolders`
+  built its paths from the English names (`Documents`, `Downloads`, `Pictures`). A redirected known folder keeps
+  its localized real name (on this machine Documents is `C:\Users\aefre\OneDrive\Документы`), so the test failed
+  with an empty match on any profile not named in English. It now takes each leaf from Windows' known folders
+  and still checks the same rule: a direct child of a profile or OneDrive root gets the known folder's icon, a
+  subfolder or a project folder named after one stays plain.
 - **SF-013 - Hanging shell extensions.** A third-party context-menu or property-sheet handler that never returns
   used to hold the single shell STA thread for the rest of the session: the menu it was building stayed empty,
   and every later menu, icon and property request queued behind it. The app now waits a bounded time for the
