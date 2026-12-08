@@ -15657,5 +15657,143 @@
   "key": "Ağ sürücüleri (SMB paylaşımları) buradan seçilirse dizine alınır: değişiklikler izlenir ve dizin arada bir yeniden taranır. Bulut klasörleri (OneDrive ve benzeri) de buradan seçilir. Hiçbir sürücü seçilmemişse yalnızca Windows'un kurulu olduğu disk dizine alınır.",
   "tr": "Ağ sürücüleri (SMB paylaşımları) buradan seçilirse dizine alınır: değişiklikler izlenir ve dizin arada bir yeniden taranır. Bulut klasörleri (OneDrive ve benzeri) de buradan seçilir. Hiçbir sürücü seçilmemişse yalnızca Windows'un kurulu olduğu disk dizine alınır.",
   "en": "Network drives (SMB shares) are indexed when picked here: changes are watched and the index is walked again now and then. Cloud folders (OneDrive and the like) are picked here too. With no drive picked, only the drive Windows is on is indexed."
+ },
+ {
+  "id": "d0e7685d",
+  "key": "En fazla {n} arşiv oluşturulabilir",
+  "tr": "En fazla {n} arşiv oluşturulabilir",
+  "en": "At most {n} archives can be created"
+ },
+ {
+  "id": "d006fa7f",
+  "key": "Bağımsız arşiv sayısı pozitif bir tam sayı olmalı",
+  "tr": "Bağımsız arşiv sayısı pozitif bir tam sayı olmalı",
+  "en": "The number of independent archives must be a positive whole number"
+ },
+ {
+  "id": "6fc8f1c5",
+  "key": "Ayrıntılı karşılaştır",
+  "tr": "Ayrıntılı karşılaştır",
+  "en": "Compare in detail"
+ },
+ {
+  "id": "c77bc5de",
+  "key": "Karşılaştırılıyor…",
+  "tr": "Karşılaştırılıyor…",
+  "en": "Comparing…"
+ },
+ {
+  "id": "27da94f9",
+  "key": "Karşılaştırma okunamadı",
+  "tr": "Karşılaştırma okunamadı",
+  "en": "Couldn't compare"
+ },
+ {
+  "id": "f56378a6",
+  "key": "Aynı içerik",
+  "tr": "Aynı içerik",
+  "en": "Identical content"
+ },
+ {
+  "id": "5cc712bc",
+  "key": "Farklı içerik",
+  "tr": "Farklı içerik",
+  "en": "Different content"
+ },
+ {
+  "id": "cd616446",
+  "key": "Fark yok",
+  "tr": "Fark yok",
+  "en": "No differences"
+ },
+ {
+  "id": "6dd569de",
+  "key": "Farklar",
+  "tr": "Farklar",
+  "en": "Differences"
+ },
+ {
+  "id": "1adafd8a",
+  "key": "Metin değil: içerik satır satır karşılaştırılmadı",
+  "tr": "Metin değil: içerik satır satır karşılaştırılmadı",
+  "en": "Not text: content was not compared line by line"
+ },
+ {
+  "id": "106f025e",
+  "key": "Dosya çok büyük: içerik satır satır karşılaştırılmadı",
+  "tr": "Dosya çok büyük: içerik satır satır karşılaştırılmadı",
+  "en": "File too large: content was not compared line by line"
+ },
+ {
+  "id": "a1e0f7a3",
+  "key": "İlk 300 fark gösteriliyor",
+  "tr": "İlk 300 fark gösteriliyor",
+  "en": "Showing the first 300 differences"
+ },
+ {
+  "id": "6c98f917",
+  "key": "Yalnızca ilk 5000 satır karşılaştırıldı",
+  "tr": "Yalnızca ilk 5000 satır karşılaştırıldı",
+  "en": "Only the first 5,000 lines were compared"
+ },
+ {
+  "id": "3ea85fb0",
+  "key": "Karşılaştırma",
+  "tr": "Karşılaştırma",
+  "en": "Comparison"
+ },
+ {
+  "id": "335b54e3",
+  "key": "Satırlar aynı; fark yalnızca satır sonlarında ya da kodlamada",
+  "tr": "Satırlar aynı; fark yalnızca satır sonlarında ya da kodlamada",
+  "en": "The lines are the same; only line endings or encoding differ"
+ },
+ {
+  "id": "b27d25ae",
+  "key": "Dosyalar",
+  "tr": "Dosyalar",
+  "en": "Files"
+ },
+ {
+  "id": "5bf5d58b",
+  "key": "Gelen daha yeni",
+  "tr": "Gelen daha yeni",
+  "en": "Incoming is newer"
+ },
+ {
+  "id": "28b9cc75",
+  "key": "Hedefteki daha yeni",
+  "tr": "Hedefteki daha yeni",
+  "en": "Destination is newer"
+ },
+ {
+  "id": "8aeb76ab",
+  "key": "Aynı boyut",
+  "tr": "Aynı boyut",
+  "en": "Same size"
+ },
+ {
+  "id": "e23b6e31",
+  "key": "Farklı boyut",
+  "tr": "Farklı boyut",
+  "en": "Different size"
+ },
+ {
+  "id": "fee9a7b9",
+  "key": "Seçilen:",
+  "tr": "Seçilen:",
+  "en": "Selected:"
+ },
+ {
+  "id": "659a90c4",
+  "key": "Tümünü karşılaştır",
+  "tr": "Tümünü karşılaştır",
+  "en": "Compare all"
+ },
+ {
+  "id": "858dac0c",
+  "key": "Dosyalar bu pencereden sonra değişti; karşılaştırmalar yenilendi. Devam ederse güncel dosyalar kullanılır.",
+  "tr": "Dosyalar bu pencereden sonra değişti; karşılaştırmalar yenilendi. Devam ederse güncel dosyalar kullanılır.",
+  "en": "The files changed after this window opened; comparisons were refreshed. Continuing uses the current files."
  }
 ]

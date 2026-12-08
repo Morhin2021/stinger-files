@@ -59,13 +59,20 @@ Public-release preparation: one Stinger Files identity, and a README that says w
 - **SF-015 — Any number of independent archives.** The fixed `1..10` list in "Create archive" is replaced by an
   editable whole-number field with − / + buttons and quick chips (1, 2, 4, 10). Any positive count up to the
   number of selected items is accepted; a value above the selection or a non-number keeps the dialog open with a
-  message instead of silently clamping it. The split never writes an empty archive.
+  message instead of silently clamping it. The split never writes an empty archive, for ZIP and for WinRAR's
+  RAR: the three-way RAR test lists and extracts every part and checks that every selected item is in exactly
+  one of them.
 - **SF-011 — Icon, wordmark and metadata.** Windows, taskbar and tray icons come from the new
   `stinger.ico` (dark folder, ember stinger; a separate 16–24 px drawing), the About and speed-test cards draw
   `stinger-wordmark.svg` ("Stinger" in ink, "Files" in ember), and `directlook.exe` now declares
   `CompanyName = Stinger Files (fork of rustyfiles by Gelen Medya)` and `ProductName = Stinger Files`.
   Settings folder, registry keys, jumplist id and single-instance names are untouched.
-- **README.md / README.ru.md** rewritten for public distribution: "unofficial fork" notice, the SF-001–011 table,
+- **Russian and en-GB localisation.** The 23 texts of SF-015/SF-016 (archive count messages, the comparison
+  panel, the seven filters and the changed-files warning) were added to the translation source; Russian now has
+  all of them (plus the 10 administrator-helper texts that were still missing), and en-GB, which had fallen 61
+  texts behind, is complete again. `scripts/i18n_check.py ru-RU en-GB` reports no missing texts or placeholder
+  mismatches for either.
+- **README.md / README.ru.md** rewritten for public distribution: "unofficial fork" notice, the SF-001-011 table,
   a benchmark table taken from `BENCHMARKS.md`, screenshots, install and rollback, known limitations, and
   credits split between Stinger (fork) and Gelen Medya and contributors (original). The other language
   READMEs moved unchanged to `docs/upstream/readme-v1.1.3/`.
