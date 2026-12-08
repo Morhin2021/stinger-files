@@ -413,12 +413,16 @@ The app's own waits on the answer had no limit either.
 "Show more options". Reaching them took two clicks, and the SF-006 pinning that could lift them was a manual
 trip through Settings.
 
-**Fix.** The first menu that offers WinRAR's entries pins its four add/extract rows by default, so they stand at
-the top level of our menu like our own commands:
+**Fix.** The first menu that offers WinRAR's entries puts its four add/extract rows into one pinned
+**"WinRAR" submenu** at the top level of our menu (the way the shell's grouped extensions look, and the way
+Text Utils Pack presents its pack), carrying the icon the shell gave the first WinRAR row:
 - `crates/rf-app/src/shell_exts.rs` — `WINRAR_PINNED` (the language-independent verbs `WinRAR.AddOptions`,
-  `WinRAR.ExtractHere`, `WinRAR.ExtractFolder`, `WinRAR.ExtractOptions`), `pin_winrar_once` and
-  `pin_winrar_entries`. The four rows are added or pinned in the existing `shell_exts` list, so the SF-006
-  hide/pin/group/order settings keep working and Settings › Context menu shows them.
+  `WinRAR.ExtractHere`, `WinRAR.ExtractFolder`, `WinRAR.ExtractOptions`), `WINRAR_GROUP` ("WinRAR"),
+  `pin_winrar_once` and `pin_winrar_entries`. The four rows are added or pinned in the existing `shell_exts`
+  list with `group = "WinRAR"`, so the SF-006 hide/pin/group/order settings keep working and Settings ›
+  Context menu shows them. `apply` groups *pinned* rows that share a group into one pinned submenu, and
+  `pinned_and_rest` recognises that submenu (its row has no verb of its own) as pinned, so it reaches the top
+  level instead of falling back into "Show more options".
 - `crates/rf-app/src/settings.rs` — `MenuPrefs::winrar_pinned`, a persisted marker set when the pinning ran.
   It is what makes the automatic choice a *one-time* default: a user who unpins a row (or all of them) is not
   overruled on the next right click. A machine without WinRAR's shell integration leaves the marker false.
@@ -427,10 +431,13 @@ the top level of our menu like our own commands:
 
 **Why these four.** WinRAR's verbs keep their names in every language (`WinRAR.*`), while its email, convert,
 test and profile entries are rarely what a right click is for; pinning all eight would bury everything else.
+The four related rows share one row at the top, so the menu gains a single line rather than four.
 
-**Tests.** `shell_exts::tests::winrar_add_and_extract_rows_are_pinned_once` (an existing unpinned row is pinned
-rather than duplicated, the other WinRAR rows are left alone, and after the marker is set an unpinned row stays
-unpinned) and `no_winrar_rows_leave_the_marker_alone` (no WinRAR entries: no prefs, marker still false).
+**Tests.** `shell_exts::tests::winrar_add_and_extract_rows_are_pinned_once_into_one_group` (an existing
+unpinned row is pinned and grouped rather than duplicated, the other WinRAR rows are left alone, and after the
+marker is set an unpinned row stays unpinned), `winrar_rows_form_one_pinned_submenu_with_the_shells_icon`
+(the four rows reach the menu as one pinned "WinRAR" row whose children keep the shell's order and icon), and
+`no_winrar_rows_leave_the_marker_alone` (no WinRAR entries: no prefs, marker still false).
 
 **Commit.** `Stinger SF-014: WinRAR's add and extract rows in our menu`
 

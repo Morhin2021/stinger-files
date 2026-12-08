@@ -48,14 +48,18 @@ fn is_an_entry(it: &ShellItem) -> bool {
     !it.separator && !it.label.trim().is_empty()
 }
 
-/// SF-014: the WinRAR rows that belong at the menu's own level: add to an archive and the three ways of
-/// extracting. WinRAR's verbs are the same in every language (`WinRAR.AddOptions`,
+/// SF-014: the WinRAR rows that belong together under one pinned submenu: add to an archive and the three
+/// ways of extracting. WinRAR's verbs are the same in every language (`WinRAR.AddOptions`,
 /// `WinRAR.ExtractHere`…); its email, convert, test and profile rows stay in "Show more options", where
 /// eight entries at the top would bury the commands a right click is usually for.
 const WINRAR_PINNED: &[&str] = &["winrar.addoptions", "winrar.extracthere", "winrar.extractfolder", "winrar.extractoptions"];
 
-/// SF-014: brings WinRAR's rows to the menu itself, once, the first time a menu shows them. `done` is the
-/// persisted marker, so a user who unpins them afterwards is not overruled on the next right click.
+/// SF-014: the name of the one submenu those rows are grouped into (and pinned as a whole, see `apply`).
+const WINRAR_GROUP: &str = "WinRAR";
+
+/// SF-014: brings WinRAR's rows to the menu itself, once, the first time a menu shows them, as one
+/// "WinRAR" submenu rather than four separate entries. `done` is the persisted marker, so a user who
+/// unpins them afterwards is not overruled on the next right click.
 pub fn pin_winrar_once(prefs: &mut Vec<ShellExtPref>, items: &[ShellItem], done: &mut bool) -> bool {
     if crate::archive_view::winrar().is_none() {
         return false;
@@ -77,9 +81,17 @@ fn pin_winrar_entries(prefs: &mut Vec<ShellExtPref>, items: &[ShellItem], done: 
         touched = true;
         let key = key_of(it);
         match prefs.iter_mut().find(|p| p.key == key) {
-            Some(p) if !p.pinned => p.pinned = true,
-            Some(_) => {}
-            None => prefs.push(ShellExtPref { key, label: it.label.trim().to_string(), pinned: true, ..ShellExtPref::default() }),
+            Some(p) => {
+                p.pinned = true;
+                p.group = WINRAR_GROUP.into();
+            }
+            None => prefs.push(ShellExtPref {
+                key,
+                label: it.label.trim().to_string(),
+                pinned: true,
+                group: WINRAR_GROUP.into(),
+                ..ShellExtPref::default()
+            }),
         }
     }
     if touched {
@@ -163,6 +175,12 @@ pub fn apply(items: Vec<ShellItem>, prefs: &[ShellExtPref]) -> Vec<ShellItem> {
     }
     pinned.sort_by_key(|it| rank.get(key_of(it).as_str()).copied().unwrap_or(usize::MAX));
 
+    // SF-014: pinned rows that share a group become one pinned submenu ("WinRAR" and its commands), so
+    // related commands take a single row at the top instead of one row each.
+    if pinned.iter().any(|it| group_of(it, &by_key).is_some_and(|g| !g.is_empty())) {
+        pinned = grouped(pinned, &by_key);
+    }
+
     // a group becomes one submenu where its first member was
     for section in &mut sections {
         if section.iter().any(|it| group_of(it, &by_key).is_some_and(|g| !g.is_empty())) {
@@ -198,7 +216,14 @@ pub fn pinned_and_rest(items: Vec<ShellItem>, prefs: &[ShellExtPref]) -> (Vec<Sh
         return (Vec::new(), items);
     }
     let pinned: std::collections::HashSet<&str> = prefs.iter().filter(|p| p.pinned).map(|p| p.key.as_str()).collect();
-    items.into_iter().partition(|it| is_an_entry(it) && pinned.contains(key_of(it).as_str()))
+    // SF-014: a pinned group (one submenu holding several pinned rows, such as WinRAR) is itself pinned:
+    // its own row has no verb and none of the members' keys.
+    let is_pinned = |it: &ShellItem| {
+        is_an_entry(it)
+            && (pinned.contains(key_of(it).as_str())
+                || (!it.children.is_empty() && it.children.iter().all(|c| is_an_entry(c) && pinned.contains(key_of(c).as_str()))))
+    };
+    items.into_iter().partition(is_pinned)
 }
 
 fn group_of<'a>(it: &ShellItem, by_key: &'a HashMap<&str, &'a ShellExtPref>) -> Option<&'a str> {
@@ -322,9 +347,10 @@ mod tests {
         assert!(!remember(&mut p, &[item("7-Zip 25", "7zip")]));
     }
 
-    /// SF-014: WinRAR's add/extract rows are pinned once; its other rows stay in "Show more options".
+    /// SF-014: WinRAR's add/extract rows are pinned once and grouped into one submenu; its other rows stay in
+    /// "Show more options".
     #[test]
-    fn winrar_add_and_extract_rows_are_pinned_once() {
+    fn winrar_add_and_extract_rows_are_pinned_once_into_one_group() {
         let items = vec![
             item("Extract Here", "WinRAR.ExtractHere"),
             item("Add to archive...", "WinRAR.AddOptions"),
@@ -337,18 +363,46 @@ mod tests {
         let mut done = false;
         assert!(super::pin_winrar_entries(&mut p, &items, &mut done));
         assert!(done, "the marker says it was done");
-        let is_pinned = |p: &Vec<ShellExtPref>, k: &str| p.iter().find(|e| e.key == k).is_some_and(|e| e.pinned);
-        assert!(is_pinned(&p, "winrar.extracthere"), "an existing row is pinned, not duplicated");
-        assert!(is_pinned(&p, "winrar.addoptions"));
-        assert!(is_pinned(&p, "winrar.extractfolder"));
-        assert!(is_pinned(&p, "winrar.extractoptions"));
-        assert!(!is_pinned(&p, "winrar.test"), "the other WinRAR rows stay in Show more options");
-        assert!(!is_pinned(&p, "7zip"));
+        for key in ["winrar.extracthere", "winrar.addoptions", "winrar.extractfolder", "winrar.extractoptions"] {
+            let e = p.iter().find(|e| e.key == key).unwrap_or_else(|| panic!("{key} is known"));
+            assert!(e.pinned, "{key} is pinned");
+            assert_eq!(e.group, "WinRAR", "{key} is in the WinRAR group");
+        }
+        assert!(!p.iter().find(|e| e.key == "winrar.test").is_some_and(|e| e.pinned), "the other WinRAR rows stay in Show more options");
+        assert!(!p.iter().find(|e| e.key == "7zip").is_some_and(|e| e.pinned));
         assert_eq!(p.iter().filter(|e| e.key == "winrar.extracthere").count(), 1, "no duplicate row");
         // the user unpins one afterwards: the marker stops the next menu from pinning it again
         p.iter_mut().find(|e| e.key == "winrar.addoptions").unwrap().pinned = false;
         assert!(!super::pin_winrar_entries(&mut p, &items, &mut done));
         assert!(!p.iter().find(|e| e.key == "winrar.addoptions").unwrap().pinned);
+    }
+
+    /// SF-014: the four pinned WinRAR rows reach the menu as one "WinRAR" row with their commands under it,
+    /// carrying the icon the shell gave the first row, and it is that row that is pinned at the top.
+    #[test]
+    fn winrar_rows_form_one_pinned_submenu_with_the_shells_icon() {
+        // BGRA rows of a 1x1 icon: any non-empty bitmap will do
+        let icon = rf_win::ctxmenu::ShellIcon { width: 1, height: 1, bgra: vec![1, 2, 3, 255], monochrome: false };
+        let mut rows = vec![
+            item("Extract Here", "WinRAR.ExtractHere"),
+            item("Add to archive...", "WinRAR.AddOptions"),
+            item("Extract to folder", "WinRAR.ExtractFolder"),
+            item("Extract files...", "WinRAR.ExtractOptions"),
+        ];
+        rows[0].icon = Some(icon.clone());
+        rows[1].icon = Some(icon.clone());
+        let background = vec![item("Paste", "paste")];
+        let mut items = rows;
+        items.extend(background);
+        let mut p = Vec::new();
+        let mut done = false;
+        assert!(super::pin_winrar_entries(&mut p, &items, &mut done));
+        let arranged = apply(items, &p);
+        let (pinned, rest) = super::pinned_and_rest(arranged, &p);
+        assert_eq!(labels(&pinned), ["WinRAR"], "one row, not four");
+        assert_eq!(labels(&pinned[0].children), ["Extract Here", "Add to archive...", "Extract to folder", "Extract files..."]);
+        assert!(pinned[0].icon.is_some(), "the submenu keeps the shell's icon");
+        assert_eq!(labels(&rest), ["---", "Paste"], "the other commands are not duplicated");
     }
 
     /// SF-014: a machine with WinRAR's shell integration off shows no WinRAR rows, and the marker stays
