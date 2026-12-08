@@ -2188,6 +2188,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// SF-015: the same split through WinRAR's Rar.exe. Ignored: needs a real WinRAR. Each part
+    /// must list and extract its share, and the union must be every selected item once.
+    #[test]
+    #[ignore = "needs WinRAR's Rar.exe"]
+    fn independent_rar_archives_are_valid_and_hold_every_item() {
+        if rf_archive::rar_exe().is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "rf-rar-split-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sources: Vec<std::path::PathBuf> = (0..7)
+            .map(|i| {
+                let f = dir.join(format!("item-{i}.txt"));
+                std::fs::write(&f, format!("rar item {i}")).unwrap();
+                f
+            })
+            .collect();
+        let dest = dir.join("result.rar");
+        let ranges = super::archive_ranges(sources.len(), 3);
+        let mut seen: Vec<String> = Vec::new();
+        for (i, &(start, end)) in ranges.iter().enumerate() {
+            let part = super::archive_part_path(&dest, "rar", i, ranges.len());
+            let mut progress = |_: rf_archive::Progress| {};
+            rf_archive::compress_rar(&sources[start..end], &part, 1, None, &mut progress, &|| false).unwrap();
+            let entries = rf_archive::list(&part).unwrap();
+            assert_eq!(entries.iter().filter(|e| !e.is_dir).count(), end - start, "part {i} holds its share");
+            seen.extend(entries.into_iter().filter(|e| !e.is_dir).map(|e| e.path));
+            let out = dir.join(format!("out-{i}"));
+            rf_archive::extract(&part, &out, &mut |_| {}, &|| false).unwrap();
+            for item in &sources[start..end] {
+                let name = item.file_name().unwrap().to_string_lossy();
+                let extracted = out.join(name.as_ref());
+                assert_eq!(std::fs::read(&extracted).unwrap(), std::fs::read(item).unwrap(), "part {i}, {name}");
+            }
+        }
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), sources.len(), "every selected item is in exactly one RAR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn an_item_a_running_copy_makes_is_still_arriving_and_older_ones_are_not() {
         let dir = std::env::temp_dir().join(format!("rf-arriving-{}", std::process::id()));

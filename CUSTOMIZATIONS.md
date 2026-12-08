@@ -465,7 +465,9 @@ into 15 archives, and a typo-prone preset menu gave no way to ask for 12.
 across selections of 1..100: contiguous, equal first parts, remainder last, no empty part),
 `one_four_ten_fifteen_twentyfive_and_a_hundred_independent_archives_are_written` (that many real ZIP files, each
 non-empty, every item in exactly one), plus the updated `independent_archives_divide_the_selection_evenly` (an
-empty selection makes no archive).
+empty selection makes no archive). The ignored `independent_rar_archives_are_valid_and_hold_every_item` runs the
+same three-way split through WinRAR's `Rar.exe` when it is installed: every part lists and extracts its share and
+the union is every selected item once (run with `-- --ignored`, see `BENCHMARKS.md`).
 
 **Commit.** `Stinger SF-015: any number of independent archives`
 
