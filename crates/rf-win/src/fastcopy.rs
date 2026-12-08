@@ -1787,6 +1787,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// SF-016: a source that disappears between the question and the copy must not leave the
+    /// destination half-written or replaced: the old target file stays exactly as it was.
+    #[test]
+    fn a_source_that_disappears_before_a_replace_leaves_the_target_intact() {
+        let base = base("sf016-source-gone");
+        let (src, dst) = (base.join("kaynak"), base.join("hedef"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let from = src.join("same.txt");
+        let to = dst.join("same.txt");
+        std::fs::write(&from, b"new content").unwrap();
+        std::fs::write(&to, b"old content").unwrap();
+        let mut t = tracker();
+        let gone = from.clone();
+        t.ask = Some(Box::new(move |_| {
+            // the user takes a moment: the source is removed before the copy starts
+            std::fs::remove_file(&gone).unwrap();
+            Some(vec![Resolve::Replace])
+        }));
+        let _ = transfer(Transfer::Copy, &[src.clone()], &dst, Arc::new(t));
+        assert_eq!(std::fs::read(&to).unwrap(), b"old content", "the target was not touched");
+        let parts = std::fs::read_dir(&dst).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".rfpart")).count();
+        assert_eq!(parts, 0, "no temporary copy was left behind");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn keep_newer_and_older_decide_by_the_times() {
         use std::time::{Duration, SystemTime};

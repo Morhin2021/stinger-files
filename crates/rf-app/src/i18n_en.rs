@@ -2600,4 +2600,13 @@ pub const EN: &[(&str, &str)] = &[
     ("Yalnızca ilk 5000 satır karşılaştırıldı", "Only the first 5,000 lines were compared"),
     ("Karşılaştırma", "Comparison"),
     ("Satırlar aynı; fark yalnızca satır sonlarında ya da kodlamada", "The lines are the same; only line endings or encoding differ"),
+    // SF-016: the conflict list's filters, selection and bulk comparison
+    ("Dosyalar", "Files"),
+    ("Gelen daha yeni", "Incoming is newer"),
+    ("Hedefteki daha yeni", "Destination is newer"),
+    ("Aynı boyut", "Same size"),
+    ("Farklı boyut", "Different size"),
+    ("Seçilen:", "Selected:"),
+    ("Tümünü karşılaştır", "Compare all"),
+    ("Dosyalar bu pencereden sonra değişti; karşılaştırmalar yenilendi. Devam ederse güncel dosyalar kullanılır.", "The files changed after this window opened; comparisons were refreshed. Continuing uses the current files."),
 ];

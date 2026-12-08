@@ -20,7 +20,14 @@ Public-release preparation: one Stinger Files identity, and a README that says w
   with type, size, modified and created dates and SHA-256, then whether the content is identical and a bounded
   line-by-line diff with source and destination line numbers. Files over 1 MiB or non-text files are compared by
   SHA-256 only and the panel says so; a file that differs only in line endings or encoding is named as such.
-  Escape, "Geri" and the footer's "Geri" go back to the answers without losing the per-item choices.
+  Escape, "Geri" and the footer's "Geri" go back to the answers without losing the per-item choices. The list
+  itself gained seven filter chips with live counters (all, files, folders, either side newer, same and different
+  size), an independent checkbox on every row and a select-all for the visible ones (`Seçilen: n/m`); unchecked
+  rows are skipped. The size and date that differ are shown bold. A comparison is tied to the size and time it
+  was made from and is dropped when either file changes; before a destructive answer the dialog re-checks the
+  pair on disk, refreshes the metadata and asks again with a warning if anything moved. "Tümünü karşılaştır"
+  compares the filtered files with at most three workers, shows progress and can be cancelled. Files that
+  disappear between the question and the copy leave the destination untouched.
 - **SF-014 — WinRAR in our context menu.** With WinRAR installed, its add/extract commands ("Add to
   archive…", "Extract Here", "Extract to <folder>\", "Extract files…") are grouped into one pinned
   **"WinRAR" submenu** at the top level of our own context menu the first time the shell offers them, with

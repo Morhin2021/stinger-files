@@ -496,16 +496,40 @@ panel in the same dialog:
   run.
 - The panel shows each version's type, size, modified and created dates and SHA-256 in two side-by-side cards,
   then the content result and the diff with source/destination line numbers (`Cascadia Mono`) and +/− marks.
+- **The list itself is manageable.** Seven filter chips with live counters - `Tümü`, `Dosyalar`, `Klasörler`,
+  `Gelen daha yeni`, `Hedefteki daha yeni`, `Aynı boyut`, `Farklı boyut` - narrow the list without touching any
+  answer (`Filter`, `matches_filter`, `visible`, `count`). Each row has an independent checkbox; unchecked rows
+  resolve to `Skip` in the final answer, and the header's checkbox checks or unchecks exactly what the filter
+  shows (`answers_from`, `set_visible_checked`). `Seçilen: n/m` counts the checked rows. The size and date that
+  actually differ are drawn bold in the row, the single-clash view and both detail cards (`emphasis`), while the
+  comparison itself still uses the same SHA-256 and bounded line diff.
+- **Comparisons cannot go stale.** A `Comparison` records the size and modification time it was made from
+  (`src_sig`/`dst_sig`, `sig`). `invalidate` drops it as soon as either file changes, and `recheck_before` checks
+  every destructive answer against the disk before the dialog closes: on a change it refreshes all metadata,
+  forgets the comparisons, shows the warning banner and keeps the dialog open, so the next `Devam` answers
+  against the current files. `answers_from` means an unchecked row can never replace a file.
+- **Bulk comparison is bounded and cancellable.** `Tümünü karşılaştır` compares the files of the current filter
+  with at most `MAX_COMPARISONS` (3) workers; `Karşılaştırılıyor: done/total` and a progress bar show the work,
+  and `İptal` clears the queue and ignores the results of a worker already inside a large read
+  (`start_batch`, `cancel_comparisons`). Directories are never hashed.
 - i18n: `Ayrıntılı karşılaştır`, `Karşılaştırma`, `Karşılaştırılıyor…`, `Karşılaştırma okunamadı`, `Aynı içerik`,
   `Farklı içerik`, `Fark yok`, `Farklar`, `Metin değil…`, `Dosya çok büyük…`, `Satırlar aynı…`,
-  `İlk 300 fark gösteriliyor`, `Yalnızca ilk 5000 satır karşılaştırıldı` (`crates/rf-app/src/i18n_en.rs`).
+  `İlk 300 fark gösteriliyor`, `Yalnızca ilk 5000 satır karşılaştırıldı`, `Dosyalar`, `Gelen daha yeni`,
+  `Hedefteki daha yeni`, `Aynı boyut`, `Farklı boyut`, `Seçilen:`, `Tümünü karşılaştır` and the changed-files
+  warning (`crates/rf-app/src/i18n_en.rs`).
 
 **Tests.** `conflict_dialog::tests`: `identical_text_has_no_diff`, `a_removed_line_is_told_from_an_added_one`
 (the lookahead: an inserted line is "added", not a rewritten one), `a_rewritten_line_shows_both_versions`,
 `unchanged_runs_far_from_a_change_are_left_out_behind_a_gap` (the gap at the head and the two context lines),
-`the_diff_stops_at_the_line_cap`, `a_very_long_file_says_it_was_cut`; plus the existing SF-005 answer tests.
+`the_diff_stops_at_the_line_cap`, `a_very_long_file_says_it_was_cut`,
+`the_seven_filters_select_what_their_counters_promise` (all seven, the folder rule of the size filters and
+files + folders covering everything), `an_unchecked_row_is_skipped_in_the_final_answer`,
+`emphasis_marks_the_size_and_date_that_differ`, `a_comparison_is_stale_after_the_pair_changes`,
+`comparisons_run_a_few_at_a_time`; plus the existing SF-005 answer tests.
+`rf-win` `fastcopy::tests::a_source_that_disappears_before_a_replace_leaves_the_target_intact` proves that a
+source that vanishes between the question and the copy leaves the destination untouched and no `.rfpart` behind.
 
-**Commit.** `Stinger SF-016: conflict comparison panel with metadata and a line diff`
+**Commit.** `Stinger SF-016: conflict list filters, selection and safe comparisons`
 
 ---
 

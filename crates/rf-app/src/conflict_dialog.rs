@@ -9,10 +9,12 @@
 //! The copy thread waits for exactly one answer.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use futures::StreamExt;
@@ -38,6 +40,55 @@ const MAX_DIFF_INPUT_LINES: usize = 5000;
 const MAX_DIFF_LINES: usize = 300;
 /// SF-016: unchanged lines kept around each change, so a change can be read in its context.
 const DIFF_CONTEXT: usize = 2;
+/// SF-016: how many pairs are hashed and diffed at the same time by "compare all". Each worker
+/// reads and hashes a whole pair, so more than a few at once only competes for the disk.
+const MAX_COMPARISONS: usize = 3;
+
+/// SF-016: a pair's identity at one moment: size and modification time of each version. A
+/// comparison is only valid for the pair it was made from; when either changes it is stale.
+type Sig = (u64, Option<SystemTime>);
+
+/// SF-016: the seven filters of the conflict list, with the counters the header shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Filter {
+    All,
+    Files,
+    Folders,
+    SrcNewer,
+    DstNewer,
+    SameSize,
+    DiffSize,
+}
+
+const FILTERS: [Filter; 7] =
+    [Filter::All, Filter::Files, Filter::Folders, Filter::SrcNewer, Filter::DstNewer, Filter::SameSize, Filter::DiffSize];
+
+fn filter_label(f: Filter) -> &'static str {
+    match f {
+        Filter::All => t!("Tümü"),
+        Filter::Files => t!("Dosyalar"),
+        Filter::Folders => t!("Klasörler"),
+        Filter::SrcNewer => t!("Gelen daha yeni"),
+        Filter::DstNewer => t!("Hedefteki daha yeni"),
+        Filter::SameSize => t!("Aynı boyut"),
+        Filter::DiffSize => t!("Farklı boyut"),
+    }
+}
+
+/// SF-016: whether one conflict passes a filter. The two size filters only look at files: a
+/// folder has no meaningful byte size to compare.
+fn matches_filter(c: &Conflict, f: Filter) -> bool {
+    let dst_newer = matches!((c.src_time, c.dst_time), (Some(a), Some(b)) if b > a);
+    match f {
+        Filter::All => true,
+        Filter::Files => !c.src_dir,
+        Filter::Folders => c.src_dir,
+        Filter::SrcNewer => c.src_is_newer(),
+        Filter::DstNewer => dst_newer,
+        Filter::SameSize => !c.src_dir && !c.dst_dir && c.src_size == c.dst_size,
+        Filter::DiffSize => !c.src_dir && !c.dst_dir && c.src_size != c.dst_size,
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum DiffKind {
@@ -78,6 +129,10 @@ enum DetailNote {
 
 /// SF-016: the full comparison of one pair, computed off the UI thread.
 struct Comparison {
+    /// The pair as it was when the comparison started and when it ended; a later change makes
+    /// the result stale and it is dropped.
+    src_sig: Sig,
+    dst_sig: Sig,
     src_created: Option<SystemTime>,
     dst_created: Option<SystemTime>,
     /// Only filled when the sizes are equal: hashing a pair that cannot match wastes a read.
@@ -86,6 +141,12 @@ struct Comparison {
     identical: bool,
     diff: DiffOut,
     notes: Vec<DetailNote>,
+}
+
+/// SF-016: a file's current size and modification time, `None` when it is gone.
+fn sig(path: &std::path::Path) -> Option<Sig> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()))
 }
 
 enum Detail {
@@ -183,6 +244,8 @@ fn read_text(path: &std::path::Path) -> std::io::Result<Option<String>> {
 }
 
 fn compute_comparison(c: &Conflict) -> anyhow::Result<Comparison> {
+    let src_sig = sig(&c.src).ok_or_else(|| anyhow::anyhow!("the incoming file is gone (SF-016)"))?;
+    let dst_sig = sig(&c.dst).ok_or_else(|| anyhow::anyhow!("the destination file is gone (SF-016)"))?;
     let created = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.created()).ok();
     let (src_created, dst_created) = (created(&c.src), created(&c.dst));
     let (src_sha256, dst_sha256, identical) = if c.src_size == c.dst_size {
@@ -216,7 +279,13 @@ fn compute_comparison(c: &Conflict) -> anyhow::Result<Comparison> {
         notes.push(DetailNote::TooLarge);
     }
 
-    Ok(Comparison { src_created, dst_created, src_sha256, dst_sha256, identical, diff, notes })
+    // the pair may have changed while it was being read (another program, the user): a result
+    // about the old bytes must never lead to a destructive answer
+    if sig(&c.src) != Some(src_sig) || sig(&c.dst) != Some(dst_sig) {
+        anyhow::bail!("the files changed while they were compared (SF-016)");
+    }
+
+    Ok(Comparison { src_sig, dst_sig, src_created, dst_created, src_sha256, dst_sha256, identical, diff, notes })
 }
 
 pub struct ConflictView {
@@ -235,6 +304,19 @@ pub struct ConflictView {
     details: HashMap<usize, Detail>,
     /// SF-016: the item whose comparison panel is open.
     detail: Option<usize>,
+    /// SF-016: the list filter and the independent per-row checkboxes ("apply to the checked").
+    filter: Filter,
+    checked: Vec<bool>,
+    /// SF-016: a change on disk since the dialog was built, shown after a destructive answer was
+    /// re-checked; the second click proceeds with the fresh state.
+    warning: Option<SharedString>,
+    /// SF-016: the running "compare all" batch: pending jobs, progress, and the cancel flag.
+    queue: Arc<Mutex<VecDeque<usize>>>,
+    total: usize,
+    done: usize,
+    running: bool,
+    cancel: Arc<AtomicBool>,
+    generation: u64,
 }struct Host(Option<(AnyWindowHandle, Entity<ConflictView>, Option<FocusHandle>)>);
 impl Global for Host {}
 
@@ -267,6 +349,15 @@ pub fn show_shared(list: Vec<Conflict>, reply: Rc<RefCell<Option<Reply>>>, windo
             scroll: UniformListScrollHandle::new(),
             details: HashMap::new(),
             detail: None,
+            filter: Filter::All,
+            checked: vec![true; n],
+            warning: None,
+            queue: Arc::new(Mutex::new(VecDeque::new())),
+            total: 0,
+            done: 0,
+            running: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            generation: 0,
         });
         window.focus(&view.read(cx).focus.clone(), cx);
         window.activate_window();
@@ -343,6 +434,15 @@ impl ConflictView {
     }
 
     fn answer(&mut self, answer: Option<Vec<Resolve>>, window: &mut Window, cx: &mut Context<Self>) {
+        // SF-016: a destructive answer is re-checked against the disk first. If either version
+        // changed since the dialog was built (or the comparison was made), nothing is overwritten:
+        // the stale comparisons are dropped, the list is refreshed, and the user confirms again.
+        if let Some(v) = &answer {
+            if self.recheck_before(v) {
+                cx.notify();
+                return;
+            }
+        }
         self.send(answer);
         close(window, cx);
     }
@@ -352,12 +452,107 @@ impl ConflictView {
         self.answer(Some(v), window, cx);
     }
 
-    /// Sets every per-item answer at once (the "apply to all" control of the list).
+    /// SF-016: the final answer per item: an unchecked row is skipped. Independent checkboxes
+    /// mean the user can leave a row out of a bulk answer without changing its choice.
+    fn answers(&self) -> Vec<Resolve> {
+        answers_from(&self.choice, &self.checked)
+    }
+
+    /// Sets the answer of every checked item at once (the "apply to all" control of the list).
     fn apply_all(&mut self, r: Resolve, cx: &mut Context<Self>) {
-        for x in &mut self.choice {
-            *x = r;
+        let mut any = false;
+        for (i, x) in self.choice.iter_mut().enumerate() {
+            if self.checked.get(i).copied().unwrap_or(true) {
+                *x = r;
+                any = true;
+            }
+        }
+        if !any {
+            for x in &mut self.choice {
+                *x = r;
+            }
         }
         cx.notify();
+    }
+
+    /// The indices the current filter shows, in list order.
+    fn visible(&self) -> Vec<usize> {
+        (0..self.list.len()).filter(|&i| self.matches(i, self.filter)).collect()
+    }
+
+    fn matches(&self, i: usize, f: Filter) -> bool {
+        self.list.get(i).is_some_and(|c| matches_filter(c, f))
+    }
+
+    /// SF-016: the counter beside each filter chip.
+    fn count(&self, f: Filter) -> usize {
+        (0..self.list.len()).filter(|&i| self.matches(i, f)).count()
+    }
+
+    fn checked_count(&self) -> usize {
+        self.checked.iter().filter(|c| **c).count()
+    }
+
+    /// Checks or unchecks every row the current filter shows; filters never change a choice.
+    fn set_visible_checked(&mut self, on: bool, cx: &mut Context<Self>) {
+        for i in self.visible() {
+            if let Some(c) = self.checked.get_mut(i) {
+                *c = on;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Whether an answer would overwrite the destination.
+    fn destructive(&self, i: usize, r: Resolve) -> bool {
+        self.list.get(i).is_some_and(|c| c.effective(r) == Resolve::Replace)
+    }
+
+    /// SF-016: compares each destructive answer with the pair on disk. On a change it refreshes
+    /// the metadata shown, forgets every comparison, sets the warning and returns `true` (the
+    /// answer is not sent). The next click compares against the fresh state and may proceed.
+    fn recheck_before(&mut self, answers: &[Resolve]) -> bool {
+        let mut changed = false;
+        for (i, &r) in answers.iter().enumerate() {
+            if !self.destructive(i, r) {
+                continue;
+            }
+            let Some(c) = self.list.get(i) else { continue };
+            if sig(&c.src) != Some((c.src_size, c.src_time)) || sig(&c.dst) != Some((c.dst_size, c.dst_time)) {
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            return false;
+        }
+        for i in 0..self.list.len() {
+            let c = &mut self.list[i];
+            if let Some((size, time)) = sig(&c.src) {
+                c.src_size = size;
+                c.src_time = time;
+            }
+            if let Some((size, time)) = sig(&c.dst) {
+                c.dst_size = size;
+                c.dst_time = time;
+            }
+        }
+        self.details.clear();
+        self.warning = Some(t!("Dosyalar bu pencereden sonra değişti; karşılaştırmalar yenilendi. Devam ederse güncel dosyalar kullanılır.").into());
+        true
+    }
+
+    /// SF-016: drops a cached comparison whose pair no longer has the size and time it was made
+    /// from, so a row can never say "Aynı" about bytes that are gone.
+    fn invalidate(&mut self, i: usize) {
+        let Some(c) = self.list.get(i) else { return };
+        let stale = match self.details.get(&i) {
+            Some(Detail::Ready(cmp)) => sig(&c.src) != Some(cmp.src_sig) || sig(&c.dst) != Some(cmp.dst_sig),
+            _ => false,
+        };
+        if stale {
+            self.details.remove(&i);
+        }
     }
 
     /// The big answers actually shown: "choose for each" needs more than one item.
@@ -394,7 +589,7 @@ impl ConflictView {
             }
             "escape" => self.answer(None, window, cx),
             "enter" if self.each => {
-                let c = self.choice.clone();
+                let c = self.answers();
                 self.answer(Some(c), window, cx);
             }
             "enter" => {
@@ -416,45 +611,126 @@ impl ConflictView {
         cx.stop_propagation();
     }
 
-    /// SF-016: opens the full comparison of item `i`, off the UI thread: metadata, both SHA-256
-    /// digests and, for text of a sane size, a line diff. The row's inline "Aynı/Farklı" label is
-    /// filled from the same run, so opening the panel never costs a second read.
+    /// SF-016: opens the full comparison of item `i`: metadata, both SHA-256 digests and, for
+    /// text of a sane size, a line diff. The row's inline "Aynı/Farklı" label is filled from the
+    /// same batch, so opening the panel never costs a second read. A cached result is reused only
+    /// while the pair still has the size and time it was made from.
     fn open_detail(&mut self, i: usize, cx: &mut Context<Self>) {
-        let Some(c) = self.list.get(i).cloned() else { return };
+        let Some(c) = self.list.get(i) else { return };
         if c.src_dir || c.dst_dir {
             return;
         }
         self.detail = Some(i);
-        // a finished or running comparison is reused; only a missing or failed one is retried
+        self.invalidate(i);
+        // a finished or running comparison is reused; only a missing or stale one is redone
         if matches!(self.details.get(&i), Some(Detail::Running) | Some(Detail::Ready(_))) {
             cx.notify();
             return;
         }
-        self.details.insert(i, Detail::Running);
+        self.start_batch(vec![i], cx);
+    }
+
+    /// SF-016: compares every file the current filter shows, a few at a time, with progress and
+    /// a cancel control. Directories are not hashed.
+    fn compare_all(&mut self, cx: &mut Context<Self>) {
+        let idxs: Vec<usize> =
+            self.visible().into_iter().filter(|&i| self.list.get(i).is_some_and(|c| !c.src_dir && !c.dst_dir)).collect();
+        for &i in &idxs {
+            self.invalidate(i);
+        }
+        self.start_batch(idxs, cx);
+    }
+
+    /// SF-016: starts one comparison batch with at most [`MAX_COMPARISONS`] workers. Each worker
+    /// takes the next index from the shared queue; the results come back on one channel and the
+    /// progress counters move with them. A batch can be cancelled: pending indexes are dropped
+    /// and the running ones' results are ignored.
+    fn start_batch(&mut self, idxs: Vec<usize>, cx: &mut Context<Self>) {
+        if idxs.is_empty() {
+            return;
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.queue = Arc::new(Mutex::new(VecDeque::from(idxs)));
+        self.total = self.queue.lock().map(|q| q.len()).unwrap_or(0);
+        self.done = 0;
+        self.running = true;
+        self.warning = None;
+        for i in self.queue.lock().map(|q| q.iter().copied().collect::<Vec<_>>()).unwrap_or_default() {
+            self.details.insert(i, Detail::Running);
+        }
         cx.notify();
 
-        let (tx, mut rx) = mpsc::unbounded::<anyhow::Result<Comparison>>();
-        std::thread::Builder::new()
-            .name("rf-conflict-detail".into())
-            .spawn(move || {
-                let r = compute_comparison(&c);
-                let _ = tx.unbounded_send(r);
-            })
-            .ok();
+        let list = self.list.clone();
+        let queue = self.queue.clone();
+        let cancel = self.cancel.clone();
+        let (tx, mut rx) = mpsc::unbounded::<(usize, anyhow::Result<Comparison>)>();
+        for n in 0..MAX_COMPARISONS.min(self.total) {
+            let queue = queue.clone();
+            let cancel = cancel.clone();
+            let list = list.clone();
+            let tx = tx.clone();
+            std::thread::Builder::new()
+                .name(format!("rf-conflict-cmp-{n}"))
+                .spawn(move || loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let next = queue.lock().ok().and_then(|mut q| q.pop_front());
+                    let Some(i) = next else { break };
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let r = compute_comparison(&list[i]);
+                    if tx.unbounded_send((i, r)).is_err() {
+                        break;
+                    }
+                })
+                .ok();
+        }
+        drop(tx);
 
         cx.spawn(async move |this, cx| {
-            if let Some(r) = rx.next().await {
+            while let Some((i, r)) = rx.next().await {
                 let _ = this.update(cx, |v, cx| {
-                    let state = match r {
-                        Ok(cmp) => Detail::Ready(Box::new(cmp)),
-                        Err(e) => Detail::Failed(e.to_string()),
-                    };
-                    v.details.insert(i, state);
+                    if v.generation != generation {
+                        return;
+                    }
+                    v.done += 1;
+                    if !v.cancel.load(Ordering::Relaxed) {
+                        let state = match r {
+                            Ok(cmp) => Detail::Ready(Box::new(cmp)),
+                            Err(e) => Detail::Failed(e.to_string()),
+                        };
+                        v.details.insert(i, state);
+                    }
                     cx.notify();
                 });
             }
+            let _ = this.update(cx, |v, cx| {
+                if v.generation == generation {
+                    v.running = false;
+                    cx.notify();
+                }
+            });
         })
         .detach();
+    }
+
+    /// SF-016: stops the running batch. Pending rows go back to "Karşılaştır"; a worker inside a
+    /// large file finishes that read and its result is ignored, so nothing is left half-shown.
+    fn cancel_comparisons(&mut self, cx: &mut Context<Self>) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.generation += 1;
+        if let Ok(mut q) = self.queue.lock() {
+            q.clear();
+        }
+        self.details.retain(|_, d| !matches!(d, Detail::Running));
+        self.total = 0;
+        self.done = 0;
+        self.running = false;
+        cx.notify();
     }
 }
 
@@ -465,8 +741,17 @@ impl Drop for ConflictView {
     }
 }
 
-fn label(r: Resolve) -> &'static str {
-    match r {
+/// SF-016: the free function behind [`ConflictView::answers`], so the checkbox rule is testable
+/// without a window: unchecked rows are skipped, checked rows keep their choice.
+fn answers_from(choice: &[Resolve], checked: &[bool]) -> Vec<Resolve> {
+    choice
+        .iter()
+        .enumerate()
+        .map(|(i, &r)| if checked.get(i).copied().unwrap_or(true) { r } else { Resolve::Skip })
+        .collect()
+}
+
+fn label(r: Resolve) -> &'static str {    match r {
         Resolve::KeepBoth => t!("İkisini de tut"),
         Resolve::Replace => t!("Değiştir"),
         Resolve::Skip => t!("Atla"),
@@ -476,21 +761,42 @@ fn label(r: Resolve) -> &'static str {
 }
 
 /// "23 bayt · 08.11.2026 05:57" (or "Klasör · …").
-fn facts(size: u64, is_dir: bool, time: Option<SystemTime>) -> String {
-    let mut parts = vec![if is_dir { t!("Klasör").to_string() } else { rf_core::format::size(size) }];
-    if let Some(ms) = ms(time) {
-        parts.push(rf_core::format::datetime_full(ms));
-    }
-    parts.join(" · ")
+
+/// SF-016: the size and date a row must emphasise because they differ between the two versions.
+fn emphasis(c: &Conflict) -> (bool, bool) {
+    let size = !c.src_dir && !c.dst_dir && c.src_size != c.dst_size;
+    let time = ms(c.src_time) != ms(c.dst_time);
+    (size, time)
 }
 
-fn side(p: &Palette, title: &str, size: u64, is_dir: bool, time: Option<SystemTime>, newer: bool) -> Div {
+fn side(
+    p: &Palette,
+    title: &str,
+    size: u64,
+    is_dir: bool,
+    time: Option<SystemTime>,
+    newer: bool,
+    size_diff: bool,
+    time_diff: bool,
+) -> Div {
+    let size_text = if is_dir { t!("Klasör").to_string() } else { rf_core::format::size(size) };
+    let bold = |on: bool, d: Div| if on { d.font_weight(FontWeight::SEMIBOLD) } else { d };
     h_flex()
         .gap_1()
         .text_xs()
         .text_color(p.text_secondary)
         .child(div().w(px(56.)).flex_shrink_0().child(title.to_string()))
-        .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(facts(size, is_dir, time)))
+        .child(
+            h_flex()
+                .gap_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(bold(size_diff, div().whitespace_nowrap().child(size_text)))
+                .when_some(ms(time), |d, t| {
+                    d.child(div().child("·")).child(bold(time_diff, div().whitespace_nowrap().child(rf_core::format::datetime_full(t))))
+                }),
+        )
         .when(newer, |d| d.child(div().flex_shrink_0().px_1().rounded(px(3.)).bg(p.hover).text_color(p.accent).child(t!("daha yeni"))))
 }
 
@@ -520,13 +826,24 @@ fn detail_card(
     created: Option<SystemTime>,
     sha: Option<&str>,
     newer: bool,
+    size_diff: bool,
+    time_diff: bool,
 ) -> Div {
-    let row = |label: &str, value: String| {
+    let row = |label: &str, value: String, bold: bool| {
         h_flex()
             .gap_2()
             .text_xs()
             .child(div().w(px(78.)).flex_shrink_0().text_color(p.text_secondary).child(label.to_string()))
-            .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(value))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .when(bold, |d| d.font_weight(FontWeight::SEMIBOLD))
+                    .child(value),
+            )
     };
     v_flex()
         .flex_1()
@@ -546,11 +863,11 @@ fn detail_card(
                     d.child(div().px_1().rounded(px(3.)).bg(p.hover).text_color(p.accent).text_xs().child(t!("daha yeni")))
                 }),
         )
-        .child(row(t!("Tür"), if is_dir { t!("Klasör").to_string() } else { t!("Dosya").to_string() }))
-        .child(row(t!("Boyut"), rf_core::format::size(size)))
-        .child(row(t!("Değiştirilme"), date_or_dash(modified)))
-        .child(row(t!("Oluşturulma"), date_or_dash(created)))
-        .child(row("SHA-256", sha.map(str::to_string).unwrap_or_else(|| "—".into())))
+        .child(row(t!("Tür"), if is_dir { t!("Klasör").to_string() } else { t!("Dosya").to_string() }, false))
+        .child(row(t!("Boyut"), rf_core::format::size(size), size_diff))
+        .child(row(t!("Değiştirilme"), date_or_dash(modified), time_diff))
+        .child(row(t!("Oluşturulma"), date_or_dash(created), false))
+        .child(row("SHA-256", sha.map(str::to_string).unwrap_or_else(|| "—".into()), false))
 }
 
 /// SF-016: "identical" or "different", with the one icon that says it at a glance.
@@ -689,7 +1006,43 @@ impl ConflictView {
         col
     }
 
-    /// The "apply to all" field, plus the count of items.
+    /// SF-016: the filter chips with their counters.
+    fn filter_bar(&self, p: &Palette, me: &Entity<Self>) -> Div {
+        let chip = |f: Filter| {
+            let on = self.filter == f;
+            let me = me.clone();
+            div()
+                .id(("conflict-filter", f as usize))
+                .px_2()
+                .py_1()
+                .rounded(theme::RADIUS_SM)
+                .text_xs()
+                .cursor_pointer()
+                .when(on, |d| d.bg(p.accent).text_color(p.accent_text))
+                .when(!on, |d| d.text_color(p.text_secondary).hover(|s| s.bg(p.hover)))
+                .on_click(move |_, _, cx| {
+                    me.update(cx, |v, cx| {
+                        v.filter = f;
+                        v.warning = None;
+                        cx.notify();
+                    });
+                })
+                .child(format!("{} {}", filter_label(f), self.count(f)))
+        };
+        let first: Vec<Filter> = FILTERS[..4].to_vec();
+        let second: Vec<Filter> = FILTERS[4..].to_vec();
+        let row = |fs: Vec<Filter>| {
+            let mut r = h_flex().gap_1().items_center();
+            for f in fs {
+                r = r.child(chip(f));
+            }
+            r
+        };
+        v_flex().gap_1().child(row(first)).child(row(second))
+    }
+
+    /// The "apply to all" field, the select-all checkbox, the selection counter and the
+    /// comparison progress with its "compare all"/"cancel" control.
     fn each_header(&self, p: &Palette, me: &Entity<Self>) -> Div {
         let common = self.choice.first().copied().filter(|r| self.choice.iter().all(|x| x == r));
         let all = me.clone();
@@ -705,24 +1058,77 @@ impl ConflictView {
                 })
                 .collect()
         });
-        h_flex()
+
+        let visible = self.visible();
+        let shown_checked = visible.iter().filter(|&&i| self.checked.get(i).copied().unwrap_or(true)).count();
+        let all_checked = !visible.is_empty() && shown_checked == visible.len();
+        let me_check = me.clone();
+        let check = check_box(p, ("conflict-check-all", 0), all_checked).on_click(move |_, _, cx| {
+            me_check.update(cx, |v, cx| {
+                let on = {
+                    let visible = v.visible();
+                    let checked = visible.iter().filter(|&&i| v.checked.get(i).copied().unwrap_or(true)).count();
+                    !(!visible.is_empty() && checked == visible.len())
+                };
+                v.set_visible_checked(on, cx);
+            });
+        });
+
+        let progress = if self.total > 0 {
+            let pct = self.done as f32 / self.total as f32;
+            let me_cancel = me.clone();
+            Some(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().w(px(90.)).text_xs().text_color(p.text_secondary).child(format!("{} {}/{}", t!("Karşılaştırılıyor:"), self.done, self.total)))
+                    .child(
+                        div()
+                            .w(px(80.))
+                            .h(px(4.))
+                            .rounded_full()
+                            .bg(p.hover)
+                            .child(div().h(px(4.)).rounded_full().bg(p.accent).w(relative(pct.clamp(0., 1.)))),
+                    )
+                    .child(button(p, "cf-cmp-cancel", t!("İptal"), false).on_click(move |_, _, cx| {
+                        me_cancel.update(cx, |v, cx| v.cancel_comparisons(cx));
+                    })),
+            )
+        } else {
+            let me_cmp = me.clone();
+            Some(h_flex().child(button(p, "cf-cmp-all", t!("Tümünü karşılaştır"), false).on_click(move |_, _, cx| {
+                me_cmp.update(cx, |v, cx| v.compare_all(cx));
+            })))
+        };
+
+        let mut row = h_flex()
             .px_4()
             .pb_2()
             .gap_3()
             .items_center()
+            .child(check)
+            .child(div().text_xs().text_color(p.text_secondary).child(format!("{} {}/{}", t!("Seçilen:"), self.checked_count(), self.list.len())))
             .child(div().text_xs().text_color(p.text_secondary).child(apply))
-            .child(div().flex_1())
-            .child(div().text_xs().text_color(p.text_secondary).child(format!("{}", self.list.len())))
+            .child(div().flex_1());
+        if let Some(progress) = progress {
+            row = row.child(progress);
+        }
+        v_flex().gap_1().child(self.filter_bar(p, me)).child(row)
     }
 
     /// One row of the per-item list.
-    fn each_row(&self, i: usize, p: &Palette, me: &Entity<Self>) -> AnyElement {
+    fn each_row(&mut self, i: usize, p: &Palette, me: &Entity<Self>) -> AnyElement {
+        // SF-016: a comparison of a pair that changed since is dropped before the row is drawn.
+        self.invalidate(i);
         let c = &self.list[i];
         let name = c.src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let (src_newer, dst_newer) = newer_flags(c);
+        let (size_diff, time_diff) = emphasis(c);
         let current = self.choice[i];
+        let checked = self.checked.get(i).copied().unwrap_or(true);
         let options = options_for(c);
         let me2 = me.clone();
+        let me_check = me.clone();
         h_flex()
             .id(("conflict-row", i))
             .px_3()
@@ -732,6 +1138,14 @@ impl ConflictView {
             .items_center()
             .rounded(theme::RADIUS_SM)
             .bg(p.content_bg)
+            .child(check_box(p, ("conflict-check", i), checked).on_click(move |_, _, cx| {
+                me_check.update(cx, |v, cx| {
+                    if let Some(c) = v.checked.get_mut(i) {
+                        *c = !*c;
+                    }
+                    cx.notify();
+                });
+            }))
             .child(Icon::new(if c.src_dir { L::Folder } else { L::File }).size(px(18.)).text_color(p.text_secondary))
             .child(
                 v_flex()
@@ -739,8 +1153,8 @@ impl ConflictView {
                     .min_w_0()
                     .gap(px(2.))
                     .child(div().text_sm().overflow_hidden().text_ellipsis().whitespace_nowrap().child(name))
-                    .child(side(p, t!("Gelen"), c.src_size, c.src_dir, c.src_time, src_newer))
-                    .child(side(p, t!("Hedefte"), c.dst_size, c.dst_dir, c.dst_time, dst_newer)),
+                    .child(side(p, t!("Gelen"), c.src_size, c.src_dir, c.src_time, src_newer, size_diff, time_diff))
+                    .child(side(p, t!("Hedefte"), c.dst_size, c.dst_dir, c.dst_time, dst_newer, size_diff, time_diff)),
             )
             .child(self.cmp_control(i, c, p, me))
             .child(div().w(px(160.)).flex_shrink_0().child(select_box(SharedString::from(format!("conflict-{i}")), p, label(current), move |_| {
@@ -788,17 +1202,18 @@ impl ConflictView {
             .into_any_element()
     }
 
-    /// The virtualized per-item list with its "apply to all" header.
+    /// The virtualized per-item list with its filter chips and "apply to all" header.
     fn render_each(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = Palette::for_window(window);
         let me = cx.entity();
-        let n = self.list.len();
+        let visible = self.visible();
+        let n = visible.len();
         let handle = self.scroll.clone();
         let header = self.each_header(&p, &me);
 
         let list = uniform_list("conflict-list", n, cx.processor(move |v: &mut Self, range: Range<usize>, window: &mut Window, _cx: &mut Context<Self>| {
             let p = Palette::for_window(window);
-            range.map(|i| v.each_row(i, &p, &me)).collect::<Vec<_>>()
+            range.map(|pos| v.each_row(visible[pos], &p, &me)).collect::<Vec<_>>()
         }))
         .track_scroll(&handle)
         .flex_1()
@@ -808,16 +1223,19 @@ impl ConflictView {
     }
 
     /// SF-016: the comparison panel of the open item: both versions' cards, the content result,
-    /// the diff and its notes.
-    fn render_detail(&self, window: &mut Window) -> AnyElement {
+    /// the diff and its notes. A pair that changed since the comparison drops it and shows the
+    /// panel's "compare" state again.
+    fn render_detail(&mut self, window: &mut Window) -> AnyElement {
         let p = Palette::for_window(window);
         let Some(i) = self.detail else {
             return div().into_any_element();
         };
+        self.invalidate(i);
         let Some(c) = self.list.get(i) else {
             return div().into_any_element();
         };
         let name = c.src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let (size_diff, time_diff) = emphasis(c);
         let mut col = v_flex()
             .px_4()
             .pb_4()
@@ -861,8 +1279,8 @@ impl ConflictView {
                         h_flex()
                             .gap_2()
                             .items_start()
-                            .child(detail_card(&p, t!("Gelen"), c.src_size, c.src_dir, c.src_time, cmp.src_created, cmp.src_sha256.as_deref(), src_newer))
-                            .child(detail_card(&p, t!("Hedefte"), c.dst_size, c.dst_dir, c.dst_time, cmp.dst_created, cmp.dst_sha256.as_deref(), dst_newer)),
+                            .child(detail_card(&p, t!("Gelen"), c.src_size, c.src_dir, c.src_time, cmp.src_created, cmp.src_sha256.as_deref(), src_newer, size_diff, time_diff))
+                            .child(detail_card(&p, t!("Hedefte"), c.dst_size, c.dst_dir, c.dst_time, cmp.dst_created, cmp.dst_sha256.as_deref(), dst_newer, size_diff, time_diff)),
                     )
                     .child(content_box(&p, cmp));
                 if !cmp.diff.lines.is_empty() {
@@ -876,6 +1294,22 @@ impl ConflictView {
         }
         div().id("conflict-detail").flex_1().min_h_0().overflow_y_scroll().child(col).into_any_element()
     }
+}
+
+/// SF-016: an independent checkbox (its own element id), used per row and for "select all".
+fn check_box(p: &Palette, id: (&'static str, usize), on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(18.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(3.))
+        .border_1()
+        .border_color(if on { p.accent } else { p.border })
+        .when(on, |d| d.bg(p.accent).child(Icon::new(L::Check).size(px(12.)).text_color(p.accent_text)))
+        .cursor_pointer()
 }
 
 fn button(p: &Palette, id: &'static str, text: &'static str, primary: bool) -> Stateful<Div> {
@@ -911,6 +1345,7 @@ impl Render for ConflictView {
         let single = (n == 1).then(|| {
             let c = &self.list[0];
             let (src_newer, dst_newer) = newer_flags(c);
+            let (size_diff, time_diff) = emphasis(c);
             let name = c.src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             h_flex()
                 .mx_6()
@@ -928,8 +1363,8 @@ impl Render for ConflictView {
                         .min_w_0()
                         .gap(px(2.))
                         .child(div().text_sm().overflow_hidden().text_ellipsis().whitespace_nowrap().child(name))
-                        .child(side(&p, t!("Gelen"), c.src_size, c.src_dir, c.src_time, src_newer))
-                        .child(side(&p, t!("Hedefte"), c.dst_size, c.dst_dir, c.dst_time, dst_newer)),
+                        .child(side(&p, t!("Gelen"), c.src_size, c.src_dir, c.src_time, src_newer, size_diff, time_diff))
+                        .child(side(&p, t!("Hedefte"), c.dst_size, c.dst_dir, c.dst_time, dst_newer, size_diff, time_diff)),
                 )
                 .when(!c.src_dir && !c.dst_dir, |d| {
                     d.child(button(&p, "cf-detail", t!("Ayrıntılı karşılaştır"), false).on_click(cx.listener(|v, _, _, cx| v.open_detail(0, cx))))
@@ -957,7 +1392,7 @@ impl Render for ConflictView {
                 row = row
                     .child(button(&p, "cf-cancel", t!("İptal"), false).on_click(cx.listener(|v, _, window, cx| v.answer(None, window, cx))))
                     .child(button(&p, "cf-go", t!("Devam"), true).on_click(cx.listener(|v, _, window, cx| {
-                        let c = v.choice.clone();
+                        let c = v.answers();
                         v.answer(Some(c), window, cx);
                     })));
             } else {
@@ -976,7 +1411,7 @@ impl Render for ConflictView {
                 .child(div().flex_1())
                 .child(button(&p, "cf-cancel", t!("İptal"), false).on_click(cx.listener(|v, _, window, cx| v.answer(None, window, cx))))
                 .child(button(&p, "cf-go", t!("Devam"), true).on_click(cx.listener(|v, _, window, cx| {
-                    let c = v.choice.clone();
+                    let c = v.answers();
                     v.answer(Some(c), window, cx);
                 })))
         } else {
@@ -1016,7 +1451,15 @@ impl Render for ConflictView {
                             .pb_4()
                             .gap_1()
                             .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(title))
-                            .child(div().text_sm().text_color(p.text_secondary).overflow_hidden().text_ellipsis().whitespace_nowrap().child(route)),
+                            .child(div().text_sm().text_color(p.text_secondary).overflow_hidden().text_ellipsis().whitespace_nowrap().child(route))
+                            .children(self.warning.clone().map(|w| {
+                                h_flex()
+                                    .mt_1()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(Icon::new(L::CircleAlert).size(px(16.)).text_color(p.danger))
+                                    .child(div().text_xs().text_color(p.danger).child(w))
+                            })),
                     )
                     .children(if detail_open { None } else { single })
                     .child(v_flex().min_h_0().flex_1().child(body))
@@ -1030,8 +1473,12 @@ impl Render for ConflictView {
 
 #[cfg(test)]
 mod tests {
-    use super::{BIG, Conflict, DiffKind, MAX_DIFF_INPUT_LINES, MAX_DIFF_LINES, Resolve, big_shown_for, line_diff, options_for};
+    use super::{
+        BIG, Conflict, DiffKind, Filter, MAX_COMPARISONS, MAX_DIFF_INPUT_LINES, MAX_DIFF_LINES, Resolve, answers_from, big_shown_for,
+        compute_comparison, emphasis, line_diff, options_for, sig,
+    };
     use std::path::PathBuf;
+    use std::time::{Duration, SystemTime};
 
 
     fn conf(src_dir: bool, dst_dir: bool) -> Conflict {
@@ -1128,5 +1575,96 @@ mod tests {
         let d = line_diff(&text, &text);
         assert!(d.input_truncated);
         assert!(d.lines.is_empty(), "the same lines still compare equal");
+    }
+
+    fn with_times(size: u64, dst_size: u64, src_secs: u64, dst_secs: u64, src_dir: bool) -> Conflict {
+        let t = |s| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(s));
+        Conflict {
+            src: PathBuf::from(r"C:\a\f"),
+            dst: PathBuf::from(r"C:\b\f"),
+            src_dir,
+            dst_dir: false,
+            src_size: size,
+            dst_size,
+            src_time: t(src_secs),
+            dst_time: t(dst_secs),
+        }
+    }
+
+    /// SF-016: the seven filters and their counters.
+    #[test]
+    fn the_seven_filters_select_what_their_counters_promise() {
+        use super::matches_filter;
+        let rows = vec![
+            with_times(10, 20, 200, 100, false), // newer incoming, different size
+            with_times(10, 10, 100, 200, false), // newer destination, same size
+            with_times(10, 10, 100, 100, false), // equal times and size
+            with_times(0, 0, 100, 100, true),    // a folder
+        ];
+        let count = |f: Filter| rows.iter().filter(|c| matches_filter(c, f)).count();
+        assert_eq!(count(Filter::All), 4);
+        assert_eq!(count(Filter::Files), 3);
+        assert_eq!(count(Filter::Folders), 1);
+        assert_eq!(count(Filter::SrcNewer), 1);
+        assert_eq!(count(Filter::DstNewer), 1);
+        assert_eq!(count(Filter::SameSize), 2, "two files have equal sizes; the folder is left out");
+        assert_eq!(count(Filter::DiffSize), 1);
+        let covered: usize = [Filter::Files, Filter::Folders].iter().map(|&f| count(f)).sum();
+        assert_eq!(covered, count(Filter::All), "files + folders cover everything");
+    }
+
+    /// SF-016: independent checkboxes: an unchecked row is skipped, a checked one keeps its answer.
+    #[test]
+    fn an_unchecked_row_is_skipped_in_the_final_answer() {
+        let choice = vec![Resolve::Replace, Resolve::KeepBoth, Resolve::KeepNewer];
+        assert_eq!(answers_from(&choice, &[true, false, true]), vec![Resolve::Replace, Resolve::Skip, Resolve::KeepNewer]);
+        assert_eq!(answers_from(&choice, &[]), choice, "a missing checkbox means checked");
+    }
+
+    /// SF-016: only the size and date that actually differ are emphasised.
+    #[test]
+    fn emphasis_marks_the_size_and_date_that_differ() {
+        assert_eq!(emphasis(&with_times(10, 20, 100, 100, false)), (true, false));
+        assert_eq!(emphasis(&with_times(10, 10, 100, 200, false)), (false, true));
+        assert_eq!(emphasis(&with_times(10, 10, 100, 100, false)), (false, false));
+    }
+
+    /// SF-016: a comparison belongs to the size and time it was made from; changing either file
+    /// makes it stale, so the panel can never call changed bytes "identical".
+    #[test]
+    fn a_comparison_is_stale_after_the_pair_changes() {
+        let dir = std::env::temp_dir().join(format!("rf-sf016-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let src = dir.join("in.txt");
+        let dst = dir.join("out.txt");
+        std::fs::write(&src, "same\n").unwrap();
+        std::fs::write(&dst, "same\n").unwrap();
+        let meta = |p: &std::path::Path| std::fs::metadata(p).unwrap();
+        let c = Conflict {
+            src: src.clone(),
+            dst: dst.clone(),
+            src_dir: false,
+            dst_dir: false,
+            src_size: meta(&src).len(),
+            dst_size: meta(&dst).len(),
+            src_time: meta(&src).modified().ok(),
+            dst_time: meta(&dst).modified().ok(),
+        };
+        let cmp = compute_comparison(&c).expect("the first comparison");
+        assert!(cmp.identical);
+        assert_eq!(sig(&src), Some(cmp.src_sig));
+        assert_eq!(sig(&dst), Some(cmp.dst_sig));
+
+        std::fs::write(&dst, "different, and longer\n").unwrap();
+        assert_ne!(sig(&dst), Some(cmp.dst_sig), "the destination no longer matches the comparison");
+        assert_eq!(sig(&src), Some(cmp.src_sig), "the untouched side still matches");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SF-016: comparison parallelism is bounded, so "compare all" cannot saturate the disk.
+    #[test]
+    fn comparisons_run_a_few_at_a_time() {
+        assert_eq!(MAX_COMPARISONS, 3);
+        assert!(MAX_COMPARISONS >= 1);
     }
 }
