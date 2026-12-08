@@ -2190,7 +2190,7 @@ fn to_items(me: &Me, session: u64, items: &[ShellItem], cx: &mut App) -> Vec<Ite
 fn invoke_shell(me: &Me, session: u64, id: u32, cx: &mut App) {
     let (tx, rx) = oneshot::channel();
     // (a menu session lives on the thread that built it: never move this job to a fresh thread)
-    rf_win::sta::run_session(move |owner| {
+    rf_win::sta::run_session(session, move |owner| {
         let r = rf_win::ctxmenu::invoke(owner, session, id, cursor());
         if let Err(e) = &r {
             log::warn!("shell command: {e:#}");

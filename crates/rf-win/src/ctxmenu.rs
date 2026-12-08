@@ -258,6 +258,8 @@ struct Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        // SF-013: the session no longer needs its building thread recorded.
+        crate::sta::session_forget(self.id);
         unsafe {
             let _ = DestroyMenu(self.hmenu);
         }
@@ -273,6 +275,8 @@ thread_local! {
 const MAX_SESSIONS: usize = 4;
 
 fn keep_session(s: Session) {
+    // SF-013: the menu commands must come back to this thread even if the pool makes another one current.
+    crate::sta::session_bind(s.id);
     SESSIONS.with(|v| {
         let mut v = v.borrow_mut();
         v.push(s);

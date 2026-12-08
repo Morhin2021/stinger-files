@@ -5,15 +5,16 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Ole::OleInitialize;
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, MSG, PostMessageW, RegisterClassW,
-    TranslateMessage, WINDOW_EX_STYLE, WM_APP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::w;
 
@@ -24,7 +25,18 @@ type Job = Box<dyn FnOnce(HWND) + Send>;
 /// stop every later menu, icon and property sheet for the rest of the session.
 const SHELL_JOB_LIMIT: Duration = Duration::from_secs(5);
 
+/// SF-013: the hard ceiling on shell STA threads, including the one in use. A thread stuck in a third-party
+/// extension cannot be stopped without `TerminateThread` (which corrupts the process), so it stays alive; the
+/// ceiling is what keeps extension after extension from adding apartments, hidden windows and COM objects without
+/// end. Recovered threads are reused, so the usual count stays at one or two.
+const MAX_SHELL_THREADS: usize = 6;
+
+/// SF-013: how many recovered, idle retired threads are kept ready for the next hang. Older ones are shut down
+/// properly (their window destroyed, OLE uninitialised) instead of piling up.
+const IDLE_SPARES: usize = 2;
+
 struct ShellThread {
+    id: ThreadId,
     hwnd: isize,
     queue: Mutex<VecDeque<Job>>,
     /// How many jobs are running now, and when the outermost one began. A job that is still here after
@@ -52,6 +64,18 @@ impl ShellThread {
     fn hung(&self, now: Instant, limit: Duration) -> bool {
         self.running.lock().1.is_some_and(|start| now.saturating_duration_since(start) >= limit)
     }
+
+    fn idle(&self) -> bool {
+        self.running.lock().0 == 0
+    }
+}
+
+/// The live shell threads: the one new jobs use, plus the ones left behind by a hung job. Kept together so a
+/// thread that recovers from the hang can be used again and the count never grows without a bound.
+#[derive(Default)]
+struct ShellPool {
+    current: Option<Arc<ShellThread>>,
+    retired: Vec<Arc<ShellThread>>,
 }
 
 thread_local! {
@@ -59,14 +83,18 @@ thread_local! {
     static ON_SHELL_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The shell thread. It is replaceable on purpose (SF-013): a job that never returns takes the thread with it,
-/// and the next job gets one of its own rather than waiting behind it for ever.
-static THREAD: OnceLock<Mutex<Option<Arc<ShellThread>>>> = OnceLock::new();
+/// The shell pool. It is replaceable on purpose (SF-013): a job that never returns takes its thread with it, and
+/// the next job gets one of its own rather than waiting behind it for ever.
+static POOL: OnceLock<Mutex<ShellPool>> = OnceLock::new();
+/// SF-013: menu session id → the thread that built it. `IContextMenu`, its HMENU and the thread-local session
+/// table belong to that thread; a command for the session must be posted there even if the pool has moved on.
+static SESSION_THREADS: OnceLock<Mutex<std::collections::HashMap<u64, ThreadId>>> = OnceLock::new();
 /// The thread of [`run_drag`]: a second one of the same kind, for drags only.
 static DRAG_THREAD: OnceLock<ShellThread> = OnceLock::new();
 /// The thread of [`run_preview`]: a dedicated STA for `preview_host` (preview handlers and MFPlay).
 static PREVIEW_THREAD: OnceLock<ShellThread> = OnceLock::new();
 const WM_RUN: u32 = WM_APP + 1;
+const WM_STOP: u32 = WM_APP + 2;
 
 thread_local! {
     /// Window-message hook installed while a context menu is open (IContextMenu2/3 forwarding).
@@ -79,6 +107,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         drain(hwnd);
         return LRESULT(0);
     }
+    if msg == WM_STOP {
+        // SF-013: a recovered retired thread is shut down the proper way: its window goes, the loop ends and
+        // OLE is uninitialised by the thread itself. Never `TerminateThread`.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+            PostQuitMessage(0);
+        }
+        return LRESULT(0);
+    }
     let hooked = MENU_HOOK.with(|h| h.borrow().as_ref().and_then(|f| f(msg, wp, lp)));
     if let Some(r) = hooked {
         return r;
@@ -87,13 +124,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 fn drain(hwnd: HWND) {
-    // (all STA threads share this window procedure: the window says whose queue it is. The shell thread may
-    // have been replaced by a newer one after a hang, so only the live one is searched there.)
+    // (all STA threads share this window procedure: the window says whose queue it is. The shell pool holds the
+    // live and retired threads, so a job still queued on an old thread is taken when that thread recovers.)
     let target = hwnd.0 as isize;
-    if let Some(slot) = THREAD.get() {
+    if let Some(p) = POOL.get() {
         // (the lock is released before any job runs: a job may take long, and no other thread must wait for it)
-        let t = slot.lock().as_ref().cloned();
-        if let Some(t) = t.filter(|t| t.hwnd == target) {
+        let t = {
+            let p = p.lock();
+            p.current
+                .as_ref()
+                .filter(|t| t.hwnd == target)
+                .or_else(|| p.retired.iter().find(|t| t.hwnd == target))
+                .cloned()
+        };
+        if let Some(t) = t {
             drain_one(&t, hwnd);
             return;
         }
@@ -118,12 +162,13 @@ fn drain_one(t: &ShellThread, hwnd: HWND) {
 }
 
 fn start(name: &str, shell_thread: bool) -> ShellThread {
-    let (tx, rx) = std::sync::mpsc::channel::<isize>();
+    let (tx, rx) = std::sync::mpsc::channel::<(isize, ThreadId)>();
     std::thread::Builder::new()
         .name(name.into())
         .spawn(move || unsafe {
             ON_SHELL_THREAD.with(|c| c.set(shell_thread));
             let _ = OleInitialize(None);
+            let id = std::thread::current().id();
             let hinst = GetModuleHandleW(None).unwrap_or_default();
             let class = w!("rustyfiles.ShellOwner");
             let wc = WNDCLASSW {
@@ -148,62 +193,144 @@ fn start(name: &str, shell_thread: bool) -> ShellThread {
                 None,
             )
             .unwrap_or_default();
-            let _ = tx.send(hwnd.0 as isize);
+            let _ = tx.send((hwnd.0 as isize, id));
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            // SF-013: the thread uninitialises the apartment it made, on its own thread.
+            OleUninitialize();
         })
         .expect("spawn shell thread");
-    let hwnd = rx.recv().unwrap_or(0);
-    ShellThread { hwnd, queue: Mutex::new(VecDeque::new()), running: Mutex::new((0, None)) }
+    let (hwnd, id) = rx.recv().unwrap_or((0, std::thread::current().id()));
+    ShellThread { id, hwnd, queue: Mutex::new(VecDeque::new()), running: Mutex::new((0, None)) }
+}
+
+fn session_threads() -> &'static Mutex<std::collections::HashMap<u64, ThreadId>> {
+    SESSION_THREADS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// SF-013: records that menu session `session` was built by the calling shell thread. Called by
+/// `rf_win::ctxmenu` as the session is kept; a thread that is not a shell STA is not recorded (there is no
+/// apartment or menu table to return to).
+pub(crate) fn session_bind(session: u64) {
+    if !ON_SHELL_THREAD.with(|c| c.get()) {
+        return;
+    }
+    session_threads().lock().insert(session, std::thread::current().id());
+}
+
+/// SF-013: the session is over (invoked or released); its thread entry is dropped.
+pub(crate) fn session_forget(session: u64) {
+    session_threads().lock().remove(&session);
+}
+
+fn stop_thread(t: &ShellThread) {
+    unsafe {
+        let _ = PostMessageW(Some(HWND(t.hwnd as *mut _)), WM_STOP, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Keeps the pool bounded: retired threads that have recovered and have no live menu session are shut down
+/// beyond the [`IDLE_SPARES`] newest. A thread still inside a hung extension is always kept (it cannot be
+/// stopped safely) but counts against [`MAX_SHELL_THREADS`].
+fn prune(p: &mut ShellPool) {
+    let bound: std::collections::HashSet<ThreadId> = session_threads().lock().values().copied().collect();
+    let mut idle_kept = 0usize;
+    let mut keep = Vec::with_capacity(p.retired.len());
+    for t in p.retired.drain(..).rev() {
+        let free = t.idle() && !bound.contains(&t.id);
+        if free && idle_kept >= IDLE_SPARES {
+            log::info!("shutting down an idle spare shell thread (SF-013)");
+            stop_thread(&t);
+        } else {
+            if free {
+                idle_kept += 1;
+            }
+            keep.push(t);
+        }
+    }
+    keep.reverse();
+    p.retired = keep;
 }
 
 /// Runs `f` on the shell STA thread. `f` receives the hidden owner window.
 ///
 /// A shell thread whose current job has been running for [`SHELL_JOB_LIMIT`] is presumed hung in an extension:
-/// this job goes to a new thread instead. The old thread is left alone (its queue is dropped; the job still runs
-/// to its end there if the extension ever returns), so nothing that follows waits for it.
+/// this job goes to a new thread instead. The old thread is left alone (the job still runs to its end there if
+/// the extension ever returns) and is reused once it recovers. The number of such threads is capped, so repeated
+/// hangs cannot grow the process's apartments and windows without end.
 pub fn run(f: impl FnOnce(HWND) + Send + 'static) {
     run_with_limit(Box::new(f), SHELL_JOB_LIMIT);
 }
 
 fn run_with_limit(job: Job, limit: Duration) {
-    let slot = THREAD.get_or_init(|| Mutex::new(None));
-    let mut g = slot.lock();
-    let replace = match g.as_ref() {
-        None => true,
-        Some(t) => t.hung(Instant::now(), limit),
-    };
-    if replace {
-        // Carry the jobs still waiting to the new thread: they are worth keeping, and the thread they were
-        // queued on will not take them while it is stuck.
-        let mut carried = VecDeque::new();
-        if let Some(old) = g.take() {
-            log::warn!("shell thread has run a job for over {limit:?}: starting a new one (SF-013)");
-            carried = std::mem::take(&mut *old.queue.lock());
-        }
-        let fresh = start("rf-shell-sta", true);
-        fresh.queue.lock().extend(carried);
-        *g = Some(Arc::new(fresh));
-    }
-    if let Some(t) = g.as_ref() {
+    let pool = POOL.get_or_init(|| Mutex::new(ShellPool::default()));
+    let mut p = pool.lock();
+    prune(&mut p);
+    let now = Instant::now();
+
+    // the current thread is healthy (or busy but not yet hung): use it
+    if let Some(t) = p.current.as_ref().filter(|t| !t.hung(now, limit)) {
         post(t, job);
+        return;
+    }
+
+    // the current thread is hung or absent: a retired thread that recovered (or is merely busy) can take over
+    if let Some(ix) = p.retired.iter().position(|t| !t.hung(now, limit)) {
+        let revived = p.retired.remove(ix);
+        if let Some(old) = p.current.replace(revived.clone()) {
+            p.retired.push(old);
+        }
+        log::info!("reusing a recovered shell thread (SF-013)");
+        post(&revived, job);
+        return;
+    }
+
+    if p.current.is_none() {
+        let fresh = Arc::new(start("rf-shell-sta", true));
+        p.current = Some(fresh.clone());
+        post(&fresh, job);
+        return;
+    }
+
+    if p.retired.len() + 1 < MAX_SHELL_THREADS {
+        // the current thread is stuck: leave it as a retired one, carry what it has not reached yet to the new one
+        let old = p.current.take().expect("current checked above");
+        log::warn!("shell thread has run a job for over {limit:?}: starting a new one (SF-013)");
+        let fresh = Arc::new(start("rf-shell-sta", true));
+        fresh.queue.lock().extend(std::mem::take(&mut *old.queue.lock()));
+        p.retired.push(old);
+        p.current = Some(fresh.clone());
+        post(&fresh, job);
+    } else {
+        // Every thread is stuck inside a third-party extension. Spawning another one would add an apartment and a
+        // hidden window that could never be reclaimed; drop this job instead (its caller's own wait reports the
+        // failure). This needs MAX_SHELL_THREADS distinct extensions hanging at the same time.
+        log::warn!("all {MAX_SHELL_THREADS} shell threads are stuck (SF-013): dropping this shell job");
     }
 }
 
-/// Runs `f` on the shell thread that is current now, without ever replacing it. For work that belongs to a menu
-/// session: the shell's `IContextMenu` and the session table live on the thread that built the menu, so moving the
-/// job to a fresh thread would lose the session. Such a job still needs the caller's own limit.
-pub fn run_session(f: impl FnOnce(HWND) + Send + 'static) {
-    let slot = THREAD.get_or_init(|| Mutex::new(None));
-    let mut g = slot.lock();
-    if g.is_none() {
-        *g = Some(Arc::new(start("rf-shell-sta", true)));
-    }
-    if let Some(t) = g.as_ref() {
-        post(t, Box::new(f));
+/// SF-013: runs `f` on the shell thread that built menu session `session`, never on a newer one. `IContextMenu`
+/// and the session table live on the building thread; after a hang the pool's current thread is another one, but
+/// the command still belongs to the old thread.
+pub fn run_session(session: u64, f: impl FnOnce(HWND) + Send + 'static) {
+    let id = session_threads().lock().get(&session).copied();
+    let pool = POOL.get_or_init(|| Mutex::new(ShellPool::default()));
+    let target = {
+        let p = pool.lock();
+        id.and_then(|id| {
+            p.current
+                .as_ref()
+                .filter(|t| t.id == id)
+                .cloned()
+                .or_else(|| p.retired.iter().find(|t| t.id == id).cloned())
+        })
+    };
+    match target {
+        Some(t) => post(&t, Box::new(f)),
+        None => log::warn!("menu session {session} has no live shell thread (SF-013): the command was not sent"),
     }
 }
 
@@ -254,9 +381,12 @@ pub fn call<R: Send + 'static>(limit: std::time::Duration, f: impl FnOnce() -> R
         return Some(f());
     }
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    run(move |_| {
-        let _ = tx.send(f());
-    });
+    run_with_limit(
+        Box::new(move |_| {
+            let _ = tx.send(f());
+        }),
+        limit,
+    );
     rx.recv_timeout(limit).ok()
 }
 
@@ -270,6 +400,26 @@ mod tests {
     /// These tests share one shell thread and sometimes replace it on purpose: one at a time, so the timing each
     /// one checks is its own.
     static ONE_AT_A_TIME: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+    fn pool_size() -> usize {
+        let p = super::POOL.get_or_init(|| parking_lot::Mutex::new(super::ShellPool::default())).lock();
+        usize::from(p.current.is_some()) + p.retired.len()
+    }
+
+    /// A job that starts, reports its thread and then holds the thread for `hold`.
+    fn hang(hold: std::time::Duration, limit: std::time::Duration) -> (std::sync::mpsc::Receiver<std::thread::ThreadId>, std::sync::mpsc::Receiver<std::thread::ThreadId>) {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        super::run_with_limit(
+            Box::new(move |_| {
+                let _ = started_tx.send(std::thread::current().id());
+                std::thread::sleep(hold);
+                let _ = done_tx.send(std::thread::current().id());
+            }),
+            limit,
+        );
+        (started_rx, done_rx)
+    }
 
     #[test]
     fn a_call_gives_its_answer_and_a_call_from_inside_a_call_does_not_wait_for_itself() {
@@ -363,5 +513,77 @@ mod tests {
         );
         // the new thread is the one later work uses
         assert_eq!(super::call(Duration::from_secs(5), || 1), Some(1));
+    }
+
+    /// SF-013: several hangs in a row still leave a working thread, and the pool does not grow by one for every
+    /// hang: a thread that recovered is reused, and idle spares are shut down.
+    #[test]
+    fn repeated_hangs_stay_within_the_pool_and_recovered_threads_are_reused() {
+        let _one = ONE_AT_A_TIME.lock();
+        let before = pool_size();
+        for _ in 0..3 {
+            let (started, _done) = hang(Duration::from_millis(300), Duration::from_millis(50));
+            started.recv_timeout(Duration::from_secs(5)).expect("the stuck job started");
+            std::thread::sleep(Duration::from_millis(70));
+            // a job after each hang still gets an answer
+            assert_eq!(super::call(Duration::from_secs(5), || 1), Some(1));
+        }
+        assert!(pool_size() <= before + 3, "at most one new thread per hang");
+        assert!(pool_size() <= super::MAX_SHELL_THREADS, "the pool stays under its ceiling");
+        // let the last hung jobs finish, then a plain job prunes the idle spares
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(super::call(Duration::from_secs(5), || 1), Some(1));
+        assert!(pool_size() <= 1 + super::IDLE_SPARES, "recovered spares beyond the kept ones are shut down");
+    }
+
+    /// SF-013: a thread that recovered from a hang becomes the current one again, so the next hang does not add
+    /// another thread.
+    #[test]
+    fn a_recovered_thread_takes_the_next_hang() {
+        let _one = ONE_AT_A_TIME.lock();
+        let (started_a, done_a) = hang(Duration::from_millis(400), Duration::from_millis(50));
+        started_a.recv_timeout(Duration::from_secs(5)).expect("first stuck job started");
+        std::thread::sleep(Duration::from_millis(70));
+        assert_eq!(super::call(Duration::from_secs(5), || 1), Some(1), "a second thread answered");
+        let after_second = pool_size();
+        done_a.recv_timeout(Duration::from_secs(5)).expect("the first job finished");
+        std::thread::sleep(Duration::from_millis(50));
+        // make the current thread hang too: the recovered one should take over without a third thread
+        let (started_b, _done_b) = hang(Duration::from_millis(400), Duration::from_millis(50));
+        started_b.recv_timeout(Duration::from_secs(5)).expect("the third job started");
+        std::thread::sleep(Duration::from_millis(70));
+        assert_eq!(super::call(Duration::from_secs(5), || 1), Some(1), "the recovered thread answered");
+        assert!(pool_size() <= after_second, "a recovered thread was reused, not joined by a new one");
+    }
+
+    /// SF-013: a menu command goes back to the thread that built the session, even after the pool made another
+    /// thread current. `IContextMenu` is thread-bound; posting to the new thread would lose the session.
+    #[test]
+    fn a_menu_command_stays_on_its_building_thread_after_a_replacement() {
+        let _one = ONE_AT_A_TIME.lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::run(move |_| {
+            let id = std::thread::current().id();
+            super::session_bind(77);
+            let _ = tx.send(id);
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        let builder = rx.recv_timeout(Duration::from_secs(5)).expect("the session job started");
+        std::thread::sleep(Duration::from_millis(80));
+        // the builder is past the limit now; this makes a newer thread current
+        let (moved_tx, moved_rx) = std::sync::mpsc::channel();
+        super::run_with_limit(
+            Box::new(move |_| {
+                let _ = moved_tx.send(());
+            }),
+            Duration::from_millis(50),
+        );
+        moved_rx.recv_timeout(Duration::from_secs(2)).expect("a newer thread took the job");
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::run_session(77, move |_| {
+            let _ = tx.send(std::thread::current().id());
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)).expect("the session command ran"), builder, "it ran on the building thread");
+        super::session_forget(77);
     }
 }

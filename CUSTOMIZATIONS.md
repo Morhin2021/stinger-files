@@ -363,24 +363,44 @@ shell job queued behind the hung one, so the whole shell side of the app effecti
 The app's own waits on the answer had no limit either.
 
 **Fix.**
-- `crates/rf-win/src/sta.rs` — the shell thread is now replaceable. Each job is timed from the moment it starts;
-  when a `run` finds the current job has been running for `SHELL_JOB_LIMIT` (5 s), it takes the jobs still queued
-  on that thread, starts a fresh `rf-shell-sta`, and posts them and the new job there. The hung job is left on its
-  abandoned thread (it still finishes if the extension ever returns). `run_session` always posts to the current
-  thread and never replaces it: `IContextMenu` and the session table are thread-local, so a menu command must stay
-  where its session was built. The thread mutex is released before a job runs, so drags/previews never wait on it.
-- `crates/rf-app/src/ctx_menu.rs` — `shell_answer` bounds every wait on the shell (menu build, deferred submenus,
+- `crates/rf-win/src/sta.rs` - the shell thread became a small **pool** instead of a single slot. Each job is
+  timed from the moment it starts. When a `run` finds the current job has been running for `SHELL_JOB_LIMIT`
+  (5 s), the jobs still queued on that thread are carried to a fresh `rf-shell-sta`, and the hung thread is
+  retired. A retired thread that recovers is reused as the current one, so repeated hangs do not add a thread
+  each time. The pool never exceeds `MAX_SHELL_THREADS` (6, the current one included): when every thread is
+  stuck in a different extension the job is dropped and its caller's own wait reports the failure, rather than
+  adding apartments, hidden windows and COM objects without end. Idle recovered spares beyond `IDLE_SPARES` (2)
+  are shut down properly - `WM_STOP` posts `DestroyWindow` + `PostQuitMessage`, and the thread calls
+  `OleUninitialize` on itself before leaving. **No `TerminateThread`**: killing a thread that is inside a
+  third-party COM component corrupts the process.
+- **COM sessions stay with their thread.** `IContextMenu`, its `HMENU` and the thread-local session table belong
+  to the thread that ran `QueryContextMenu`. `ctxmenu::keep_session` now records the building thread id
+  (`sta::session_bind`) and `Session::drop` forgets it (`session_forget`); `run_session(session, job)` looks the
+  id up and posts the command to exactly that thread, whether it is the current one or a retired one. A menu
+  command can therefore never land on a newer thread after a hang.
+- `crates/rf-app/src/ctx_menu.rs` - `shell_answer` bounds every wait on the shell (menu build, deferred submenus,
   "New" templates, sidebar/shell-folder menus, and command invocation) by `SHELL_WAIT` (6 s). On timeout the menu
   opens with our own commands and the shell sections marked failed instead of loading for ever; the shell command
-  is still sent.
+  is still sent to its own thread.
+- The pool mutex is released before any job runs, so drags and previews (their own dedicated STA threads) never
+  wait on a busy shell thread.
 
-**Where.** `crates/rf-win/src/sta.rs` (`ShellThread::running`, `SHELL_JOB_LIMIT`, `run_with_limit`,
-`run_session`, `drain`/`drain_one`), `crates/rf-app/src/ctx_menu.rs` (`SHELL_WAIT`, `shell_answer`, the five
-awaits, `invoke_shell`).
+**Where.** `crates/rf-win/src/sta.rs` (`ShellThread::running`, `SHELL_JOB_LIMIT`, `MAX_SHELL_THREADS`,
+`IDLE_SPARES`, `ShellPool`, `prune`, `run_with_limit`, `run_session`, `session_bind`/`session_forget`,
+`WM_STOP`, `drain`/`drain_one`), `crates/rf-win/src/ctxmenu.rs` (`keep_session`, `Session::drop`),
+`crates/rf-app/src/ctx_menu.rs` (`SHELL_WAIT`, `shell_answer`, the five awaits, `invoke_shell`).
 
-**Tests.** `rf-win`: `sta::tests::a_hung_shell_job_does_not_hold_the_next_one` (a job that outlives the limit is
-left behind; the next job answers on a fresh `rf-shell-sta`), plus the existing drag/preview/long-call tests,
-which now also prove that a busy shell thread no longer blocks them. `rf-app`: `ctx_menu::*` tests pass.
+**Tests.** `rf-win`, `cargo test -p rf-win --lib sta::tests -- --test-threads=1` - 8/8:
+- `a_hung_shell_job_does_not_hold_the_next_one` - a job that outlives the limit is left behind; the next job
+  answers on a fresh `rf-shell-sta`;
+- `repeated_hangs_stay_within_the_pool_and_recovered_threads_are_reused` - three hangs in a row still leave a
+  working thread, the pool grows by at most one per hang, never passes `MAX_SHELL_THREADS`, and idle recovered
+  spares beyond `IDLE_SPARES` are shut down;
+- `a_recovered_thread_takes_the_next_hang` - a retired thread that came back becomes current again instead of a
+  third thread being started;
+- `a_menu_command_stays_on_its_building_thread_after_a_replacement` - after the pool made another thread
+  current, `run_session` still runs the command on the thread that built the session;
+- plus the existing call/drag/preview tests, which now also prove that a busy shell thread no longer blocks them.
 
 **Commit.** `Stinger SF-013: a hung shell extension no longer blocks the shell`
 

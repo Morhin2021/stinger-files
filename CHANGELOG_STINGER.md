@@ -28,12 +28,15 @@ Public-release preparation: one Stinger Files identity, and a README that says w
   test and profile rows stay where the shell put them.
 
 ### Fixed
-- **SF-013 — Hanging shell extensions.** A third-party context-menu or property-sheet handler that never returns
+- **SF-013 - Hanging shell extensions.** A third-party context-menu or property-sheet handler that never returns
   used to hold the single shell STA thread for the rest of the session: the menu it was building stayed empty,
   and every later menu, icon and property request queued behind it. The app now waits a bounded time for the
   shell's menu data and opens its own menu without it, and a shell job still running after 5 s is left on its
-  abandoned thread — the next job (and anything still queued) moves to a fresh STA, so the rest of the shell keeps
-  working. Menu commands stay on the thread that built their session.
+  abandoned thread - the next job (and anything still queued) moves to a fresh STA, so the rest of the shell keeps
+  working. The STA threads are pooled and capped: a recovered thread is reused instead of starting another, idle
+  spares are shut down properly, and every stuck thread counts against a hard ceiling, so hangs cannot accumulate
+  apartments and COM objects without end (no thread is ever terminated forcibly). Menu commands stay on the
+  thread that built their `IContextMenu` session, even after the pool made another thread current.
 - **CI build of the fork-added examples.** `crates/rf-win/examples/index_busy_gate.rs` (added with SF-008) moved
   the search result before asserting on it, so the example never compiled and `cargo test --workspace` — what CI
   runs — failed before a single test. It now borrows the result; the example's behaviour is unchanged.
