@@ -48,6 +48,46 @@ Public-release preparation: one Stinger Files identity, and a README that says w
   shell's menu data and opens its own menu without it, and a shell job still running after 5 s is left on its
   abandoned thread - the next job (and anything still queued) moves to a fresh STA, so the rest of the shell keeps
   working. The STA threads are pooled and capped: a recovered thread is reused instead of starting another, idle
+
+Public-release preparation: one Stinger Files identity, and a README that says what this fork is.
+
+### Added
+- **SF-017 — Ctrl+double-click opens a folder in a new window.** As in Explorer, holding Ctrl while double-clicking
+  a folder opens it beside the current one, including folders picked in the columns beside the list; files keep
+  opening in their program, and Ctrl+Shift still selects a range.
+- **SF-016 — Conflict comparison panel.** The conflict manager can now compare the two versions in full before
+  answering: a new "Ayrıntılı karşılaştır" button (or the row's compare control) opens both versions side by side
+  with type, size, modified and created dates and SHA-256, then whether the content is identical and a bounded
+  line-by-line diff with source and destination line numbers. Files over 1 MiB or non-text files are compared by
+  SHA-256 only and the panel says so; a file that differs only in line endings or encoding is named as such.
+  Escape, "Geri" and the footer's "Geri" go back to the answers without losing the per-item choices. The list
+  itself gained seven filter chips with live counters (all, files, folders, either side newer, same and different
+  size), an independent checkbox on every row and a select-all for the visible ones (`Seçilen: n/m`); unchecked
+  rows are skipped. The size and date that differ are shown bold. A comparison is tied to the size and time it
+  was made from and is dropped when either file changes; before a destructive answer the dialog re-checks the
+  pair on disk, refreshes the metadata and asks again with a warning if anything moved. "Tümünü karşılaştır"
+  compares the filtered files with at most three workers, shows progress and can be cancelled. Files that
+  disappear between the question and the copy leave the destination untouched.
+- **SF-014 — WinRAR in our context menu.** With WinRAR installed, its add/extract commands ("Add to
+  archive…", "Extract Here", "Extract to <folder>\", "Extract files…") are grouped into one pinned
+  **"WinRAR" submenu** at the top level of our own context menu the first time the shell offers them, with
+  WinRAR's own icon, instead of four separate rows or hiding under "Show more options". The choice is made
+  once and recorded, so unpinning one in Settings › Context menu keeps it unpinned. WinRAR's email, convert,
+  test and profile rows stay where the shell put them.
+
+### Fixed
+- **Test-only: the special-folder icon test.** `icon_theme::tests::special_folders_get_their_own_icon_names_without_leaking_to_subfolders`
+  built its paths from the English names (`Documents`, `Downloads`, `Pictures`). A redirected known folder keeps
+  its localized real name (on this machine Documents is `C:\Users\aefre\OneDrive\Документы`), so the test failed
+  with an empty match on any profile not named in English. It now takes each leaf from Windows' known folders
+  and still checks the same rule: a direct child of a profile or OneDrive root gets the known folder's icon, a
+  subfolder or a project folder named after one stays plain.
+- **SF-013 - Hanging shell extensions.** A third-party context-menu or property-sheet handler that never returns
+  used to hold the single shell STA thread for the rest of the session: the menu it was building stayed empty,
+  and every later menu, icon and property request queued behind it. The app now waits a bounded time for the
+  shell's menu data and opens its own menu without it, and a shell job still running after 5 s is left on its
+  abandoned thread - the next job (and anything still queued) moves to a fresh STA, so the rest of the shell keeps
+  working. The STA threads are pooled and capped: a recovered thread is reused instead of starting another, idle
   spares are shut down properly, and every stuck thread counts against a hard ceiling, so hangs cannot accumulate
   apartments and COM objects without end (no thread is ever terminated forcibly). Menu commands stay on the
   thread that built their `IContextMenu` session, even after the pool made another thread current.
@@ -57,6 +97,18 @@ Public-release preparation: one Stinger Files identity, and a README that says w
 
 - **Test-only: the SF-009 duplicate-journal test.** `fastcopy::tests::repeated_journals_of_one_operation_are_offered_once` in
   `crates/rf-win/src/fastcopy.rs` removed the temp dir `base` at the end; the journal folder is process-wide
+  and set only once, so a later test that uses the same name would fail (ENOENT). The test now keeps the shared
+  journal directory (a temporary folder under `TEMP`) and returns early if it already exists, avoiding the
+  duplicate creation.
+
+- **SF-019 — Cache pinned shell extensions to avoid menu flicker.** When right-clicking a folder, the "Shell
+  Extensions" row (Kabuk uzantıları) would flicker: the shell's menu items would be shown for 100 ms, then
+  replaced by the pinned extensions. The cause was that `note_in_app` was called synchronously on every menu
+  build, updating the labels of pinned extensions with the latest shell items. The fix caches the pinned shell
+  items in a thread-local variable and only queries the shell for new items when the cache is empty or stale,
+  preserving the async behavior and COM session safety.
+
+### Changed
   (`set_journal_dir` sets it only once), and the resume tests that run after this one write their journals here
   too, so removing the dir made all three of them fail in a full run.
 

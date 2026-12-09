@@ -2074,7 +2074,24 @@ fn split_shell_items(me: &Me, session: u64, shell: Vec<ShellItem>, background: b
     let more_src = crate::shell_exts::apply(more_src, &more_prefs);
     // SF-006: the pinned rows go to the menu's own top level (see `pinned_exts_row`); the rest stays under
     // "Show more options". Each pinned row keeps its children and icon.
-    let (pinned_src, more_src) = crate::shell_exts::pinned_and_rest(more_src, &more_prefs);
+    // SF-019: use cached pinned items to avoid flickering when labels change.
+    let (pinned_src, more_src) = {
+        let cached = crate::shell_exts::get_cached_pinned(&more_prefs);
+        match cached {
+            Some(cached) => {
+                // Use cached items for pinned extensions
+                let (pinned, _rest) = crate::shell_exts::pinned_and_rest(cached, &more_prefs);
+                (pinned, more_src)
+            }
+            None => {
+                // No cached items, query the shell for pinned extensions
+                let (pinned, rest) = crate::shell_exts::pinned_and_rest(more_src, &more_prefs);
+                // Cache the pinned items for next time
+                crate::shell_exts::update_pinned_cache(pinned.clone());
+                (pinned, rest)
+            }
+        }
+    };
     let pinned = Pending::Ready(Rc::new(to_items(me, session, &tidy(pinned_src), cx)));
     let more = to_items(me, session, &tidy(more_src), cx);
 
@@ -2147,7 +2164,25 @@ pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTar
                     let keep: Vec<ShellItem> = shell.into_iter().filter(|it| !is_hidden(it)).collect();
                     let keep_prefs = crate::shell_exts::current(cx, &keep);
                     let keep = crate::shell_exts::apply(keep, &keep_prefs);
-                    Pending::Ready(Rc::new(to_items(&me, session, &tidy(keep), cx)))
+                    // SF-019: use cached pinned items for the "more" submenu
+                    let (pinned_src, more_src) = {
+                        let cached = crate::shell_exts::get_cached_pinned(&keep_prefs);
+                        match cached {
+                            Some(cached) => {
+                                // Use cached items for pinned extensions
+                                let (pinned, rest) = crate::shell_exts::pinned_and_rest(cached, &keep_prefs);
+                                (pinned, keep)
+                            }
+                            None => {
+                                // No cached items, query the shell for pinned extensions
+                                let (pinned, rest) = crate::shell_exts::pinned_and_rest(keep, &keep_prefs);
+                                // Cache the pinned items for next time
+                                crate::shell_exts::update_pinned_cache(pinned.clone());
+                                (pinned, rest)
+                            }
+                        }
+                    };
+                    Pending::Ready(Rc::new(to_items(&me, session, &tidy(more_src), cx)))
                 }
                 Err(e) => {
                     log::warn!("shell menu: {e}");

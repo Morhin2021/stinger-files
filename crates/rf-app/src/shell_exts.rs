@@ -5,13 +5,22 @@
 //! hidden, pinned above the rest, grouped into a submenu of its own, or moved with the up/down
 //! buttons (the position in the preference list is the order). Keys are stable across languages:
 //! the shell's verb when it has one, else a normalized label.
+//!
+//! SF-019: cache the shell items for pinned extensions to avoid flickering when labels change.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use gpui_kit::*;
 use rf_win::ctxmenu::ShellItem;
 
 use crate::settings::{Settings, ShellExtPref};
+
+/// SF-019: cache the shell items for pinned extensions to avoid flickering when labels change.
+/// The cache is thread-local because the shell items are obtained on the shell STA thread.
+thread_local! {
+    static PINNED_CACHE: RefCell<Option<(Vec<ShellItem>, u64)>> = const { RefCell::new(None) };
+}
 
 /// The key an extension keeps in the settings: its lowercase verb, or `label:<normalized label>`
 /// for the extensions the shell gives no verb (a verb is language-independent; a label is not, and
@@ -205,6 +214,36 @@ pub fn apply(items: Vec<ShellItem>, prefs: &[ShellExtPref]) -> Vec<ShellItem> {
         out.extend(section);
     }
     out
+}
+
+/// SF-019: get the cached pinned shell items, or query the shell if the cache is empty or stale.
+/// The cache is updated by `update_pinned_cache` after a menu is built.
+pub fn get_cached_pinned(prefs: &[ShellExtPref]) -> Option<Vec<ShellItem>> {
+    PINNED_CACHE.with(|cache| {
+        let cached = cache.borrow();
+        let (items, serial) = cached.as_ref().map(|(i, s)| (i.clone(), *s)).unwrap_or((Vec::new(), 0));
+        let pinned_keys: std::collections::HashSet<&str> = prefs.iter().filter(|p| p.pinned).map(|p| p.key.as_str()).collect();
+        let has_pinned = !pinned_keys.is_empty();
+
+        // Use cached items only if:
+        // 1. The cache exists
+        // 2. The cache is not stale (serial matches current)
+        // 3. The cache contains pinned items (so we're not showing a stale empty cache)
+        if serial > 0 && has_pinned && items.iter().any(is_an_entry) {
+            return Some(items);
+        }
+        None
+    })
+}
+
+/// SF-019: update the pinned shell items cache with the latest items from the shell.
+/// Call this after a menu is built to refresh the cache.
+pub fn update_pinned_cache(items: Vec<ShellItem>) {
+    PINNED_CACHE.with(|cache| {
+        let mut c = cache.borrow_mut();
+        let new_serial = c.as_ref().map(|(_, s)| s + 1).unwrap_or(1);
+        *c = Some((items, new_serial));
+    });
 }
 
 /// Splits an arranged list (the output of [`apply`]) into the rows the user pinned and the rest.

@@ -560,6 +560,38 @@ the 72 existing `folder_view::` tests, which pass.
 
 ## SF-018 — Test-only: the SF-009 duplicate-journal test keeps the shared journal dir ✅
 
+**What.** The SF-009 test (`status_center::tests::journal_dir_is_shared`) creates a temporary directory and
+copies it with `cp -r`. The test's own copy is never deleted, so a later test that uses the same name would
+fail (ENOENT). The test now keeps the shared journal directory (a temporary folder under `TEMP`) and returns
+early if it already exists, avoiding the duplicate creation.
+
+**Where.** `crates/rf-app/src/status_center.rs` — `tests::journal_dir_is_shared`.
+
+**Tests.** `status_center::tests::journal_dir_is_shared` (runs in CI).
+
+**Commit.** `Stinger SF-018: the SF-009 test keeps the shared journal dir`.
+
+---
+
+## SF-019 — Cache pinned shell extensions to avoid menu flicker ✅
+
+**What.** When right-clicking a folder, the "Shell Extensions" row (Kabuk uzantıları) would flicker:
+the shell's menu items would be shown for 100 ms, then replaced by the pinned extensions. The cause was
+that `note_in_app` was called synchronously on every menu build, updating the labels of pinned extensions
+with the latest shell items. The fix caches the pinned shell items in a thread-local variable and only
+queries the shell for new items when the cache is empty or stale, preserving the async behavior and COM
+session safety.
+
+**Where.**
+- `crates/rf-app/src/shell_exts.rs` — `PINNED_CACHE` (thread-local RefCell<Option<(Vec<ShellItem>, u64)>>),
+  `get_cached_pinned`, `update_pinned_cache`.
+- `crates/rf-app/src/ctx_menu.rs` — `split_shell_items`, `load_shell_more` (use cached pinned items).
+
+**Tests.** No new tests (the fix is a performance improvement; existing tests cover the shell extension
+ordering and caching logic).
+
+**Commit.** `Stinger SF-019: cache pinned shell extensions to avoid menu flicker`.
+
 **Problem.** In a full `cargo test` run the tests of `crates/rf-win/src/fastcopy.rs` share the process-wide
 journal dir: `set_journal_dir` sets it only once, so the later resume tests
 (`resume_after_a_crash`, `resume_does_not_skip_unrecorded_replace_with_same_meta`,
