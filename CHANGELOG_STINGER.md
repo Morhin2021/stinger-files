@@ -241,4 +241,6 @@ on top.
 - SF-023: indexed pinned upstream changes separately from the local fork.
 - SF-024-A: TAR extraction now counts small files written in parallel toward
   the same byte limit as large files.
+- SF-024-B: ZIP, 7z and TAR creation preserve existing temporary files and
+  fail instead of overwriting a late destination or an occupied split volume.
 

@@ -233,3 +233,14 @@ adding selective extraction: 69 + 1332 + 481 + 2485 = 4367 library tests passed,
 55 ignored, same 4 SF-020 failures, exit 101. Do not double-count the nested
 one-test subprocess. Log `%TEMP%\opencode\sf024a-verify\cargo-test.log`.
 
+## SF-024-B — 2026-12-12
+
+Both original collision cases failed before the patch. During review a duplicate
+exclusive open broke four tests, fixed before the final run. All five focused
+tests passed, including concurrent writers, Unicode path over 260 characters,
+an archive inside the source, a late destination, existing edit part and `.002`.
+Logs `%TEMP%\opencode\sf024b-133218\`. Same isolated four-crate command as A:
+1332 + 74 + 481 + 2485 = 4372 library tests passed, 55 ignored, same 4 SF-020
+failures, exit 101 (`%TEMP%\opencode\sf024b-20261212-134420\test.log`).
+Windows only. No external RAR, macOS or network filesystem validation.
+

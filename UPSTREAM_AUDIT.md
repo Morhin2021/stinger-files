@@ -42,10 +42,12 @@ cross-file conflicts, already implemented work, security and performance review.
   final stats still come from `ParWriter::finish`. High priority for preview.
   No need to import the unrelated rename change or translation framework.
   Test both orders, two small entries, exact cap and unlimited extraction.
-* **Creation / adapt later**: `ebd3d795` (`edit.rs`, `lib.rs`, `zipwrite.rs`)
+* **SF-024-B / creation / adapted**: `ebd3d795` (`edit.rs`, `lib.rs`, `zipwrite.rs`)
   uses exclusive opens but removes an existing `.part` before creating a new one.
-  Do not assume that file belongs to this job. Check temporary ownership, final
-  no-clobber publication, concurrent jobs and cancellation before SF-001/015/025.
+  Stinger instead reserves a new part and passes the handle to writers. Windows
+  publication does not replace existing output. See BENCHMARKS. External RAR,
+  active path substitution and concurrent replacement during intentional edits
+  are outside this change. JSONL remains the frozen pre-integration index.
 * **Extraction / defer pending review**: `07a82817` (`lib.rs`, `own.rs`,
   `i18n_en.rs`) adds link checks. Review all engines, parent reparse points,
   concurrent path changes, destination conflicts and translation dependencies.

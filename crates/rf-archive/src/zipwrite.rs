@@ -284,7 +284,7 @@ fn central_entry(w: &Written, force64: bool) -> Vec<u8> {
 }
 
 /// Writes `items` as a ZIP to `part`. `force64` (tests) writes every ZIP64 record.
-pub(crate) fn write(items: &[Item], part: &Path, level: u32, ctx: &mut CompressCtx, force64: bool) -> Result<()> {
+pub(crate) fn write(items: &[Item], file: File, part: &Path, level: u32, ctx: &mut CompressCtx, force64: bool) -> Result<()> {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 32);
     let pool = Pool {
         items,
@@ -295,7 +295,6 @@ pub(crate) fn write(items: &[Item], part: &Path, level: u32, ctx: &mut CompressC
         ready: Condvar::new(),
         stop: AtomicBool::new(false),
     };
-    let file = File::create(part).with_context(|| format!("Oluşturulamadı: {}", part.display()))?;
     let mut out = Out { w: BufWriter::with_capacity(1 << 20, file), pos: 0 };
     let mut written: Vec<Written> = Vec::with_capacity(items.len());
     let res = std::thread::scope(|s| -> Result<()> {
@@ -494,7 +493,7 @@ mod tests {
         for level in [0, 1, 6, 9] {
             let arch = b.join(format!("a{level}.zip"));
             let (mut p, c) = (|_| {}, || false);
-            write(&items(&root), &arch, level, &mut ctx(&mut p, &c), false).unwrap();
+            write(&items(&root), File::create_new(&arch).unwrap(), &arch, level, &mut ctx(&mut p, &c), false).unwrap();
             check(&arch, &root);
         }
         let _ = fs::remove_dir_all(&b);
@@ -507,7 +506,7 @@ mod tests {
         tree(&root);
         let arch = b.join("z64.zip");
         let (mut p, c) = (|_| {}, || false);
-        write(&items(&root), &arch, 6, &mut ctx(&mut p, &c), true).unwrap();
+        write(&items(&root), File::create_new(&arch).unwrap(), &arch, 6, &mut ctx(&mut p, &c), true).unwrap();
         check(&arch, &root);
         let _ = fs::remove_dir_all(&b);
     }
@@ -524,7 +523,7 @@ mod tests {
             n.get() > 20
         });
         let mut cx = ctx(&mut p, &c);
-        assert!(write(&items(&root), &arch, 6, &mut cx, false).is_err());
+        assert!(write(&items(&root), File::create_new(&arch).unwrap(), &arch, 6, &mut cx, false).is_err());
         assert!(cx.was_cancelled);
         let _ = fs::remove_dir_all(&b);
     }

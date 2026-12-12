@@ -648,3 +648,13 @@ writing. Never add reservations to completion stats. Regression:
 `tar_limit_counts_pooled_and_direct_members_in_either_order` (two pooled, mixed
 both orders, exact cap, one byte over, selection and unlimited).
 
+## SF-024-B — Do not replace existing archive output
+
+Adapted upstream ebd3d795 in `crates/rf-archive/src/{lib,edit,zipwrite}.rs`.
+Truncating opens and a replacing rename could overwrite an existing part, later
+volume or newly occupied destination. Reserve a new part before collecting, pass
+its handle through all internal writers, skip occupied names during creation,
+refuse occupied edit parts, create volumes exclusively, publish new archives
+without replacement. Edits still deliberately replace the original on success.
+Five `archive_creation_*` tests; see BENCHMARKS for Windows results and limits.
+

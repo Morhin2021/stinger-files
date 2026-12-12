@@ -178,3 +178,12 @@ accounting. The small allocation branch is limited to 4 MiB; sanitize rejects
 unsafe names and returns None for empty normalized paths, not traversal. No
 unrelated worker changes. Next independent unit: SF-024-B no-clobber creation.
 
+## SF-024-B — local checkpoint
+
+Windows regression run in BENCHMARKS. Creation tries numbered names on part
+collision. An edit refuses an existing part, even after a crash; preserve it for
+manual inspection. No hostile live path swap guarantee. Failed cleanup can leave
+a part. macOS exclusive rename not built here. Next: review 07a82817 extraction
+link checks across internal and external engines before SF-025. SF-021 live menu,
+SF-022 growth reproduction, SF-023 semantic review and remaining SF/SD stages open.
+
