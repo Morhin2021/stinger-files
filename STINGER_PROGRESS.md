@@ -214,3 +214,8 @@ see BENCHMARKS, do not claim these resolved.
 Debug binary built from 3c36e8d6. PE product branding already present but binary
 and shared directory names remain legacy. STINGER_MIGRATION.md records rollout
 and rollback requirements. No profile, association or tray behavior changed.
+
+## SF-027 — preliminary inventory
+
+FEATURE_INVENTORY.md records defaults, module owners and open measurements.
+HyperTask is an upstream add-on, not bundled here. No large feature removal.

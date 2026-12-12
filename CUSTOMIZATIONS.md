@@ -681,6 +681,12 @@ checks actual fastcopy pairs, content, untouched target file and a blocked paren
 presence coupling and the copy-only migration contract. Debug PE inspected;
 no system registration, installer, migration or identity changes applied.
 
+## SF-027 — optional feature inventory
+
+`FEATURE_INVENTORY.md` separates static resource hypotheses and actual defaults
+from measurements. Cross-checked the fork and upstream catalogs. No components
+removed or activated.
+
 ## SF-023 / SD-001 — HyperDownload boundary
 
 See STINGER_DOWNLOAD_ARCHITECTURE.md and BENCHMARKS. The official source is a
