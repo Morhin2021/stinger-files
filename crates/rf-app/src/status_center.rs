@@ -992,6 +992,16 @@ pub fn transfer_ex(cx: &mut App, kind: Transfer, sources: Vec<std::path::PathBuf
     transfer_inner(cx, kind, sources, dest, record, None);
 }
 
+// SF-024-D / #1632: a merging move removes emptied source folders. Replay is
+// grouped by those original parents. Only replay may recreate a missing local
+// parent, not an ordinary paste to a folder that vanished in the meantime.
+fn prepare_move_replay(dest: &Path) -> std::io::Result<()> {
+    if !dest.is_absolute() || is_shell_name(dest) || rf_win::localized::is_network(dest) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dest)
+}
+
 #[allow(clippy::type_complexity)]
 fn transfer_inner(
     cx: &mut App,
@@ -1074,6 +1084,9 @@ fn transfer_inner(
         noted.note(kind, &sources, &dest);
         t.set_verify(verify);
         t.limit.store(limit, Ordering::Relaxed);
+        if !record && kind == Transfer::Move && !sources.is_empty() && !t.cancel.load(Ordering::Relaxed) {
+            prepare_move_replay(&dest)?;
+        }
         // our engine (conflicts asked in one list); Windows' engine when it is turned off
         // (a phone's folder or an FTP server on either side: only Windows' engine reaches them)
         let r = if fast && !is_shell_name(&dest) && !sources.iter().any(|s| is_shell_name(s)) {
@@ -2058,6 +2071,39 @@ fn fmt_duration_with(secs: f32, (sec, min, hour): (&str, &str, &str)) -> String 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn replay_restores_a_parent_removed_by_a_merging_move() {
+        use super::{Arc, AtomicBool, Tracker, Transfer, prepare_move_replay};
+        use std::fs;
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!("sf024-replay-{}-{nonce}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        let src = base.join("source").join("資料");
+        let target = base.join("target");
+        let merged = target.join("資料");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&merged).unwrap();
+        fs::write(src.join("item"), b"move me").unwrap();
+        fs::write(merged.join("existing"), b"keep me").unwrap();
+        let tracker = || Arc::new(Tracker::new(Box::new(|_, _, _| {}), Arc::new(AtomicBool::new(false))));
+        let forward = tracker();
+        assert!(rf_win::fastcopy::transfer(Transfer::Move, std::slice::from_ref(&src), &target, forward.clone()).unwrap());
+        assert!(!src.exists());
+        let pairs = forward.results.lock().unwrap().clone();
+        assert_eq!(pairs.len(), 1);
+        let (original, moved) = &pairs[0];
+        assert_eq!(original, &src.join("item"));
+        assert_eq!(moved, &merged.join("item"));
+        let parent = original.parent().unwrap();
+        prepare_move_replay(parent).unwrap();
+        assert!(rf_win::fastcopy::transfer(Transfer::Move, std::slice::from_ref(moved), parent, tracker()).unwrap());
+        assert_eq!(fs::read(src.join("item")).unwrap(), b"move me");
+        assert_eq!(fs::read(merged.join("existing")).unwrap(), b"keep me");
+        assert!(!moved.exists());
+        assert!(prepare_move_replay(&src.join("item/child")).is_err());
+        fs::remove_dir_all(base).unwrap();
+    }
+
     /// Issue 296: several items' card lists their names under the pointer, not only the first and a count.
     #[test]
     fn a_cards_tooltip_names_every_item() {

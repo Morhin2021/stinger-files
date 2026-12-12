@@ -54,3 +54,8 @@ cross-file conflicts, already implemented work, security and performance review.
   behavior and concurrent path changes require separate validation.
 * **Distribution**: reject official updater activation (SF-003/004). Defer
   macOS, experimental shell/Dock and converters until justified independently.
+* **SF-024-D / integrity / adapted**: `669eaca5` in `rf-win/src/fastcopy.rs`
+  overlaps fork conflict handling. Do not apply a blanket create at every transfer:
+  use the replay marker from `undo.rs` in `status_center.rs` on the worker, apply
+  only to local moves, surface errors. Does not reconstruct renamed conflict names
+  or address live path substitution. Test actual merge pairs and replay.

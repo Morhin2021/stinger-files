@@ -201,3 +201,10 @@ Source found and pinned, HTTP-only loopback verification with cached dependencie
 in BENCHMARKS. STINGER_DOWNLOAD_ARCHITECTURE.md records protocol, license gates
 and SD-002–004 proposals. Full dependency resolution blocked offline; no install
 or repository dependency change. No Stinger downloader binary yet.
+
+## SF-024-D — local merge replay
+
+Adapted #1632; tested an actual local move, its undo pair and reverse move.
+Existing destination item preserved. No live UI or cross-volume run. Two extra
+test failures on first independent run passed both isolated and on full repeat;
+see BENCHMARKS, do not claim these resolved.

@@ -267,3 +267,14 @@ Unchanged `src` and `tests`; `local-deps.log`: 11 unit + 10 loopback HTTP
 tests passed, including ranges, single stream, lost connections, changed file,
 restart, cancellation, checksum, internet marking and occupied names. This is
 not verification of the released binary or a Stinger Download build.
+
+## SF-024-D — 2026-12-12
+
+Tester three-crate run `%TEMP%\opencode\sf024d-20261212-140023\test.log`:
+merge replay passed. Four baseline failures plus `speeds_are_in_the_apps_own_sizes`
+(`44,0 МБ/sn` vs ASCII MB assertion) and `torn_and_corrupt_tails_are_dropped`
+(`!in_use` immediately after close). Both passed isolated in
+`sf024d-rerun-140157\isolated.log` and in fresh full three-crate repeat
+`sf024d-confirm-140209\confirm.log` (same temp parent). Repeat: app 1333, core
+481, win 2485 passed, 54 ignored; exit 101 with four baseline failures. No
+test relaxed. Intermittent failures remain unresolved; no clean upstream reproduction.

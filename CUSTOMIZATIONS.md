@@ -667,6 +667,14 @@ members themselves; refuse rather than silently redirect. Files still use
 exclusive opens. `extraction_rejects_existing_linked_directories` covers a
 Windows junction inside isolated ZIP and TAR fixtures. Not a live-swap defense.
 
+## SF-024-D — Undo a merging move
+
+`crates/rf-app/src/status_center.rs` adapts 669eaca5 (#1632) at the worker
+dispatch boundary. Undo/redo may need to recreate the local parent emptied
+by the merge. Do not silently recreate missing destinations for ordinary
+pastes or network transfers. `replay_restores_a_parent_removed_by_a_merging_move`
+checks actual fastcopy pairs, content, untouched target file and a blocked parent.
+
 ## SF-023 / SD-001 — HyperDownload boundary
 
 See STINGER_DOWNLOAD_ARCHITECTURE.md and BENCHMARKS. The official source is a
