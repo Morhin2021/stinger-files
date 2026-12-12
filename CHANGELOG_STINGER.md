@@ -245,4 +245,5 @@ on top.
   fail instead of overwriting a late destination or an occupied split volume.
 - SF-024-C: internal extraction stops on existing symbolic links or junctions
   inside the destination instead of writing through them.
-
+- SD-001: documented the HyperDownload integration and tested the upstream
+  HTTP engine separately. No installer or native messaging changes.

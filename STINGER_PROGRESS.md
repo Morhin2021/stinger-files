@@ -195,3 +195,9 @@ not race-proof against simultaneous directory changes. No mass upstream merge.
 SF-024 A/B/C are separate local units, not completion of all SF-024. Next:
 remaining high-risk transfer/undo review and SF-025 recursive archive planning.
 
+## SD-001 — independent source investigation
+
+Source found and pinned, HTTP-only loopback verification with cached dependencies
+in BENCHMARKS. STINGER_DOWNLOAD_ARCHITECTURE.md records protocol, license gates
+and SD-002–004 proposals. Full dependency resolution blocked offline; no install
+or repository dependency change. No Stinger downloader binary yet.

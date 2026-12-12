@@ -667,3 +667,8 @@ members themselves; refuse rather than silently redirect. Files still use
 exclusive opens. `extraction_rejects_existing_linked_directories` covers a
 Windows junction inside isolated ZIP and TAR fixtures. Not a live-swap defense.
 
+## SF-023 / SD-001 — HyperDownload boundary
+
+See STINGER_DOWNLOAD_ARCHITECTURE.md and BENCHMARKS. The official source is a
+separate Rust workspace; client and catalog updates do not replace the engine.
+Isolated HTTP tests only. No added dependency or browser registration.

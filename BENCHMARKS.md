@@ -254,3 +254,16 @@ app 1332, archive 75, core 481 and win 2485 passed; only rf-win failed (SF-020
 four). Log `%TEMP%\opencode\sf024c-verify-20261212-134945\test.log`. No forced
 changes to system settings, no external archive engine validation.
 
+## SD-001 — upstream HTTP engine only
+
+`%TEMP%\opencode\sd001-engine-135440`: extracted HyperDownload v0.2.1.
+Offline locked workspace resolution blocked by missing axum; standalone
+unseeded resolution rejected yanked serde_derive; original lock needed missing
+bytes 1.12.2. A standalone manifest with upstream engine dependencies and a
+copy of Stinger's lock as seed resolved offline (ureq 3.5.1, serde 1.0.229,
+sha2 0.10.9). Local resolved lock SHA-256
+`eb9cf253b3045334cf60e29b2b1459d3b345dd5094a03272af4013cd3a6f4c67`.
+Unchanged `src` and `tests`; `local-deps.log`: 11 unit + 10 loopback HTTP
+tests passed, including ranges, single stream, lost connections, changed file,
+restart, cancellation, checksum, internet marking and occupied names. This is
+not verification of the released binary or a Stinger Download build.
