@@ -627,3 +627,9 @@ still resize. STA dispatch remains session-bound (rf-win ctxmenu.rs and sta.rs).
 Tests: `preview_is_bounded_and_never_carries_a_shell_command` and
 `fresh_pinned_rows_keep_the_popup_only_at_the_same_height`; see BENCHMARKS.
 
+## SF-022 — Memory investigation, open
+
+`scripts/sf022_sample.py` samples only a newly launched isolated debug instance.
+See BENCHMARKS for 0 and 100000 TXT cases. No forced eviction or product tuning:
+the reported 16.4 GB was not reproduced.
+

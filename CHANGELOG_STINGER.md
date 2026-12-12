@@ -237,4 +237,5 @@ on top.
 - SF-020: recovered the interrupted menu work and recorded a pre-change test baseline.
 - SF-021: pinned shell commands now come only from the current menu. Repeated
   openings can reserve disabled preview rows until the shell responds.
+- SF-022: added a local Windows memory sampling fixture, not a runtime change.
 

@@ -154,3 +154,14 @@ mixed, background, Unicode, network, missing extensions, changing selections or
 two-window behavior. Text Utils Pack and WinRAR still require manual acceptance.
 SF-022 next: isolated process measurements; do not touch running user instances.
 
+## SF-022 — initial observations, still open
+
+See BENCHMARKS SF-022. Isolated 100k-file open peaked at 126709760 bytes private
+commit, not 16.4 GB. No demonstrated cause. Existing controls: `image_cache.rs`
+thumbnail LRU and deferred GPUI drop_image, `fluent_menu.rs` 256 icon entries,
+`foldersize.rs` default 20000, `ctxmenu.rs` four sessions per STA, `sta.rs` six
+shell threads. These limits alone do not prove bounded total memory. Next probes:
+repeat navigation/preview and cancellation in one process, profile queued work,
+GPU eviction, clipboard and helper PIDs. No mouse/keyboard automation authorized.
+Continue independent upstream audit against pinned SHAs, not a moving main.
+

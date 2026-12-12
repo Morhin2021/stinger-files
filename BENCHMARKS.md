@@ -201,3 +201,25 @@ app 1332 passed (including both new tests), core 481, win 2485. Across library
 summaries 4298 passed, 54 ignored, same four failures as SF-020, exit 101.
 No live extension timing or visual measurement.
 
+## SF-022 — isolated cold opens, not a before/after optimization
+
+`cargo build --offline --locked -p rf-app --bin rustyfiles` (e0590f5d, debug).
+SHA-256 `4c8f5259eb619416daac25a422f1d37795bd30b63c8874f00184c63038277768`.
+`python scripts/sf022_sample.py 0 --seconds 20` and `python scripts/sf022_sample.py 100000 --seconds 30`.
+Windows, RTX 4080 SUPER, fresh config each time. Python 3.14, installed psutil 7.2.2
+and pywin32. One visible window, zero-length TXT, one sample per ~1 s. Windows
+PrivateUsage and PagefileUsage coincided; do not sum them. Bytes, final sample:
+
+|Files|Samples|WS / peak|Private / commit / peak commit|GPU dedicated / shared|Threads / handles / GDI / USER|
+|---:|---:|---|---|---|---|
+|0|19|103530496 / 107683840|79536128 / 79536128 / 83943424|42033152 / 258048|52 / 728 / 55 / 34|
+|100000|29|124211200 / 142823424|104292352 / 104292352 / 126709760|46166016 / 258048|52 / 814 / 55 / 37|
+
+Both exited normally (0) after WM_CLOSE. Last five private-byte samples identical
+within each run. `%TEMP%\opencode\sf022-cujf9oek` and `sf022-gugwo5gt`: build
+hash, samples.csv, manifest, config, retained fixtures. Folder history confirms the
+100k directory, not the number of items rendered. No thumbnail churn, navigation,
+transfers, DirectLook (multi-instance suppresses it), long soak or leak conclusion.
+PowerShell script policy was not changed; initial Python probe failed on PyHANDLE
+context management and closed its child normally; results above use explicit Close.
+
