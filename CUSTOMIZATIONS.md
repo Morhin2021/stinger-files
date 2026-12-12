@@ -687,6 +687,12 @@ no system registration, installer, migration or identity changes applied.
 from measurements. Cross-checked the fork and upstream catalogs. No components
 removed or activated.
 
+## SF-028 — isolated Windows transfer validation
+
+`crates/rf-win/examples/sf028_integrity.rs` checks all 356000 paths on a local
+HDROP object and hashes 10000 synthetic source/copy pairs around real copy and
+delete operations. See BENCHMARKS and VALIDATION. No product behavior change.
+
 ## SF-023 / SD-001 — HyperDownload boundary
 
 See STINGER_DOWNLOAD_ARCHITECTURE.md and BENCHMARKS. The official source is a

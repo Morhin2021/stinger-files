@@ -278,3 +278,22 @@ merge replay passed. Four baseline failures plus `speeds_are_in_the_apps_own_siz
 `sf024d-confirm-140209\confirm.log` (same temp parent). Repeat: app 1333, core
 481, win 2485 passed, 54 ignored; exit 101 with four baseline failures. No
 test relaxed. Intermittent failures remain unresolved; no clean upstream reproduction.
+
+## SF-028 — 2026-12-12 synthetic Windows debug example
+
+`crates/rf-win/examples/sf028_integrity.rs`. 356000 synthetic Unicode paths,
+in-process HDROP only. 10000 real 32-byte files, fresh unique directory, SHA-256
+manifest. Only verified copies were passed to `fastdelete::delete_without_shell`.
+All sources rechecked afterward. Neither system clipboard nor Explorer touched.
+
+|Run under `%TEMP%\opencode`|HDROP build / through decode|Copy|Delete|Exit|
+|---|---|---|---|---|
+|sf028-integrity-20261212-140814|1.366 / 2.001 s|1.802 s|0.668 s|0|
+|sf028-peak-kx8_9bx9|1.207 / 1.772 s|1.887 s|0.646 s|0|
+
+First manifest SHA-256 `A103E43471AE21D56AF7B591214B911711C24DEB6487A51F9704566228E536A6`.
+The post-exit process counters were unavailable, so a second run sampled the
+live example (`memory.csv`, 260 samples). OS peak WS 341131264 bytes, peak
+commit 344080384 bytes, last sampled private 9494528 bytes. These are **not**
+the GPUI process. CIDA is skipped above 4096 by `clipboard.rs:69,102`.
+Retained synthetic fixtures and logs; no broad deletion.

@@ -250,3 +250,4 @@ on top.
 - SF-024-D: replaying a local move recreates the source folder removed by a merge.
 - SF-026: documented the side-by-side identity and profile migration plan.
 - SF-027: listed optional Windows features, dependencies and measurement needs.
+- SF-028: added a synthetic HDROP and SHA-256 transfer integrity check.

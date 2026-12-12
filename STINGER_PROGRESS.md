@@ -219,3 +219,15 @@ and rollback requirements. No profile, association or tray behavior changed.
 
 FEATURE_INVENTORY.md records defaults, module owners and open measurements.
 HyperTask is an upstream add-on, not bundled here. No large feature removal.
+
+## SF-028 — partial validation checkpoint, not a release
+
+`sf028_integrity` reviewed and run twice successfully; see VALIDATION.md for
+the current evidence, debug binary hash and open gates. Workspace through
+SF-024-C plus 3-crate repeat after SF-024-D. Do not add these counts together.
+All commits local. No tag, version bump, install or push. Do not infer completion
+from historical checkboxes. Next priorities remain data integrity (other transfer,
+network and IPC changes), sustained SF-022 profiling and SF-025 recursive planning.
+Current split uses top-level selection count in status_center.rs, assigns
+remainder to last archive, and ignores the actual published name in compress_many.
+SD-002/003 not implemented; SD-004 provider design only. SF-029 not built.
