@@ -144,3 +144,13 @@ Recovery inventory (see CUSTOMIZATIONS for history; historical claims are not fr
 Baseline and four failures: BENCHMARKS SF-020. Next: SF-021; SF-022 RAM cause unknown.
 SF-023–029 and SD-001–004 pending. Old push instruction below superseded by local-only request.
 
+## SF-021 — 2026-12-12 code checkpoint
+
+Replaces the interrupted plan above. Architect traced popup churn to root generation
+and geometry. Reviewer identified UI hashing cost and missing layout tests: bounded
+input, cleared hover animation and added a swap test. Tester log and failures in
+BENCHMARKS. One cache slot, no COM offsets; no live validation of TXT/archive,
+mixed, background, Unicode, network, missing extensions, changing selections or
+two-window behavior. Text Utils Pack and WinRAR still require manual acceptance.
+SF-022 next: isolated process measurements; do not touch running user instances.
+

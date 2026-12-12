@@ -219,6 +219,7 @@ pub struct MenuView {
     root: Rc<Vec<Item>>,
     /// Bumped by `set_root` (the root popup must be rebuilt).
     root_gen: u64,
+    pinned_block: Option<std::ops::Range<usize>>,
     pos: Point<Pixels>,
     /// `open[d]` = index of the open submenu row in level `d`.
     open: Vec<usize>,
@@ -295,31 +296,31 @@ fn host(cx: &App) -> Option<HostState> {
 
 /// Opens `menu` at `pos` (window coordinates), replacing any open menu.
 pub fn show(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
-    show_ex(menu, pos, None, false, false, None, window, cx)
+    show_ex(menu, pos, None, false, false, None, vec![], window, cx)
 }
 
 /// Opens a file-list context menu with Explorer-style icons when its theme is enabled.
 pub fn show_context(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
     let explorer_context = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
-    show_ex(menu, pos, None, explorer_context, false, None, window, cx)
+    show_ex(menu, pos, None, explorer_context, false, None, vec![], window, cx)
 }
 
 /// [`show_context`] with the lazy submenu `hold` held back from the start (see [`MenuView::hold_back`]): taken out before the menu's
 /// window is made, so the window does not open with the row's height and then shrink (issue 368).
-pub fn show_context_holding(menu: Menu, pos: Point<Pixels>, hold: &'static str, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
+pub fn show_file_context(menu: Menu, pos: Point<Pixels>, hold: Option<&'static str>, preview: Vec<Item>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
     let explorer_context = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
-    show_ex(menu, pos, None, explorer_context, false, Some(hold), window, cx)
+    show_ex(menu, pos, None, explorer_context, false, hold, preview, window, cx)
 }
 
 /// Opens a file-list context menu with the original app icons.
 pub fn show_context_original_icons(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
     let explorer_context = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
-    show_ex(menu, pos, None, explorer_context, true, None, window, cx)
+    show_ex(menu, pos, None, explorer_context, true, None, vec![], window, cx)
 }
 
 /// Desktop menus match the Dock's glass in Automatic mode, even when their own window has no glass.
 pub fn show_on_glass(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
-    show_ex(menu, pos, Some(crate::settings::glass_available()), false, false, None, window, cx)
+    show_ex(menu, pos, Some(crate::settings::glass_available()), false, false, None, vec![], window, cx)
 }
 
 fn show_ex(
@@ -329,6 +330,7 @@ fn show_ex(
     explorer_context: bool,
     original_icons: bool,
     hold: Option<&'static str>,
+    preview: Vec<Item>,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<MenuView> {
@@ -344,6 +346,7 @@ fn show_ex(
         quick: menu.quick,
         root: Rc::new(menu.items),
         root_gen: 0,
+        pinned_block: None,
         pos,
         open: Vec::new(),
         hl: None,
@@ -365,6 +368,15 @@ fn show_ex(
     }
     if !cx.global::<crate::settings::Settings>().menu_side_buttons {
         view.update(cx, |m, _| m.root = Rc::new(expand_sides((*m.root).clone())));
+    }
+    // Locate the placeholder only after holding rows and expanding side buttons.
+    if !preview.is_empty() {
+        view.update(cx, |m, _| {
+            if let Some(i) = m.root.iter().position(|it| matches!(it, Item::Sub { items: Sub::Pending { key: "pinned", .. }, .. })) {
+                m.pinned_block = Some(i..i + preview.len());
+                Rc::make_mut(&mut m.root).splice(i..=i, preview);
+            }
+        });
     }
 
     // Acrylic popups (Windows 11); RF_INWINDOW_MENU=1 or a failure falls back to drawing the
@@ -924,6 +936,20 @@ pub(crate) fn without_stray_separators(items: Vec<Item>) -> Vec<Item> {
     out
 }
 
+// A pinned row is always a single action or submenu, never a separator.
+fn swap_pinned(root: &mut Rc<Vec<Item>>, block: std::ops::Range<usize>, rows: &[Item],
+               generation: &mut u64, open: &mut Vec<usize>, hl: &mut Option<(usize, usize)>) {
+    let changed = block.len() != rows.len();
+    let items = Rc::make_mut(root);
+    items.splice(block, rows.iter().cloned());
+    if changed {
+        *items = without_stray_separators(std::mem::take(items));
+        *generation += 1;
+        open.clear();
+        *hl = None;
+    }
+}
+
 fn level_height(items: &[Item], quick: bool, m: &Metrics) -> f32 {
     m.pad_y * 2. + if quick { quick_h() } else { 0. } + items.iter().map(|i| i.height(m)).sum::<f32>()
 }
@@ -931,6 +957,7 @@ fn level_height(items: &[Item], quick: bool, m: &Metrics) -> f32 {
 impl MenuView {
     /// Replaces the top-level items (a drop-down whose content arrives late).
     pub fn set_root(&mut self, items: Vec<Item>, cx: &mut Context<Self>) {
+        self.pinned_block = None;
         self.root = Rc::new(items);
         self.root_gen += 1;
         self.open.clear();
@@ -939,9 +966,30 @@ impl MenuView {
         cx.notify();
     }
 
+    pub fn resolve_pinned(&mut self, answer: Pending, cx: &mut Context<Self>) {
+        let Some(block) = self.pinned_block.take() else {
+            self.set_pending("pinned", answer, cx);
+            self.inline_pending("pinned", cx);
+            return;
+        };
+        let rows = match answer {
+            Pending::Ready(rows) => rows,
+            Pending::Failed => Rc::new(Vec::new()),
+        };
+        // Same geometry: keep the popup and its open neighbours. If the shell changed
+        // shape, discard stale highlight and hover indices rather than retargeting a click.
+        swap_pinned(&mut self.root, block, &rows, &mut self.root_gen, &mut self.open, &mut self.hl);
+        self.hover_gen += 1;
+        self.glides.borrow_mut().clear();
+        cx.notify();
+    }
+
     /// Replaces the lazy submenu `key` in the top level by its (loaded) items.
     pub fn inline_pending(&mut self, key: &'static str, cx: &mut Context<Self>) {
         let Some(Pending::Ready(items)) = self.pending.get(key) else { return };
+        if !self.root.iter().any(|it| matches!(it, Item::Sub { items: Sub::Pending { key: k, .. }, .. } if *k == key)) {
+            return;
+        }
         let items = items.clone();
         let mut root: Vec<Item> = Vec::with_capacity(self.root.len() + items.len());
         for it in self.root.iter() {
@@ -1814,6 +1862,20 @@ fn mnemonic_match(items: &[Item], current_hl: Option<usize>, ch: char) -> Mnemon
 #[cfg(test)]
 mod tests {
     use super::{AfterClose, Capsule, Item, MenuIcon, MnemonicMatch, after_close, capsule_target, level_height, mnemonic_candidates, mnemonic_match, should_reactivate_menu_owner, without_stray_separators};
+
+    #[test]
+    fn fresh_pinned_rows_keep_the_popup_only_at_the_same_height() {
+        let row = || Item::action("A", MenuIcon::None, |_, _| {});
+        let mut root = std::rc::Rc::new(vec![row().enabled(false), Item::Separator, row()]);
+        let (mut generation, mut open, mut hl) = (7, vec![2], Some((0, 2)));
+        super::swap_pinned(&mut root, 0..1, &[row()], &mut generation, &mut open, &mut hl);
+        assert!(matches!(root[0], Item::Action { enabled: true, .. }));
+        assert_eq!((generation, open.as_slice(), hl), (7, &[2][..], Some((0, 2))));
+        super::swap_pinned(&mut root, 0..1, &[], &mut generation, &mut open, &mut hl);
+        assert_eq!(root.len(), 1);
+        assert_eq!(generation, 8);
+        assert!(open.is_empty() && hl.is_none());
+    }
 
     #[test]
     fn after_close_restores_refreshes_or_dismisses() {

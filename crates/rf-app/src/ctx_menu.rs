@@ -169,11 +169,15 @@ impl FolderView {
         // opened with its height and then shrank.
         let more_key = more_kind(background, &items);
         let inline_more = !cx.global::<crate::settings::Settings>().menu.shell_submenu;
-        let menu_view = if !inline_more && more_was_empty(&more_key) {
-            fluent_menu::show_context_holding(menu, window.mouse_position(), "more", window, cx)
-        } else {
-            fluent_menu::show_context(menu, window.mouse_position(), window, cx)
-        };
+        let hold = (!inline_more && more_was_empty(&more_key)).then_some("more");
+        let sig = has_pinned_exts(cx).then(|| crate::shell_exts::pinned_signature(
+            &dir, &items, &cx.global::<crate::settings::Settings>().menu.shell_exts,
+        )).flatten();
+        let preview = sig.and_then(crate::shell_exts::pinned_meta).unwrap_or_default().into_iter().map(|row| {
+            let icon = row.icon.as_ref().map(|i| fluent_menu::shell_menu_icon(i, cx)).unwrap_or(MenuIcon::None);
+            Item::action(row.label, icon, |_, _| {}).enabled(false)
+        }).collect();
+        let menu_view = fluent_menu::show_file_context(menu, window.mouse_position(), hold, preview, window, cx);
 
         // Shell items in the background: QueryContextMenu can take a second with slow extensions.
         let target = if background { ShellTarget::Background(dir.clone()) } else { ShellTarget::Items(items.clone()) };
@@ -208,10 +212,13 @@ impl FolderView {
                             open_with_later = shell.remove(ix).deferred;
                         }
                         let ours: Vec<String> = if send_to { targets.iter().map(|(t, _)| t.name.clone()).collect() } else { Vec::new() };
-                        split_shell_items(&me, session, shell, background, &ours, cx)
+                        split_shell_items(&me, session, shell, background, &ours, sig, cx)
                     }
                     Err(e) => {
                         log::warn!("shell menu: {e}");
+                        if let Some(sig) = sig {
+                            crate::shell_exts::store_pinned_meta(&[], sig);
+                        }
                         (Pending::Failed, Pending::Failed, Pending::Failed, Pending::Failed)
                     }
                 };
@@ -223,10 +230,9 @@ impl FolderView {
                 let inline = !cx.global::<crate::settings::Settings>().menu.shell_submenu;
                 if let Some(m) = menu_weak.upgrade() {
                     m.update(cx, |m, cx| {
+                        // Replace before any other pending row can move the preview.
+                        m.resolve_pinned(pinned, cx);
                         m.set_pending("more", more, cx);
-                        // SF-006: the pinned extensions join the menu's own level (the row goes if none came).
-                        m.set_pending("pinned", pinned, cx);
-                        m.inline_pending("pinned", cx);
                         if let Some(open_with) = open_with {
                             m.set_pending("openwith", open_with, cx);
                         }
@@ -1065,7 +1071,7 @@ impl FolderView {
                 cx.spawn(async move |_, cx| {
                     let Some(Some((session, shell))) = shell_answer(cx, SHELL_WAIT, rx).await else { return };
                     let _ = cx.update(|cx| {
-                        if let (_, _, Pending::Ready(items), _) = split_shell_items(&me, session, shell, true, &[], cx) {
+                        if let (_, _, Pending::Ready(items), _) = split_shell_items(&me, session, shell, true, &[], None, cx) {
                             if let Some(m) = weak.upgrade() {
                                 m.update(cx, |m, cx| m.set_root((*items).clone(), cx));
                             }
@@ -2045,7 +2051,7 @@ mod send_to_tests {
     }
 }
 
-fn split_shell_items(me: &Me, session: u64, shell: Vec<ShellItem>, background: bool, send_to_names: &[String], cx: &mut App) -> (Pending, Pending, Pending, Pending) {
+fn split_shell_items(me: &Me, session: u64, shell: Vec<ShellItem>, background: bool, send_to_names: &[String], sig: Option<u64>, cx: &mut App) -> (Pending, Pending, Pending, Pending) {
     let is_hidden = |it: &ShellItem| !it.verb.is_empty() && HIDDEN_VERBS.contains(&it.verb.to_ascii_lowercase().as_str());
     let has_child_verb = |it: &ShellItem, verb: &str| it.children.iter().any(|c| c.verb.eq_ignore_ascii_case(verb));
 
@@ -2074,24 +2080,13 @@ fn split_shell_items(me: &Me, session: u64, shell: Vec<ShellItem>, background: b
     let more_src = crate::shell_exts::apply(more_src, &more_prefs);
     // SF-006: the pinned rows go to the menu's own top level (see `pinned_exts_row`); the rest stays under
     // "Show more options". Each pinned row keeps its children and icon.
-    // SF-019: use cached pinned items to avoid flickering when labels change.
-    let (pinned_src, more_src) = {
-        let cached = crate::shell_exts::get_cached_pinned(&more_prefs);
-        match cached {
-            Some(cached) => {
-                // Use cached items for pinned extensions
-                let (pinned, _rest) = crate::shell_exts::pinned_and_rest(cached, &more_prefs);
-                (pinned, more_src)
-            }
-            None => {
-                // No cached items, query the shell for pinned extensions
-                let (pinned, rest) = crate::shell_exts::pinned_and_rest(more_src, &more_prefs);
-                // Cache the pinned items for next time
-                crate::shell_exts::update_pinned_cache(pinned.clone());
-                (pinned, rest)
-            }
-        }
-    };
+    // SF-019: the split always uses this session's own items — their `id` is only valid while this
+    // COM session lives. The cache remembers only how the pinned rows looked (label, icon), so the
+    // next menu can draw them before the shell answers; see `shell_exts::store_pinned_meta`.
+    let (pinned_src, more_src) = crate::shell_exts::pinned_and_rest(more_src, &more_prefs);
+    if let Some(sig) = sig {
+        crate::shell_exts::store_pinned_meta(&pinned_src, sig);
+    }
     let pinned = Pending::Ready(Rc::new(to_items(me, session, &tidy(pinned_src), cx)));
     let more = to_items(me, session, &tidy(more_src), cx);
 
@@ -2164,25 +2159,7 @@ pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTar
                     let keep: Vec<ShellItem> = shell.into_iter().filter(|it| !is_hidden(it)).collect();
                     let keep_prefs = crate::shell_exts::current(cx, &keep);
                     let keep = crate::shell_exts::apply(keep, &keep_prefs);
-                    // SF-019: use cached pinned items for the "more" submenu
-                    let (pinned_src, more_src) = {
-                        let cached = crate::shell_exts::get_cached_pinned(&keep_prefs);
-                        match cached {
-                            Some(cached) => {
-                                // Use cached items for pinned extensions
-                                let (pinned, rest) = crate::shell_exts::pinned_and_rest(cached, &keep_prefs);
-                                (pinned, keep)
-                            }
-                            None => {
-                                // No cached items, query the shell for pinned extensions
-                                let (pinned, rest) = crate::shell_exts::pinned_and_rest(keep, &keep_prefs);
-                                // Cache the pinned items for next time
-                                crate::shell_exts::update_pinned_cache(pinned.clone());
-                                (pinned, rest)
-                            }
-                        }
-                    };
-                    Pending::Ready(Rc::new(to_items(&me, session, &tidy(more_src), cx)))
+                    Pending::Ready(Rc::new(to_items(&me, session, &tidy(keep), cx)))
                 }
                 Err(e) => {
                     log::warn!("shell menu: {e}");

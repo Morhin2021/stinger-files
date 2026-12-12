@@ -194,3 +194,10 @@ App 1330 passed/14 ignored, core 481/0, win 2485/40 plus 4 failures:
 `look::pdf::tests::renders_a_page`, `netprobe::tests::a_server_nobody_answers_is_told_within_the_limit`.
 Log: `%TEMP%\opencode\sf020-20261212-125235\baseline.log`. Not a runtime memory baseline.
 
+## SF-021 — 2026-12-12
+
+Independent isolated rerun with `--no-fail-fast`, `%TEMP%\opencode\sf021-test.log`:
+app 1332 passed (including both new tests), core 481, win 2485. Across library
+summaries 4298 passed, 54 ignored, same four failures as SF-020, exit 101.
+No live extension timing or visual measurement.
+

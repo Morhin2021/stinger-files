@@ -6,20 +6,70 @@
 //! buttons (the position in the preference list is the order). Keys are stable across languages:
 //! the shell's verb when it has one, else a normalized label.
 //!
-//! SF-019: cache the shell items for pinned extensions to avoid flickering when labels change.
+//! SF-019: the pinned extensions' rows are drawn before the shell answers, so the menu opens at its
+//! expected height. Only a fresh shell answer can supply commands.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 use gpui_kit::*;
-use rf_win::ctxmenu::ShellItem;
+use rf_win::ctxmenu::{ShellIcon, ShellItem};
 
 use crate::settings::{Settings, ShellExtPref};
 
-/// SF-019: cache the shell items for pinned extensions to avoid flickering when labels change.
-/// The cache is thread-local because the shell items are obtained on the shell STA thread.
-thread_local! {
-    static PINNED_CACHE: RefCell<Option<(Vec<ShellItem>, u64)>> = const { RefCell::new(None) };
+/// SF-019: what one pinned extension's row is drawn from — and nothing that belongs to one COM
+/// session. [`rf_win::ctxmenu::invoke`] reads an `id` as an offset into the session that handed it
+/// out, so a cached `id` clicked in a new session would run somebody else's command: the real rows
+/// always come from the shell's own answer, this is only what the row looks like until then.
+#[derive(Clone)]
+pub struct PinnedMeta {
+    pub label: String,
+    pub icon: Option<ShellIcon>,
+}
+
+// One presentation only. Hash paths rather than retaining a potentially huge selection.
+static PINNED_META: Mutex<Option<(u64, Vec<PinnedMeta>)>> = Mutex::new(None);
+
+pub fn pinned_signature(dir: &std::path::Path, items: &[std::path::PathBuf], prefs: &[ShellExtPref]) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    // The menu opens on the UI thread. Prefer a cold menu to sampling a selection
+    // (two different selections may have identical prefixes) or hashing 356k paths.
+    if items.len() > 512 || prefs.len() > 1024 {
+        return None;
+    }
+    let mut budget = 256 * 1024usize;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    budget = budget.checked_sub(dir.as_os_str().len())?;
+    dir.as_os_str().hash(&mut h);
+    items.len().hash(&mut h);
+    for path in items {
+        budget = budget.checked_sub(path.as_os_str().len())?;
+        path.as_os_str().hash(&mut h);
+    }
+    for p in prefs {
+        budget = budget.checked_sub(p.key.len())?.checked_sub(p.label.len())?.checked_sub(p.group.len())?;
+        (&p.key, &p.label, p.hidden, p.pinned, &p.group).hash(&mut h);
+    }
+    Some(h.finish())
+}
+
+// Only after pinned_and_rest: grouped verbs have no key of their own. Never cache
+// a partial layout. Bound retained label + BGRA bytes separately from row count.
+pub fn store_pinned_meta(items: &[ShellItem], sig: u64) {
+    let mut budget = 512 * 1024usize;
+    let meta = (!items.is_empty() && items.len() <= 32).then(|| {
+        items.iter().map(|it| {
+            budget = budget.checked_sub(it.label.len())?.checked_sub(it.icon.as_ref().map_or(0, |i| i.bgra.len()))?;
+            Some(PinnedMeta { label: it.label.clone(), icon: it.icon.clone() })
+        }).collect::<Option<Vec<_>>>()
+    }).flatten();
+    *PINNED_META.lock().unwrap_or_else(|e| e.into_inner()) = meta.map(|rows| (sig, rows));
+}
+
+pub fn pinned_meta(sig: u64) -> Option<Vec<PinnedMeta>> {
+    let cache = PINNED_META.lock().unwrap_or_else(|e| e.into_inner());
+    let (saved, rows) = cache.as_ref()?;
+    (*saved == sig).then(|| rows.clone())
 }
 
 /// The key an extension keeps in the settings: its lowercase verb, or `label:<normalized label>`
@@ -216,35 +266,7 @@ pub fn apply(items: Vec<ShellItem>, prefs: &[ShellExtPref]) -> Vec<ShellItem> {
     out
 }
 
-/// SF-019: get the cached pinned shell items, or query the shell if the cache is empty or stale.
-/// The cache is updated by `update_pinned_cache` after a menu is built.
-pub fn get_cached_pinned(prefs: &[ShellExtPref]) -> Option<Vec<ShellItem>> {
-    PINNED_CACHE.with(|cache| {
-        let cached = cache.borrow();
-        let (items, serial) = cached.as_ref().map(|(i, s)| (i.clone(), *s)).unwrap_or((Vec::new(), 0));
-        let pinned_keys: std::collections::HashSet<&str> = prefs.iter().filter(|p| p.pinned).map(|p| p.key.as_str()).collect();
-        let has_pinned = !pinned_keys.is_empty();
 
-        // Use cached items only if:
-        // 1. The cache exists
-        // 2. The cache is not stale (serial matches current)
-        // 3. The cache contains pinned items (so we're not showing a stale empty cache)
-        if serial > 0 && has_pinned && items.iter().any(is_an_entry) {
-            return Some(items);
-        }
-        None
-    })
-}
-
-/// SF-019: update the pinned shell items cache with the latest items from the shell.
-/// Call this after a menu is built to refresh the cache.
-pub fn update_pinned_cache(items: Vec<ShellItem>) {
-    PINNED_CACHE.with(|cache| {
-        let mut c = cache.borrow_mut();
-        let new_serial = c.as_ref().map(|(_, s)| s + 1).unwrap_or(1);
-        *c = Some((items, new_serial));
-    });
-}
 
 /// Splits an arranged list (the output of [`apply`]) into the rows the user pinned and the rest.
 /// The pinned ones are shown at the context menu's own top level, not under "Show more options";
@@ -366,6 +388,37 @@ mod tests {
 
     fn labels(items: &[ShellItem]) -> Vec<String> {
         items.iter().map(|i| if i.separator { "---".to_string() } else { i.label.clone() }).collect()
+    }
+
+    #[test]
+    fn preview_is_bounded_and_never_carries_a_shell_command() {
+        use super::{PinnedMeta, pinned_meta, pinned_signature, store_pinned_meta};
+        let mut p = prefs(&[("a", false, true, "")]);
+        let dir = std::path::Path::new(r"C:\資料");
+        let paths = [dir.join("a.txt")];
+        let sig = pinned_signature(dir, &paths, &p).unwrap();
+        assert_ne!(Some(sig), pinned_signature(dir, &[], &p));
+        assert_ne!(Some(sig), pinned_signature(dir, &[dir.join("b.txt")], &p));
+        assert!(pinned_signature(dir, &vec![dir.join("a.txt"); 513], &p).is_none());
+        p[0].group = "Tools".into();
+        assert_ne!(Some(sig), pinned_signature(dir, &paths, &p));
+        let mut row = item("A", "a");
+        row.id = 42;
+        row.deferred = Some(3);
+        store_pinned_meta(&[row.clone()], sig);
+        let PinnedMeta { label, icon } = pinned_meta(sig).unwrap().pop().unwrap();
+        assert_eq!(label, "A");
+        assert!(icon.is_none());
+        assert!(pinned_meta(sig.wrapping_add(1)).is_none());
+        store_pinned_meta(&vec![row.clone(); 33], sig);
+        assert!(pinned_meta(sig).is_none());
+        row.icon = Some(rf_win::ctxmenu::ShellIcon { width: 512, height: 512, bgra: vec![0; 1024 * 1024], monochrome: false });
+        store_pinned_meta(&[row], sig);
+        assert!(pinned_meta(sig).is_none());
+        store_pinned_meta(&[item("B", "b")], sig);
+        assert_eq!(pinned_meta(sig).unwrap()[0].label, "B");
+        store_pinned_meta(&[], sig);
+        assert!(pinned_meta(sig).is_none());
     }
 
     #[test]

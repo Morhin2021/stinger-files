@@ -614,3 +614,16 @@ process-wide journal dir).
 Interrupted SF-019 work preserved on backup/sf020-20261212 without switching branches.
 See STINGER_PROGRESS.md for the inventory and BENCHMARKS.md for the failing baseline.
 
+## SF-021 — Pinned command lifetime (supersedes SF-019; GUI acceptance pending)
+
+SF-019 could reuse command offsets across IContextMenu instances and duplicate pinned
+commands in More. `crates/rf-app/src/ctx_menu.rs` now partitions fresh rows once;
+`shell_exts.rs` retains only labels and icon pixels for one selection/preferences
+signature (32 rows, 512 KiB payload). Over 512 paths, 1024 preferences or 256 KiB
+signature input, skip preview. Alternating windows can evict each other's previews.
+`fluent_menu.rs` replaces disabled previews before other pending changes, keeping
+the popup generation when row count matches. Cold, empty and changed layouts may
+still resize. STA dispatch remains session-bound (rf-win ctxmenu.rs and sta.rs).
+Tests: `preview_is_bounded_and_never_carries_a_shell_command` and
+`fresh_pinned_rows_keep_the_popup_only_at_the_same_height`; see BENCHMARKS.
+
