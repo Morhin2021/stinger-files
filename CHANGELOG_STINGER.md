@@ -248,3 +248,4 @@ on top.
 - SD-001: documented the HyperDownload integration and tested the upstream
   HTTP engine separately. No installer or native messaging changes.
 - SF-024-D: replaying a local move recreates the source folder removed by a merge.
+- SF-026: documented the side-by-side identity and profile migration plan.

@@ -208,3 +208,9 @@ Adapted #1632; tested an actual local move, its undo pair and reverse move.
 Existing destination item preserved. No live UI or cross-volume run. Two extra
 test failures on first independent run passed both isolated and on full repeat;
 see BENCHMARKS, do not claim these resolved.
+
+## SF-026 — migration design only
+
+Debug binary built from 3c36e8d6. PE product branding already present but binary
+and shared directory names remain legacy. STINGER_MIGRATION.md records rollout
+and rollback requirements. No profile, association or tray behavior changed.

@@ -675,6 +675,12 @@ by the merge. Do not silently recreate missing destinations for ordinary
 pastes or network transfers. `replay_restores_a_parent_removed_by_a_merging_move`
 checks actual fastcopy pairs, content, untouched target file and a blocked parent.
 
+## SF-026 — profile and identity migration plan
+
+`STINGER_MIGRATION.md` records observed PE fields, shared legacy paths, tray
+presence coupling and the copy-only migration contract. Debug PE inspected;
+no system registration, installer, migration or identity changes applied.
+
 ## SF-023 / SD-001 — HyperDownload boundary
 
 See STINGER_DOWNLOAD_ARCHITECTURE.md and BENCHMARKS. The official source is a
