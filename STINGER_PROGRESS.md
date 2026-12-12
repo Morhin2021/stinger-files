@@ -187,3 +187,11 @@ a part. macOS exclusive rename not built here. Next: review 07a82817 extraction
 link checks across internal and external engines before SF-025. SF-021 live menu,
 SF-022 growth reproduction, SF-023 semantic review and remaining SF/SD stages open.
 
+## SF-024-C — pre-existing link checks
+
+ZIP regression reproduced; ZIP and TAR junction tests pass after adaptation.
+Workspace result in BENCHMARKS. Existing internal extraction paths check ancestors;
+not race-proof against simultaneous directory changes. No mass upstream merge.
+SF-024 A/B/C are separate local units, not completion of all SF-024. Next:
+remaining high-risk transfer/undo review and SF-025 recursive archive planning.
+

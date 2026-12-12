@@ -193,7 +193,7 @@ impl rarchive::Sink for DiskSink<'_> {
             self.sh.stats.lock().unwrap().skipped += 1;
             return Ok(false);
         }
-        let wanted = self.sh.dest.join(&rel);
+        let wanted = crate::extraction_target(self.sh.dest, &rel, e.is_dir).map_err(|e| self.fail(e))?;
         if e.is_dir {
             std::fs::create_dir_all(&wanted)
                 .map_err(|x| self.fail(anyhow::Error::new(x).context(format!("Klasör oluşturulamadı: {}", wanted.display()))))?;

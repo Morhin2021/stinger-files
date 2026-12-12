@@ -1495,6 +1495,7 @@ pub const EN: &[(&str, &str)] = &[
     ("yazıcı durdu", "the writer stopped"),
     ("Yazma hatası", "Write error"),
     ("Güvensiz arşiv girdisi (geçersiz ad)", "Unsafe archive entry (invalid name)"),
+    ("Güvensiz arşiv girdisi (bağlantı)", "Unsafe archive entry (linked folder)"),
     ("Güvensiz arşiv girdisi (mutlak yol)", "Unsafe archive entry (absolute path)"),
     ("Güvensiz arşiv girdisi (yol geçişi)", "Unsafe archive entry (path traversal)"),
     ("ISO dosyası açılamadı", "Couldn't open the ISO file"),

@@ -243,4 +243,6 @@ on top.
   the same byte limit as large files.
 - SF-024-B: ZIP, 7z and TAR creation preserve existing temporary files and
   fail instead of overwriting a late destination or an occupied split volume.
+- SF-024-C: internal extraction stops on existing symbolic links or junctions
+  inside the destination instead of writing through them.
 

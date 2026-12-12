@@ -48,8 +48,9 @@ cross-file conflicts, already implemented work, security and performance review.
   publication does not replace existing output. See BENCHMARKS. External RAR,
   active path substitution and concurrent replacement during intentional edits
   are outside this change. JSONL remains the frozen pre-integration index.
-* **Extraction / defer pending review**: `07a82817` (`lib.rs`, `own.rs`,
-  `i18n_en.rs`) adds link checks. Review all engines, parent reparse points,
-  concurrent path changes, destination conflicts and translation dependencies.
+* **SF-024-C / extraction / adapted**: `07a82817` (`lib.rs`, `own.rs`,
+  `i18n_en.rs`). Refuse pre-existing linked directories rather than remapping
+  member names. The user-chosen root is trusted. External engines, WSL reparse
+  behavior and concurrent path changes require separate validation.
 * **Distribution**: reject official updater activation (SF-003/004). Defer
   macOS, experimental shell/Dock and converters until justified independently.

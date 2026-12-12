@@ -801,6 +801,34 @@ fn map_7z(e: sevenz_rust2::Error) -> anyhow::Error {
 
 // ---------------------------------------------------------------- extract
 
+/// SF-024-C: sanitizing the member name cannot detect a junction already inside
+/// the chosen destination. Check each existing directory below that root. The
+/// file leaf is opened exclusively; a directory member needs its leaf checked too.
+fn extraction_target(dest: &Path, rel: &Path, directory: bool) -> Result<PathBuf> {
+    let mut target = dest.to_path_buf();
+    let mut parts = rel.components().peekable();
+    while let Some(part) = parts.next() {
+        let std::path::Component::Normal(name) = part else {
+            bail!("Güvensiz arşiv girdisi (yol geçişi): {}", rel.display());
+        };
+        target.push(name);
+        if directory || parts.peek().is_some() {
+            match fs::symlink_metadata(&target) {
+                // Name-surrogate reparse points (including junctions), not all
+                // reparse points: an ordinary cloud folder can have one too.
+                Ok(m) if m.file_type().is_symlink() => {
+                    bail!("Güvensiz arşiv girdisi (bağlantı): {}", rel.display());
+                }
+                Ok(m) if !m.is_dir() => bail!("Klasör açılamadı: {}", target.display()),
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("Klasör açılamadı: {}", target.display())),
+            }
+        }
+    }
+    Ok(target)
+}
+
 struct Extractor<'a> {
     dest: &'a Path,
     progress: &'a mut dyn FnMut(Progress),
@@ -867,7 +895,7 @@ impl<'a> Extractor<'a> {
         if !self.only.wants(rel) {
             return Ok(());
         }
-        let target = self.dest.join(rel);
+        let target = extraction_target(self.dest, rel, true)?;
         fs::create_dir_all(&target).with_context(|| format!("Klasör oluşturulamadı: {}", target.display()))?;
         self.stats.dirs += 1;
         self.emit(display, false);
@@ -881,7 +909,7 @@ impl<'a> Extractor<'a> {
             io::copy(r, &mut io::sink()).with_context(|| format!("Arşiv girdisi okunamadı: {display}"))?;
             return Ok(());
         }
-        let wanted = self.dest.join(rel);
+        let wanted = extraction_target(self.dest, rel, false)?;
         if let Some(parent) = wanted.parent() {
             fs::create_dir_all(parent).with_context(|| format!("Klasör oluşturulamadı: {}", parent.display()))?;
         }
@@ -1209,7 +1237,7 @@ fn extract_tar(
                     }
                     ex.written_all += bytes;
                     ex.emit(&name, false);
-                    pw.submit(dest.join(&rel), data, mt)?;
+                    pw.submit(extraction_target(dest, &rel, false)?, data, mt)?;
                 } else {
                     ex.file(&rel, &name, &mut e, mt)?;
                 }
@@ -2124,6 +2152,58 @@ mod tests {
         extract_with(&arch, &free, &Options::default(), &mut |_| {}, &|| false).unwrap();
         assert_eq!(fs::metadata(free.join("big.bin")).unwrap().len(), 4 << 20);
         let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn extraction_rejects_existing_linked_directories() {
+        let out = tmp("linked-directory");
+        let dest = out.join("dest");
+        let other = out.join("other");
+        fs::create_dir_all(dest.join("nested")).unwrap();
+        fs::create_dir(&other).unwrap();
+        let link = dest.join("nested/sub");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd.exe")
+                .args(["/D", "/C", "mklink", "/J", "dest\\nested\\sub", "other"])
+                .current_dir(&out).output().unwrap().status;
+            assert!(status.success());
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        assert_eq!(fs::canonicalize(&link).unwrap(), fs::canonicalize(&other).unwrap());
+        assert!(extraction_target(&dest, Path::new("nested/sub"), true).is_err());
+        assert!(extraction_target(&dest, Path::new("nested"), true).is_ok());
+        let directories = out.join("directories.tar");
+        let mut dirs = tar::Builder::new(File::create_new(&directories).unwrap());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_size(0);
+        header.set_mode(0o755);
+        dirs.append_data(&mut header, "nested/sub/", io::empty()).unwrap();
+        drop(dirs.into_inner().unwrap());
+        let zip = out.join("sample.zip");
+        let mut zw = zip::ZipWriter::new(File::create_new(&zip).unwrap());
+        zw.start_file("nested/sub/a.txt", zip::write::SimpleFileOptions::default()).unwrap();
+        zw.write_all(b"test").unwrap();
+        drop(zw.finish().unwrap());
+        let tar = out.join("sample.tar");
+        let mut tb = tar::Builder::new(File::create_new(&tar).unwrap());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(4);
+        h.set_mode(0o644);
+        tb.append_data(&mut h, "nested/sub/b.txt", &b"test"[..]).unwrap();
+        drop(tb.into_inner().unwrap());
+        for arch in [zip, tar, directories] {
+            let result = extract(&arch, &dest, &mut |_| {}, &|| false);
+            assert_eq!(fs::read_dir(&other).unwrap().count(), 0, "linked folder changed: {arch:?}");
+            assert!(result.is_err(), "{arch:?}");
+        }
+        #[cfg(windows)]
+        fs::remove_dir(&link).unwrap();
+        #[cfg(unix)]
+        fs::remove_file(&link).unwrap();
+        fs::remove_dir_all(out).unwrap();
     }
 
     #[test]

@@ -244,3 +244,13 @@ Logs `%TEMP%\opencode\sf024b-133218\`. Same isolated four-crate command as A:
 failures, exit 101 (`%TEMP%\opencode\sf024b-20261212-134420\test.log`).
 Windows only. No external RAR, macOS or network filesystem validation.
 
+## SF-024-C — 2026-12-12
+
+Before fix, one ZIP member reached the isolated junction target. After fix it
+remained empty for ZIP, pooled TAR and a TAR directory entry (focused logs
+`%TEMP%\opencode\sf024c-134703`). Tester ran B's command plus `--workspace`.
+Unfiltered summaries: 5157 passed, 4 failed, 60 ignored, exit 101. Of those,
+app 1332, archive 75, core 481 and win 2485 passed; only rf-win failed (SF-020
+four). Log `%TEMP%\opencode\sf024c-verify-20261212-134945\test.log`. No forced
+changes to system settings, no external archive engine validation.
+

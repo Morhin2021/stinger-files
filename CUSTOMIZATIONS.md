@@ -658,3 +658,12 @@ refuse occupied edit parts, create volumes exclusively, publish new archives
 without replacement. Edits still deliberately replace the original on success.
 Five `archive_creation_*` tests; see BENCHMARKS for Windows results and limits.
 
+## SF-024-C — Refuse pre-existing linked directories during extraction
+
+Adapted 07a82817 in `crates/rf-archive/src/{lib,own}.rs` and
+`crates/rf-app/src/i18n_en.rs`. Sanitized names alone cannot detect an existing
+junction below the destination. Check directory components, including directory
+members themselves; refuse rather than silently redirect. Files still use
+exclusive opens. `extraction_rejects_existing_linked_directories` covers a
+Windows junction inside isolated ZIP and TAR fixtures. Not a live-swap defense.
+
