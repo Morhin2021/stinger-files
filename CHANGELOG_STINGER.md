@@ -232,3 +232,7 @@ on top.
 
 ### Notes
 - The executable, AppUserModelID, settings folder and wordmark stay as upstream's on purpose (see SF-002).
+## Local development — unreleased
+
+- SF-020: recovered the interrupted menu work and recorded a pre-change test baseline.
+

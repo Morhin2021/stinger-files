@@ -1,0 +1,146 @@
+# SF-019 — технический план (рабочий документ, не для коммита в upstream)
+
+Задача: убрать мерцание (пересоздание popup-окна) и смещение строк контекстного меню в момент,
+когда асинхронно приходят закреплённые расширения оболочки (Text Utils Pack).
+
+## Первопричина (подтверждена по коду)
+
+1. `MenuView::root_gen` входит в `LevelKey` **каждого** уровня (`fluent_menu.rs:266-270`);
+   `sync_popups` строит `wanted` с `root_gen: m.root_gen` (620-624) и считает `keep` как длину
+   префикса равных ключей через `take_while` (640). Любой инкремент `root_gen` ⇒ `keep = 0` ⇒
+   все popup-окна уничтожаются (`remove_window` в `cx.defer`, 655-660) и открываются заново
+   (644-649). Это и есть видимое мерцание.
+2. Инкременты: `inline_pending` → 958; `set_pending` → 984 (held-back join) и 996 (пустой ответ →
+   удаление строки).
+3. Усиление: плейсхолдер — одна строка (`sub_items` 1012 `placeholder("Yükleniyor…")`) → N реальных
+   строк, значит `bounds` уровня 0 тоже меняются (рост высоты) ⇒ окно всё равно пересоздаётся,
+   и строки под блоком сдвигаются вниз.
+
+Вывод: **нужны обе правки** — (a) меню должно открываться сразу в финальной высоте (кэш метаданных),
+(b) замена должна идти без инкремента `root_gen` при равных `bounds`.
+
+## Контракт кэша
+
+Только то, из чего рисуется строка: `key`, `label`, `icon: Option<Arc<ShellIcon>>`, `has_children`.
+`ShellItem` целиком кэшировать нельзя: `id` и `deferred` валидны только внутри своей COM-сессии
+(`rf_win::ctxmenu::invoke` считает offset от `id − 1` в новой сессии ⇒ чужая команда). Реальные
+строки всегда из свежего ответа shell; кэш — только для вида.
+
+Инвалидация — по сигнатуре набора закреплённых ключей (sorted из `ShellExtPref`), что автоматически
+учитывает `note_in_app` / `pin_winrar_once` (SF-014). Кэш — `std::sync::Mutex`, не `thread_local`:
+все обращения на UI-потоке внутри `cx.update`.
+
+## Locator (решение)
+
+Не скан по меткам (коллизии с Turkish-метками app-строк) и не поле в `Menu` (конструкторов ~20).
+Вместо этого `MenuView` получает поле `pinned_block: Option<(usize, usize)>` (начальный индекс,
+число строк), задаваемое **до первого `sync_popups`** — по образцу существующего хука `hold` в
+`show_ex` (363-365). Приватный `show_ex` получает параметр; публичные обёртки передают `None`.
+
+Замена: `MenuView::swap_pinned(items, cx)` — splice реальных строк на диапазон `pinned_block`,
+**без** `root_gen += 1`; `open` корректируется на дельту (если индекс после блока), `glides`
+очищаются, `cx.notify()`. При N == N `bounds` равны ⇒ `keep` не нулевой ⇒ окно живёт, только
+перерисовка. При N != N (кэш устарел) `bounds` расходятся ⇒ окно перестраивается — корректно и редко.
+
+## Правки по файлам
+
+1. `crates/rf-app/src/shell_exts.rs`
+   - удалить мёртвые `PINNED_METADATA` (25-27), `PinnedMetadata` (32-38), сломанные
+     `get_cached_pinned` (236-252) и `update_pinned_cache` (256-262) — они не компилируются (E0425);
+   - добавить `PinnedMeta`, `PINNED_META: Mutex<Option<(Vec<PinnedMeta>, Vec<String>)>>`,
+     `pinned_signature`, `store_pinned_meta`, `pinned_meta`; импорт `std::sync::Mutex`;
+   - исправить doc-комментарии 9-11 и 21-24 (сейчас warn: unused doc comment).
+2. `crates/rf-app/src/fluent_menu.rs`
+   - поле `pinned_block` в `MenuView` + инициализация в `show_ex` + параметр `show_ex`;
+   - `swap_pinned` (in-place, без `root_gen`);
+   - ранний return в `inline_pending` (943) при отсутствии строки-плейсхолдера `Sub::Pending { key }` —
+     сейчас он безусловно инкрементит `root_gen`, очищает `open`/`glides` даже когда менять нечего.
+3. `crates/rf-app/src/ctx_menu.rs`
+   - убрать lossy cache-hit ветки в `split_shell_items` (2078-2094: берёт `(pinned, _rest)`,
+     оставляет нерасщеплённый `more_src` ⇒ дубли) и `load_shell_more` (2168-2184: возвращает
+     `(pinned, keep)` с нерасщеплённым `keep`; на miss `pinned_src` вычисляется и отбрасывается ⇒
+     строки исчезают);
+   - `pinned_meta_rows(cx)` — строки из кэша, `enabled(false)` (нельзя кликать: нет сессии),
+     иконка через `fluent_menu::shell_menu_icon`, иначе `icon(L::Puzzle)`;
+   - в `items_menu` (753-756) и `background_menu` (857-860): при тёплом кэше вставлять N строк и
+     передавать блок в `show_ex`; иначе как сейчас (`pinned_exts_row()` + placeholder);
+   - в async-блоке (224-241) — `swap_pinned` вместо `set_pending`/`inline_pending`.
+
+## Не трогать
+
+SF-003/SF-004 (updater off), SF-006 (hide/pin/order/group + замер `the_arrangement_costs_microseconds_per_menu`,
+`shell_exts.rs:526-544`), SF-013 (STA-пул, `SHELL_WAIT` 6 s, `session_bind`), SF-014 (WinRAR),
+пути десктопных меню (`shell/desktop/menus.rs:136, 239, 266-271`).
+
+## Проверки
+
+- `cargo check -p rf-app --message-format=short` — должно быть 0 ошибок (сейчас 2×E0425).
+- `cargo test -p rf-app -p rf-win -p rf-core`; юнит-тесты: `pinned_meta` инвалидируется по сигнатуре,
+  `store_pinned_meta` не кэширует `id`/`deferred`, `swap_pinned` не меняет `root_gen` при равной
+  структуре и корректирует `open`.
+- Убедиться, что кэш вне `apply` (замер SF-006 не регрессит).
+- Затем: review → tester → `CUSTOMIZATIONS.md` (SF-019 576-593, хвост SF-018 595-611),
+  `CHANGELOG_STINGER.md` (104-109 + осколки 111-113, 115), `BENCHMARKS.md` при замерах,
+  commit + `git push origin stinger/main`.
+
+## Ход работ (чекпоинты)
+
+- [x] Бэкап незакоммиченного: `C:\Users\aefre\AppData\Local\Temp\opencode\sf019-backup-20261210-112549`.
+- [x] `shell_exts.rs`: мёртвый `PINNED_METADATA`/`get_cached_pinned`/`update_pinned_cache` удалены;
+      добавлены `PinnedMeta`, `PINNED_META: Mutex<...>`, `pinned_signature`, `store_pinned_meta`
+      (предикат покрыт групповыми строками SF-014), `pinned_meta`. `PinnedMeta.icon: Option<ShellIcon>`
+      (не `Arc` — `shell_menu_icon` берёт `&ShellIcon`).
+- [x] `ctx_menu.rs`: `split_shell_items` — расщепление всегда из своей сессии + `store_pinned_meta`
+      после сплита; `load_shell_more` возвращён к исходной однострочной версии (без кэша —
+      закоммиченная версия SF-019 там была несогласованной и ломала строки).
+- [x] `cargo check -p rf-app` — exit 0, ошибок нет (E0133 в `rf-win/dnd.rs` — существующие warning'и).
+      Остались warning'и «never used» для `pinned_meta`/полей `PinnedMeta` — уйдут после проводки.
+- [ ] `fluent_menu.rs`: `pinned_block`, параметр `show_ex`, `swap_pinned`, ранний return в
+      `inline_pending`.
+- [ ] `ctx_menu.rs`: `pinned_meta_rows`, проводка в `items_menu`/`background_menu`/async-блок.
+- [ ] Тесты (сигнатура, отсутствие `id`/`deferred` в кэше, `swap_pinned` без `root_gen`).
+- [ ] `cargo test -p rf-app -p rf-win -p rf-core`; review → tester; документация; commit + push.
+
+## Риск / что не проверено
+
+- Холодный кэш (первое меню после запуска) по-прежнему даёт плейсхолдер → одноразовый flicker
+  принимается как допустимый (как и до правки).
+- Реальный двух-оконный прогон с Text Utils Pack не выполнялся без разрешения пользователя.
+## SF-020 — 2026-12-12 recovery (local only)
+
+HEAD and origin/stinger/main e0d97a341058bbcc9cbad65c7af3fbac149f0a0b.
+Backup backup/sf020-20261212 at 0646f7b9112bb8d8797af1a2e2fe72dadde57bfa
+contains both interrupted Rust edits and the original notes below. Separate index, empty snapshot diff.
+No push, rebase, install, UI automation or changes to the installed app allowed.
+GitHub latest: v1.1.3-stinger.2 (fork), v1.2.0 (upstream).
+Merge base 3f13bb8be7c3707d4b20d65c67608128aff89357; v1.1.6 855359a5e21a15e525fe189ee0d593e8ad642e7a;
+v1.2.0 7a0a0c8d7d9bc777e3002e01b3f951e0c5b4a3fe; fetched main 344c7b88852324b95d484491838903f83c272c9f.
+Commit/file counts (-M -C): base to fork 59/187, base to release 658/517, release to main 94/192.
+
+Recovery inventory (see CUSTOMIZATIONS for history; historical claims are not fresh acceptance tests):
+
+| SF | Scope | Evidence this run |
+|---|---|---|
+|001|Independent archives|selection split unit test|
+|002|Fork identity|historical only|
+|003|Updater guard|historical only; must remain enabled|
+|004|Upstream alerts|version comparison tests, not live notifications|
+|005|Conflict manager|no manual check|
+|006|Extension preferences|ordering, hide, pin, group, persistence tests|
+|007|Mass drag|no new drag run|
+|008|Mass clipboard|no new 356k run|
+|009|Resume deduplication|no interruption run|
+|010|External folder opening|no timing run|
+|011|Icons/metadata/installer|not installed|
+|012|Index example|not run separately|
+|013|STA pool|no live hang test|
+|014|WinRAR grouping|synthetic grouping/icon tests passed|
+|015|Independent archive counts|real RAR test ignored by suite|
+|016|Conflict comparison|no live check|
+|017|Ctrl double click|no live check|
+|018|Journal test isolation|historical fix d5424305|
+|019|Pinned cache|interrupted; old completion mark superseded|
+
+Baseline and four failures: BENCHMARKS SF-020. Next: SF-021; SF-022 RAM cause unknown.
+SF-023–029 and SD-001–004 pending. Old push instruction below superseded by local-only request.
+

@@ -185,3 +185,12 @@ any move).
 
 **Tests.** `clipboard_integration` example (manual, runs on scratch temp folders only). All existing
 `clipboard::` and `cid_tests::` unit tests pass.
+## SF-020 — recovered tree, 2026-12-12
+
+Snapshot 0646f7b9, cargo 1.100.1, isolated config and multi-instance.
+`cargo test --locked --offline -p rf-app -p rf-win -p rf-core`: compile 33.01 s, wall 55.39 s, exit 101.
+App 1330 passed/14 ignored, core 481/0, win 2485/40 plus 4 failures:
+`default_fm::tests::enable_disable_in_scratch_key`, `dock::island::tests::a_popup_made_from_a_framed_window_has_no_frame_left`,
+`look::pdf::tests::renders_a_page`, `netprobe::tests::a_server_nobody_answers_is_told_within_the_limit`.
+Log: `%TEMP%\opencode\sf020-20261212-125235\baseline.log`. Not a runtime memory baseline.
+

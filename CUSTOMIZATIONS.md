@@ -609,3 +609,8 @@ too).
 process-wide journal dir).
 
 **Commit.** `Stinger SF-018: the SF-009 test keeps the shared journal dir`
+## SF-020 — Recovery checkpoint
+
+Interrupted SF-019 work preserved on backup/sf020-20261212 without switching branches.
+See STINGER_PROGRESS.md for the inventory and BENCHMARKS.md for the failing baseline.
+
