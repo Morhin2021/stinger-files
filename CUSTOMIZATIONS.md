@@ -633,3 +633,9 @@ Tests: `preview_is_bounded_and_never_carries_a_shell_command` and
 See BENCHMARKS for 0 and 100000 TXT cases. No forced eviction or product tuning:
 the reported 16.4 GB was not reproduced.
 
+## SF-023 — upstream audit checkpoint
+
+`scripts/sf023_index.py` generates the file/hunk inventory without changing refs.
+`UPSTREAM_AUDIT.md` and `UPSTREAM_AUDIT.jsonl`: 899 parsed rows, no missing
+path histories, 579 upstream paths. Manual review remains open.
+

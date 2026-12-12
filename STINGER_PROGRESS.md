@@ -165,3 +165,9 @@ repeat navigation/preview and cancellation in one process, profile queued work,
 GPU eviction, clipboard and helper PIDs. No mouse/keyboard automation authorized.
 Continue independent upstream audit against pinned SHAs, not a moving main.
 
+## SF-023 — comparison saved; semantic review incomplete
+
+See UPSTREAM_AUDIT.md and JSONL. Reproduction script verified against all three
+spans; character patches outside checkout. Next: test SF-024-A TAR budget
+accounting; keep other changes pending rather than merging entire commits.
+
