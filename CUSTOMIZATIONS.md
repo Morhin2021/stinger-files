@@ -639,3 +639,12 @@ the reported 16.4 GB was not reproduced.
 `UPSTREAM_AUDIT.md` and `UPSTREAM_AUDIT.jsonl`: 899 parsed rows, no missing
 path histories, 579 upstream paths. Manual review remains open.
 
+## SF-024-A — Shared TAR extraction budget
+
+`crates/rf-archive/src/lib.rs`: small TAR members bypassed `max_bytes` in the
+writer pool. Adapted da9fddb9: reserve actual pooled bytes in `written_all`
+on the reader thread, after selection. Reject over-budget direct chunks before
+writing. Never add reservations to completion stats. Regression:
+`tar_limit_counts_pooled_and_direct_members_in_either_order` (two pooled, mixed
+both orders, exact cap, one byte over, selection and unlimited).
+

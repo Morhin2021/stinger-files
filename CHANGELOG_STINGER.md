@@ -239,4 +239,6 @@ on top.
   openings can reserve disabled preview rows until the shell responds.
 - SF-022: added a local Windows memory sampling fixture, not a runtime change.
 - SF-023: indexed pinned upstream changes separately from the local fork.
+- SF-024-A: TAR extraction now counts small files written in parallel toward
+  the same byte limit as large files.
 

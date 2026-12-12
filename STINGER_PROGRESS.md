@@ -171,3 +171,10 @@ See UPSTREAM_AUDIT.md and JSONL. Reproduction script verified against all three
 spans; character patches outside checkout. Next: test SF-024-A TAR budget
 accounting; keep other changes pending rather than merging entire commits.
 
+## SF-024-A — TAR budget adapted, regression verified
+
+Before/after and isolated four-crate run: BENCHMARKS. Reviewer confirmed shared
+accounting. The small allocation branch is limited to 4 MiB; sanitize rejects
+unsafe names and returns None for empty normalized paths, not traversal. No
+unrelated worker changes. Next independent unit: SF-024-B no-clobber creation.
+

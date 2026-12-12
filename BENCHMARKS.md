@@ -223,3 +223,13 @@ transfers, DirectLook (multi-instance suppresses it), long soak or leak conclusi
 PowerShell script policy was not changed; initial Python probe failed on PyHANDLE
 context management and closed its child normally; results above use explicit Close.
 
+## SF-024-A — 2026-12-12
+
+Before fix, two pooled TAR members (3 and 5 bytes) extracted successfully under
+a 7-byte cap. After fix, focused regression passed. Logs under
+`%TEMP%\opencode\sf024-131334`. Independent isolated `cargo test --offline
+--locked --no-fail-fast -p rf-archive -p rf-app -p rf-core -p rf-win` after
+adding selective extraction: 69 + 1332 + 481 + 2485 = 4367 library tests passed,
+55 ignored, same 4 SF-020 failures, exit 101. Do not double-count the nested
+one-test subprocess. Log `%TEMP%\opencode\sf024a-verify\cargo-test.log`.
+

@@ -815,7 +815,7 @@ struct Extractor<'a> {
     /// Set when reading from the archive (not writing to disk) failed.
     read_failed: bool,
     only: Only,
-    /// [`Options::max_bytes`], and what the finished members wrote.
+    /// [`Options::max_bytes`], and bytes already written or reserved for pooled writers.
     max: u64,
     written_all: u64,
 }
@@ -920,12 +920,12 @@ impl<'a> Extractor<'a> {
                 if k == 0 {
                     break;
                 }
+                if k as u64 > self.max.saturating_sub(self.written_all).saturating_sub(n) {
+                    return Err(too_big());
+                }
                 w.write_all(&self.buf[..k]).with_context(|| format!("Yazılamadı: {}", target.display()))?;
                 n += k as u64;
                 self.done += k as u64;
-                if self.written_all.saturating_add(n) > self.max {
-                    return Err(too_big());
-                }
                 self.emit(display, false);
             }
             w.flush()?;
@@ -1186,10 +1186,13 @@ fn extract_tar(
                 }
             } else if t.is_file() || t.is_contiguous() {
                 let Some(rel) = sanitize(&name)? else { continue };
-                let size = e.header().size().unwrap_or(u64::MAX);
                 if !ex.only.wants(&rel) {
                     // not selected: the tar reader skips its data
                     continue;
+                }
+                let size = e.size();
+                if size > ex.max.saturating_sub(ex.written_all) {
+                    return Err(too_big());
                 }
                 if size <= parwrite::SMALL {
                     ex.check_cancel()?;
@@ -1198,6 +1201,13 @@ fn extract_tar(
                         ex.read_failed = true;
                         return Err(anyhow::Error::new(err).context(format!("Arşiv girdisi okunamadı: {name}")));
                     }
+                    // SF-024: reserve on the reader thread so both the next pooled
+                    // member and the next direct write see the same remaining budget.
+                    let bytes = data.len() as u64;
+                    if bytes > ex.max.saturating_sub(ex.written_all) {
+                        return Err(too_big());
+                    }
+                    ex.written_all += bytes;
                     ex.emit(&name, false);
                     pw.submit(dest.join(&rel), data, mt)?;
                 } else {
@@ -1998,6 +2008,43 @@ mod tests {
             let _ = fs::remove_dir_all(&out);
             let _ = fs::remove_dir_all(&root);
         }
+    }
+
+    #[test]
+    fn tar_limit_counts_pooled_and_direct_members_in_either_order() {
+        let out = tmp("tar-budget");
+        let large = parwrite::SMALL + 1;
+        for (i, sizes) in [[3, 5], [3, large], [large, 3]].into_iter().enumerate() {
+            let arch = out.join(format!("{i}.tar"));
+            let mut tb = tar::Builder::new(File::create(&arch).unwrap());
+            for (name, size) in ["a.bin", "b.bin"].into_iter().zip(sizes) {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(size);
+                h.set_mode(0o644);
+                tb.append_data(&mut h, name, std::io::Read::take(std::io::repeat(0), size)).unwrap();
+            }
+            tb.finish().unwrap();
+            drop(tb);
+            let total = sizes[0] + sizes[1];
+            let dest = out.join(format!("capped-{i}"));
+            let opts = Options { max_bytes: Some(total - 1), ..Default::default() };
+            let err = extract_with(&arch, &dest, &opts, &mut |_| {}, &|| false).unwrap_err();
+            assert!(format!("{err:#}").contains(&too_big().to_string()), "{sizes:?}: {err:#}");
+            assert!(!dest.join("b.bin").exists(), "no partial last member for {sizes:?}");
+            let selected = out.join(format!("selected-{i}"));
+            let opts = Options { only: vec!["b.bin".into()], max_bytes: Some(sizes[1]), ..Default::default() };
+            let stats = extract_with(&arch, &selected, &opts, &mut |_| {}, &|| false).unwrap();
+            assert_eq!((stats.files, stats.bytes), (1, sizes[1]));
+            assert!(!selected.join("a.bin").exists());
+            for cap in [Some(total), None] {
+                let dest = out.join(format!("ok-{i}-{}", cap.is_some()));
+                let opts = Options { max_bytes: cap, ..Default::default() };
+                let stats = extract_with(&arch, &dest, &opts, &mut |_| {}, &|| false).unwrap();
+                assert_eq!((stats.files, stats.bytes), (2, total));
+                assert_eq!(fs::metadata(dest.join("b.bin")).unwrap().len(), sizes[1]);
+            }
+        }
+        fs::remove_dir_all(out).unwrap();
     }
 
     /// A member that writes more than the extraction may (a private security report: a small archive decoding to gigabytes for the
