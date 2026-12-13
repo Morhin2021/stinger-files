@@ -197,6 +197,9 @@ impl FolderView {
             _ => start_menu_job(target, own, send_to, pkg_items, background),
         };
         let MenuJob { first: rx, later: rx_later } = job;
+        // The first reply can discover and pin extensions. Cache under the resulting
+        // preferences, not the snapshot taken before the shell query.
+        let cache_target = (items.len() <= 512).then_some((dir, items));
         let menu_weak = menu_view.downgrade();
         cx.spawn(async move |_, cx| {
             let (result, own, targets, packaged) = shell_answer(cx, SHELL_WAIT, rx)
@@ -212,7 +215,7 @@ impl FolderView {
                             open_with_later = shell.remove(ix).deferred;
                         }
                         let ours: Vec<String> = if send_to { targets.iter().map(|(t, _)| t.name.clone()).collect() } else { Vec::new() };
-                        split_shell_items(&me, session, shell, background, &ours, sig, cx)
+                        split_shell_items(&me, session, shell, background, &ours, cache_target.as_ref(), cx)
                     }
                     Err(e) => {
                         log::warn!("shell menu: {e}");
@@ -223,6 +226,11 @@ impl FolderView {
                     }
                 };
                 let (open_with, own_later) = if open_with_later.is_some() { (None, own) } else { (Some(with_own_programs(&me, own, open_with)), Vec::new()) };
+                let mut packaged = packaged;
+                if let Pending::Ready(rows) = &pinned {
+                    let titles: Vec<_> = rows.iter().filter_map(item_title).collect();
+                    packaged.retain(|cmd| !titles.iter().any(|title| crate::shell_exts::same_tool(title, &cmd.title)));
+                }
                 let more = with_packaged(packaged, more, cx.global::<crate::settings::Settings>().menu.prefer_classic_commands);
                 if let Pending::Ready(v) = &more {
                     remember_more(more_key.clone(), v.is_empty());
@@ -720,9 +728,6 @@ impl FolderView {
         if mp.tags && !in_archive {
             v.push(Item::sub(t!("Etiketler"), icon(L::Tag), tag_items(me, items, cx)));
         }
-        if mp.select {
-            v.push(Item::sub(t!("Seç"), icon(L::SquareCheck), select_items(me, true, cx)));
-        }
         if full && mp.shelf && !in_archive {
             let shelf_items = items.to_vec();
             v.push(Item::action(t!("Rafa ekle"), icon(L::Inbox), act(me, move |_, _, cx| cx.emit(FolderEvent::AddToShelf(shelf_items.clone())))).hint(crate::keymap_editor::menu_keys("Ctrl+Shift+S", cx)));
@@ -795,9 +800,6 @@ impl FolderView {
         v.push(Item::sub(t!("Gruplandır"), icon(L::ListTree), group_menu));
         if mp.refresh {
             v.push(Item::action(t!("Yenile"), icon(L::RotateCw), act(me, |v, _, cx| v.refresh(cx))).hint(crate::keymap_editor::menu_keys("Ctrl+R", cx)));
-        }
-        if cx.global::<crate::settings::Settings>().menu.select {
-            v.push(Item::sub(t!("Seç"), icon(L::SquareCheck), select_items(me, !self.selected.is_empty(), cx)));
         }
         v.push(Item::Separator);
         // what Ctrl+Z and Ctrl+Y would do, when there is something (issue 55: Explorer's "Undo Delete")
@@ -1232,15 +1234,6 @@ fn new_menu_order(labels: &[&str], text_label: &str) -> Vec<Option<usize>> {
     order
 }
 
-/// "Seç": select all, select none, invert (the same commands as the toolbar's "..." menu); `has_selection` enables "Hiçbirini seçme".
-fn select_items(me: &Me, has_selection: bool, cx: &App) -> Vec<Item> {
-    vec![
-        Item::action(t!("Tümünü seç"), icon(L::SquareCheck), act(me, |v, _, cx| v.select_all_items(cx))).hint(crate::keymap_editor::menu_keys("Ctrl+A", cx)),
-        Item::action(t!("Hiçbirini seçme"), icon(L::Square), act(me, |v, _, cx| v.select_no_items(cx))).enabled(has_selection),
-        Item::action(t!("Seçimi tersine çevir"), icon(L::ArrowLeftRight), act(me, |v, _, cx| v.invert_selected_items(cx))),
-    ]
-}
-
 fn tag_items(me: &Me, items: &[PathBuf], cx: &App) -> Vec<Item> {
     let store = &cx.global::<crate::tags::Tags>().0;
     store
@@ -1548,7 +1541,7 @@ mod limit_tests {
 
 /// Files' "Create archive" dialog: name, format and compression level.
 fn create_archive_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
-    use crate::prompt::{Button, Choice, Kind, Number};
+    use crate::prompt::{ArchiveChoices, ArchiveMode, Button, Choice, Kind, Number};
     use gpui_kit::component::input::InputState;
     let Some((dir, stem)) = archive_stem(&items) else { return };
     let count = items.len();
@@ -1577,6 +1570,7 @@ fn create_archive_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App)
         s
     });
     let size_unit = std::rc::Rc::new(std::cell::Cell::new(1usize));
+    let mode = Rc::new(std::cell::Cell::new(ArchiveMode::Single as usize));
     // (None = RAR, WinRAR's format: offered only when its Rar.exe is installed)
     let mut formats = vec![
         ("ZIP", Some(rf_archive::Format::Zip)),
@@ -1588,31 +1582,37 @@ fn create_archive_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App)
     if crate::archive_view::winrar().is_some() {
         formats.push(("RAR", None));
     }
-    let choices = vec![
-        Choice { label: t!("Biçim").into(), options: formats.iter().map(|(n, _)| SharedString::from(*n)).collect(), selected: format.clone() },
-        Choice {
+    let choices = ArchiveChoices {
+        formats: formats.iter().map(|f| f.1).collect(),
+        format: Choice { label: t!("Biçim").into(), options: formats.iter().map(|(n, _)| SharedString::from(*n)).collect(), selected: format.clone() },
+        compression: Choice {
             label: t!("Sıkıştırma düzeyi").into(),
-            options: vec![t!("Yok").into(), t!("Hızlı").into(), t!("Normal").into(), t!("En yüksek").into()],
+            options: vec![t!("Sıkıştırma yok").into(), t!("Hızlı").into(), t!("Normal").into(), t!("En yüksek").into()],
             selected: level.clone(),
         },
         // ZIP: AES-256; 7z: AES-256 with encrypted names
-        Choice { label: t!("Parola").into(), options: vec![t!("Yok").into(), t!("Parola koy…").into()], selected: protect.clone() },
+        password: Choice { label: t!("Parola").into(), options: vec![t!("Parolasız").into(), t!("Parola koy…").into()], selected: protect.clone() },
+        mode: Choice {
+            label: t!("Arşivleme modu").into(),
+            options: vec![t!("Tek arşiv").into(), t!("Çok parçalı").into(), t!("Sayıya göre").into(), t!("Sınırlara göre").into()],
+            selected: mode.clone(),
+        },
         // (parts as 7-Zip names them: name.zip.001, .002, ...)
-        Choice {
+        volumes: Choice {
             label: t!("Parçalara böl").into(),
-            options: std::iter::once(SharedString::from(t!("Yok"))).chain(SPLIT_SIZES.iter().map(|(n, _)| SharedString::from(*n))).collect(),
+            options: std::iter::once(SharedString::from(t!("Bölme"))).chain(SPLIT_SIZES.iter().map(|(n, _)| SharedString::from(*n))).collect(),
             selected: split.clone(),
         },
-        Choice {
+        dictionary: Choice {
             label: t!("Sözlük boyutu (7z)").into(),
             options: std::iter::once(SharedString::from(t!("Otomatik"))).chain(DICT_SIZES.iter().map(|(n, _)| SharedString::from(*n))).collect(),
             selected: dict.clone(),
         },
         // SF-025: the unit of the "most bytes per archive" number (1 KB = 1024 bytes).
-        Choice { label: t!("Boyut birimi").into(), options: vec!["KB".into(), "MB".into(), "GB".into()], selected: size_unit.clone() },
-    ];
+        unit: Choice { label: t!("Boyut birimi").into(), options: vec!["KB".into(), "MB".into(), "GB".into()], selected: size_unit.clone() },
+    };
     // Stinger: how many independent archives one "Create archive" writes (see status_center::compress_opts_split)
-    let numbers = vec![
+    let numbers = [
         Number { label: t!("Bağımsız arşiv sayısı").into(), input: archives_input.clone(), min: 1, max: count.max(1), presets: vec![1, 2, 4, 10] },
         Number { label: t!("Arşiv başına en çok dosya").into(), input: max_files_input.clone(), min: 0, max: 10_000_000, presets: vec![0, 100, 1000, 10000] },
         Number { label: t!("Arşiv başına en çok boyut").into(), input: max_size_input.clone(), min: 0, max: 1_000_000, presets: vec![0, 100, 700, 1000] },
@@ -1628,22 +1628,33 @@ fn create_archive_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App)
         }
         let lvl = [0, 1, 5, 9][level.get().min(3)];
         let fmt = formats.get(format.get()).and_then(|f| f.1);
-        let volume_size = split.get().checked_sub(1).and_then(|i| SPLIT_SIZES.get(i)).map(|s| s.1);
-        let dict_size = dict.get().checked_sub(1).and_then(|i| DICT_SIZES.get(i)).map(|s| s.1);
+        let mode = ArchiveMode::active(mode.get(), fmt);
+        let volume_size = split.get().checked_sub(1).and_then(|i| SPLIT_SIZES.get(i)).map(|s| s.1)
+            .filter(|_| fmt.is_some() && matches!(mode, ArchiveMode::Volumes | ArchiveMode::Count));
+        let dict_size = dict.get().checked_sub(1).and_then(|i| DICT_SIZES.get(i)).map(|s| s.1)
+            .filter(|_| fmt == Some(rf_archive::Format::SevenZ));
         // SF-015: the typed number is the answer. A value above the selection would make empty archives, and 0 or
         // text is not a number: both keep the dialog open with a message instead of silently changing the request.
-        let archive_count = match archives_input.read(cx).value().trim().parse::<usize>() {
-            Ok(n) if n >= 1 && n <= count.max(1) => n,
-            Ok(n) if n > count.max(1) => {
-                return Err(t!("En fazla {n} arşiv oluşturulabilir").replace("{n}", &count.max(1).to_string()).into());
+        let archive_count = if mode == ArchiveMode::Count {
+            match archives_input.read(cx).value().trim().parse::<usize>() {
+                Ok(n) if n >= 1 && n <= count.max(1) => n,
+                Ok(n) if n > count.max(1) => {
+                    return Err(t!("En fazla {n} arşiv oluşturulabilir").replace("{n}", &count.max(1).to_string()).into());
+                }
+                _ => return Err(t!("Bağımsız arşiv sayısı pozitif bir tam sayı olmalı").into()),
             }
-            _ => return Err(t!("Bağımsız arşiv sayısı pozitif bir tam sayı olmalı").into()),
+        } else {
+            1
         };
-        // SF-025: the limits. A number that is not one keeps the dialog open, like the count above.
-        let limits = match split_limits(&max_files_input.read(cx).value(), &max_size_input.read(cx).value(), size_unit.get()) {
-            Ok(l) => l,
-            Err(LimitError::Files) => return Err(t!("Dosya sınırı 0 ile 10000000 arasında bir tam sayı olmalı").into()),
-            Err(LimitError::Size) => return Err(t!("Boyut sınırı 0 ile 1000000 arasında bir tam sayı olmalı").into()),
+        // Never submit stale values or errors from a hidden mode.
+        let limits = if mode == ArchiveMode::Limits {
+            match split_limits(&max_files_input.read(cx).value(), &max_size_input.read(cx).value(), size_unit.get()) {
+                Ok(l) => l,
+                Err(LimitError::Files) => return Err(t!("Dosya sınırı 0 ile 10000000 arasında bir tam sayı olmalı").into()),
+                Err(LimitError::Size) => return Err(t!("Boyut sınırı 0 ile 1000000 arasında bir tam sayı olmalı").into()),
+            }
+        } else {
+            Default::default()
         };
         if let Some(key) = limits_refusal(limits, volume_size, archive_count, fmt) {
             return Err(crate::i18n::t(key).into());
@@ -1665,10 +1676,7 @@ fn create_archive_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App)
         };
         let dest = dir.join(format!("{name}.{}", fmt.extension()));
         let opts = rf_archive::CompressOptions { password: None, dict_size, volume_size };
-        if protect.get() == 1 {
-            if !fmt.encrypts() {
-                return Err(t!("tar biçimleri parola desteklemez; ZIP ya da 7z seçin").into());
-            }
+        if fmt.encrypts() && protect.get() == 1 {
             // asked after this dialog closes (one dialog at a time)
             let items = items.clone();
             let d = dest.clone();
@@ -1690,9 +1698,9 @@ fn create_archive_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App)
         }
         Ok(())
     });
-    crate::prompt::show_with_numbers(
+    crate::prompt::show_archive(
         t!("Arşiv oluştur"),
-        Some(format!("{} — {} · {}", crate::i18n::items(count), t!("uzantı biçime göre eklenir"), t!("0 = sınırsız"))),
+        Some(format!("{} — {}", crate::i18n::items(count), t!("uzantı biçime göre eklenir"))),
         Some((stem, t!("Arşiv adı").to_string())),
         choices,
         numbers,
@@ -2186,7 +2194,7 @@ mod send_to_tests {
     }
 }
 
-fn split_shell_items(me: &Me, session: u64, shell: Vec<ShellItem>, background: bool, send_to_names: &[String], sig: Option<u64>, cx: &mut App) -> (Pending, Pending, Pending, Pending) {
+fn split_shell_items(me: &Me, session: u64, shell: Vec<ShellItem>, background: bool, send_to_names: &[String], cache_target: Option<&(PathBuf, Vec<PathBuf>)>, cx: &mut App) -> (Pending, Pending, Pending, Pending) {
     let is_hidden = |it: &ShellItem| !it.verb.is_empty() && HIDDEN_VERBS.contains(&it.verb.to_ascii_lowercase().as_str());
     let has_child_verb = |it: &ShellItem, verb: &str| it.children.iter().any(|c| c.verb.eq_ignore_ascii_case(verb));
 
@@ -2212,14 +2220,15 @@ fn split_shell_items(me: &Me, session: u64, shell: Vec<ShellItem>, background: b
         more_src.push(it);
     }
     let more_prefs = crate::shell_exts::current(cx, &more_src);
-    let more_src = crate::shell_exts::apply(more_src, &more_prefs);
+    let mut more_src = crate::shell_exts::apply(more_src, &more_prefs);
+    crate::shell_exts::unique_tools(&mut more_src);
     // SF-006: the pinned rows go to the menu's own top level (see `pinned_exts_row`); the rest stays under
     // "Show more options". Each pinned row keeps its children and icon.
     // SF-019: the split always uses this session's own items — their `id` is only valid while this
     // COM session lives. The cache remembers only how the pinned rows looked (label, icon), so the
     // next menu can draw them before the shell answers; see `shell_exts::store_pinned_meta`.
     let (pinned_src, more_src) = crate::shell_exts::pinned_and_rest(more_src, &more_prefs);
-    if let Some(sig) = sig {
+    if let Some(sig) = cache_target.and_then(|(dir, items)| crate::shell_exts::pinned_signature(dir, items, &more_prefs)) {
         crate::shell_exts::store_pinned_meta(&pinned_src, sig);
     }
     let pinned = Pending::Ready(Rc::new(to_items(me, session, &tidy(pinned_src), cx)));

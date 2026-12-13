@@ -859,3 +859,24 @@ Revalidate this behavior on any zip crate upgrade. Do not remove the former
 reservation name after a successful move: another process can reuse it.
 See `sf025_*` tests (including the manual Release AES case), BENCHMARKS and
 the manual UI checks in STINGER_PROGRESS.
+
+### SF-025-B — compact archive dialog and file menu defaults
+
+The full stack of archive options clipped the footer. `rf-app/src/prompt.rs`
+and `ctx_menu.rs` keep this form in the owner viewport (including glass),
+scroll only the contents and render format-specific rows. Single, volumes,
+count and ZIP limits use only their active inputs. Keep optional volumes in
+legacy count mode. No archive engine change. `i18n.rs`, `i18n_en.rs` and the
+generated `_source.json` and `ru-RU.json` cover Russian labels, validation
+and oversize messages without rewriting the file name.
+
+`ctx_menu.rs`, `settings.rs`, `settings_view.rs`: retire the Select row for
+items and background; keep existing profiles and toolbar/keyboard actions.
+`shell_exts.rs` and `fluent_menu.rs`: one-time defaults for the actual shell
+commands, including WinRAR's verb-less native submenu missed by SF-014.
+Retain manual hiding/unpinning and the session-local commands. Handle a first
+reply without a placeholder, and cache only preview metadata with the updated
+preferences. Tests: `prompt::archive_tests`, `ctx_menu::limit_tests`,
+`archive_tools_keep_session_ids_order_and_user_choices`, `native_winrar_keeps_children_and_hidden_tools_stay_hidden`,
+`archive_tools_live_shell`, existing SF-019 cache and popup tests, Russian
+translation checks. See BENCHMARKS for diagnostics and coverage limits.

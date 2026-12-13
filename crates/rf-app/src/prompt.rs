@@ -48,6 +48,88 @@ pub struct Choice {
     pub selected: Rc<std::cell::Cell<usize>>,
 }
 
+// Archive controls keep their own values when hidden; only the active mode is submitted.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ArchiveMode {
+    Single,
+    Volumes,
+    Count,
+    Limits,
+}
+
+impl ArchiveMode {
+    const ALL: [Self; 4] = [Self::Single, Self::Volumes, Self::Count, Self::Limits];
+
+    fn supports(self, fmt: Option<rf_archive::Format>) -> bool {
+        match self {
+            Self::Volumes => fmt.is_some(),
+            Self::Limits => fmt == Some(rf_archive::Format::Zip),
+            _ => true,
+        }
+    }
+
+    pub fn active(index: usize, fmt: Option<rf_archive::Format>) -> Self {
+        Self::ALL.get(index).copied().filter(|m| m.supports(fmt)).unwrap_or(Self::Single)
+    }
+}
+
+pub struct ArchiveChoices {
+    pub formats: Vec<Option<rf_archive::Format>>,
+    pub format: Choice,
+    pub compression: Choice,
+    pub password: Choice,
+    pub dictionary: Choice,
+    pub mode: Choice,
+    pub volumes: Choice,
+    pub unit: Choice,
+}
+
+enum Rows {
+    Plain(Vec<Choice>),
+    Archive(Box<ArchiveChoices>),
+}
+
+impl ArchiveChoices {
+    fn select(&self, cell: &Rc<Cell<usize>>, index: usize) {
+        let old_mode = self.mode();
+        cell.set(index);
+        let mode = self.mode();
+        self.mode.selected.set(mode as usize);
+        if mode != old_mode {
+            self.volumes.selected.set(usize::from(mode == ArchiveMode::Volumes));
+        }
+    }
+
+    fn format(&self) -> Option<rf_archive::Format> {
+        self.formats[self.format.selected.get()]
+    }
+
+    fn mode(&self) -> ArchiveMode {
+        ArchiveMode::active(self.mode.selected.get(), self.format())
+    }
+
+    fn rows(&self) -> Vec<&Choice> {
+        use rf_archive::Format;
+        let fmt = self.format();
+        let mut rows = vec![&self.format];
+        if fmt != Some(Format::Tar) {
+            rows.push(&self.compression);
+        }
+        if fmt.is_none_or(|f| f.encrypts()) {
+            rows.push(&self.password);
+        }
+        if fmt == Some(Format::SevenZ) {
+            rows.push(&self.dictionary);
+        }
+        rows.push(&self.mode);
+        // Legacy count mode could also split each independent archive into volumes.
+        if fmt.is_some() && matches!(self.mode(), ArchiveMode::Volumes | ArchiveMode::Count) {
+            rows.push(&self.volumes);
+        }
+        rows
+    }
+}
+
 /// A row with a check box (a torrent's files to download): its text, a quieter note at its right (a size) and whether it is ticked.
 pub struct Check {
     pub label: SharedString,
@@ -68,6 +150,7 @@ pub struct Number {
 }
 
 pub struct DialogView {
+    archive_scroll: Option<ScrollHandle>,
     title: SharedString,
     message: Option<SharedString>,
     error: Option<SharedString>,
@@ -75,7 +158,7 @@ pub struct DialogView {
     /// The text box hides what is typed (a password): it has an eye button that shows it, and while shown it can be copied (issue
     /// 204: "A button to see what is being typed when extracting or creating a password protected compressed file").
     masked: bool,
-    choices: Vec<Choice>,
+    choices: Rows,
     checks: Vec<Check>,
     numbers: Vec<Number>,
     buttons: Vec<Button>,
@@ -132,23 +215,23 @@ pub fn show_with(
     window: &mut Window,
     cx: &mut App,
 ) {
-    show_inner(title, message, input, false, choices, Vec::new(), Vec::new(), buttons, None, window, cx)
+    show_inner(title, message, input, false, Rows::Plain(choices), Vec::new(), Vec::new(), buttons, None, window, cx)
 }
 
 /// `show_with` plus whole-number rows (an editable value with − / + buttons and quick chips). The caller owns the
 /// [`InputState`] of each number and reads it in its button handler.
 #[allow(clippy::too_many_arguments)]
-pub fn show_with_numbers(
+pub fn show_archive(
     title: impl Into<SharedString>,
     message: Option<String>,
     input: Option<(String, String)>,
-    choices: Vec<Choice>,
-    numbers: Vec<Number>,
+    choices: ArchiveChoices,
+    numbers: [Number; 3],
     buttons: Vec<Button>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    show_inner(title, message, input, false, choices, Vec::new(), numbers, buttons, None, window, cx)
+    show_inner(title, message, input, false, Rows::Archive(Box::new(choices)), Vec::new(), numbers.into(), buttons, None, window, cx)
 }
 
 /// A plain notice with one button.
@@ -205,13 +288,13 @@ pub fn pick_rich(
             })
         })
         .collect();
-    show_inner(title, Some(message), None, false, Vec::new(), Vec::new(), Vec::new(), buttons, rich, window, cx);
+    show_inner(title, Some(message), None, false, Rows::Plain(Vec::new()), Vec::new(), Vec::new(), buttons, rich, window, cx);
     rx
 }
 
 /// A dialog whose text box hides what is typed (passwords).
 pub fn show_secret(title: impl Into<SharedString>, message: Option<String>, placeholder: String, buttons: Vec<Button>, window: &mut Window, cx: &mut App) {
-    show_inner(title, message, Some((String::new(), placeholder)), true, Vec::new(), Vec::new(), Vec::new(), buttons, None, window, cx)
+    show_inner(title, message, Some((String::new(), placeholder)), true, Rows::Plain(Vec::new()), Vec::new(), Vec::new(), buttons, None, window, cx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -220,7 +303,7 @@ fn show_inner(
     message: Option<String>,
     input: Option<(String, String)>,
     masked: bool,
-    choices: Vec<Choice>,
+    choices: Rows,
     checks: Vec<Check>,
     numbers: Vec<Number>,
     buttons: Vec<Button>,
@@ -233,7 +316,9 @@ fn show_inner(
     // on HyperGlass the dialog is a window of its own on the same glass: a dialog drawn inside the window can
     // only be a plain card over it
     let owner_hwnd = crate::look::window::hwnd_of(window);
-    if crate::settings::glass_available() && crate::glass::shown(owner_hwnd) {
+    // Archive height changes as rows appear. Keep it in the owner's viewport, even
+    // on glass, instead of resizing a separate popup past the work area.
+    if matches!(parts.choices, Rows::Plain(_)) && crate::settings::glass_available() && crate::glass::shown(owner_hwnd) {
         show_windowed(parts, restore, owner_hwnd, window, cx);
         return;
     }
@@ -250,7 +335,7 @@ struct Parts {
     message: Option<String>,
     input: Option<(String, String)>,
     masked: bool,
-    choices: Vec<Choice>,
+    choices: Rows,
     checks: Vec<Check>,
     numbers: Vec<Number>,
     buttons: Vec<Button>,
@@ -348,6 +433,59 @@ fn focus_view(view: &Entity<DialogView>, window: &mut Window, cx: &mut App) {
 const PLAIN_W: f32 = 440.;
 const RICH_W: f32 = 520.;
 
+// GPUI reports logical pixels. Reserve space for the fixed footer and the entrance animation.
+fn archive_bounds(width: f32, height: f32) -> (f32, f32) {
+    ((width - 24.).clamp(1., 560.), (height - 24. - 68.).max(1.))
+}
+
+#[cfg(test)]
+mod archive_tests {
+    use super::{ArchiveChoices, ArchiveMode, Cell, Choice, Rc, archive_bounds};
+    use rf_archive::Format::*;
+
+    #[test]
+    fn archive_footer_stays_inside_small_and_scaled_viewports() {
+        for scale in [1., 1.25, 1.5, 1.75, 2.] {
+            for (w, h) in [(800., 480.), (1280., 720.), (1920., 1080.)] {
+                let (card, body) = archive_bounds(w / scale, h / scale);
+                assert!(card >= 300. && card <= 560. && card * scale <= w);
+                assert!(body > 0. && (body + 68. + 10.) * scale <= h);
+            }
+        }
+    }
+
+    #[test]
+    fn archive_modes_and_formats_only_show_applicable_fields() {
+        let row = || Choice { label: "".into(), options: Vec::new(), selected: Rc::new(Cell::new(0)) };
+        let a = ArchiveChoices {
+            formats: vec![Some(Zip), Some(SevenZ), Some(Tar), Some(TarZst), Some(TarGz), None],
+            format: row(), compression: row(), password: row(), dictionary: row(),
+            mode: row(), volumes: row(), unit: row(),
+        };
+        for (index, fmt) in a.formats.iter().copied().enumerate() {
+            a.select(&a.format.selected, index);
+            for mode in ArchiveMode::ALL {
+                a.select(&a.mode.selected, mode as usize);
+                let shown = |c: &Choice| a.rows().iter().any(|r| std::ptr::eq(*r, c));
+                assert_eq!(shown(&a.dictionary), fmt == Some(SevenZ));
+                assert_eq!(shown(&a.compression), fmt != Some(Tar));
+                assert_eq!(shown(&a.password), matches!(fmt, Some(Zip | SevenZ) | None));
+                assert_eq!(shown(&a.volumes), fmt.is_some() && matches!(mode, ArchiveMode::Count | ArchiveMode::Volumes));
+                assert_eq!(a.mode() == ArchiveMode::Limits, fmt == Some(Zip) && mode == ArchiveMode::Limits);
+                if a.mode() == ArchiveMode::Volumes {
+                    assert_ne!(a.volumes.selected.get(), 0);
+                }
+            }
+        }
+        a.select(&a.format.selected, 0);
+        a.select(&a.mode.selected, ArchiveMode::Limits as usize);
+        a.select(&a.format.selected, 1);
+        assert_eq!(a.mode(), ArchiveMode::Single);
+        a.select(&a.format.selected, 0);
+        assert_eq!(a.mode(), ArchiveMode::Single);
+    }
+}
+
 fn make_view(parts: Parts, owner: Option<AnyWindowHandle>, window: &mut Window, cx: &mut App) -> Entity<DialogView> {
     let Parts { title, message, input, masked, choices, checks, numbers, buttons, rich } = parts;
     cx.new(|cx| {
@@ -386,6 +524,7 @@ fn make_view(parts: Parts, owner: Option<AnyWindowHandle>, window: &mut Window, 
         let keyed = if input.is_some() || !numbers.is_empty() { None } else { main.or(Some(0)) };
         let snap_ix = main.or(if buttons.is_empty() { None } else { Some(0) });
         DialogView {
+            archive_scroll: matches!(choices, Rows::Archive(_)).then(ScrollHandle::new),
             title: title.into(),
             message: message.map(Into::into),
             error: None,
@@ -486,6 +625,9 @@ impl DialogView {
             Ok(()) => close(window, cx),
             Err(e) => {
                 self.error = Some(e.into());
+                if let Some(scroll) = &self.archive_scroll {
+                    scroll.set_offset(point(px(0.), px(0.)));
+                }
                 cx.notify();
             }
         }
@@ -608,42 +750,83 @@ impl Render for DialogView {
                     .on_click(cx.listener(move |this, _, window, cx| this.press(ix, window, cx))),
             );
         }
+        let viewport = window.viewport_size();
+        let (width, body_max) = archive_bounds(viewport.width.into(), viewport.height.into());
+        let archive = match &self.choices {
+            Rows::Archive(a) => Some(a.as_ref()),
+            Rows::Plain(_) => None,
+        };
+        let compact = archive.is_some();
+        let rows = match &self.choices {
+            Rows::Plain(rows) => rows.iter().collect(),
+            Rows::Archive(a) => a.rows(),
+        };
         let mut choice_rows = Vec::new();
-        for (ci, c) in self.choices.iter().enumerate() {
-            let mut seg = h_flex().p(px(2.)).gap(px(2.)).rounded(theme::RADIUS_SM).bg(p.content_bg).border_1().border_color(p.border);
+        let mut unit = None;
+        for (ci, c) in rows.into_iter().chain(archive.map(|a| &a.unit)).enumerate() {
+            let is_mode = archive.is_some_and(|a| std::ptr::eq(c, &a.mode));
+            let is_unit = archive.is_some_and(|a| std::ptr::eq(c, &a.unit));
+            let mut seg = h_flex().p(px(2.)).gap(px(2.)).rounded(theme::RADIUS_SM).bg(p.content_bg).border_1().border_color(p.border)
+                .when(compact, |d| d.flex_wrap().min_w_0());
             let cur = c.selected.get();
             for (oi, o) in c.options.iter().enumerate() {
+                if let Some(a) = archive {
+                    if is_mode && !ArchiveMode::ALL[oi].supports(a.format()) {
+                        continue;
+                    }
+                    if std::ptr::eq(c, &a.volumes) && oi == 0 && a.mode() == ArchiveMode::Volumes {
+                        continue;
+                    }
+                }
                 let on = oi == cur;
                 let cell = c.selected.clone();
                 seg = seg.child(
                     div()
                         .id(SharedString::from(format!("dlg-ch-{ci}-{oi}")))
-                        .flex_1()
-                        .h(px(28.))
+                        .when(!compact, |d| d.flex_1().h(px(28.)))
+                        .when(compact, |d| d.flex_grow(1.).px_2().min_h(px(28.)))
                         .flex()
                         .items_center()
                         .justify_center()
                         .rounded(px(4.))
                         .text_sm()
-                        .when(on, |d| d.bg(p.card_bg).shadow_sm().font_weight(FontWeight::MEDIUM))
+                        .when(on && !compact, |d| d.bg(p.card_bg).shadow_sm().font_weight(FontWeight::MEDIUM))
+                        .when(on && compact, |d| d.bg(p.accent).text_color(p.accent_text).font_weight(FontWeight::MEDIUM))
                         .when(!on, |d| d.text_color(p.text_secondary).hover(|s| s.bg(p.hover)))
                         .child(o.clone())
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cell.set(oi);
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Rows::Archive(a) = &this.choices {
+                                a.select(&cell, oi);
+                                this.error = None;
+                            } else {
+                                cell.set(oi);
+                            }
                             cx.notify();
                         })),
                 );
             }
+            if is_unit {
+                let tip = c.label.clone();
+                unit = Some(seg.id("archive-unit").tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx)));
+                continue;
+            }
+            let inline = compact && width >= 510. && !is_mode;
             choice_rows.push(
                 v_flex()
                     .gap_1()
-                    .child(div().text_xs().text_color(p.text_secondary).child(c.label.clone()))
-                    .child(seg),
+                    .when(compact, |d| d.flex_none())
+                    .when(inline, |d| d.flex_row().items_center())
+                    .when(is_mode, |d| d.border_t_1().border_color(p.divider).pt_2())
+                    .child(div().text_xs().text_color(p.text_secondary).when(inline, |d| d.w(px(114.)).flex_none()).child(c.label.clone()))
+                    .child(seg.when(inline, |d| d.flex_1())),
             );
         }
         // SF-015: whole-number rows — an editable box, − / +, and the quick values as chips.
         let mut number_rows = Vec::new();
         for (ni, n) in self.numbers.iter().enumerate() {
+            if !matches!((archive.map(ArchiveChoices::mode), ni), (Some(ArchiveMode::Count), 0) | (Some(ArchiveMode::Limits), 1 | 2)) {
+                continue;
+            }
             let step = |delta: isize, text: &'static str| {
                 div()
                     .id(SharedString::from(format!("dlg-num-step-{ni}-{delta}")))
@@ -661,7 +844,7 @@ impl Render for DialogView {
                     .child(text)
                     .on_click(cx.listener(move |this, _, window, cx| this.step_number(ni, delta, window, cx)))
             };
-            let mut chips = h_flex().gap_1();
+            let mut chips = h_flex().flex_wrap().gap_1();
             for &v in &n.presets {
                 chips = chips.child(
                     div()
@@ -684,10 +867,12 @@ impl Render for DialogView {
             }
             number_rows.push(
                 v_flex()
+                    .flex_none()
                     .gap_1()
                     .child(div().text_xs().text_color(p.text_secondary).child(n.label.clone()))
                     .child(
                         h_flex()
+                            .flex_wrap()
                             .gap_1()
                             .items_center()
                             .child(
@@ -703,6 +888,7 @@ impl Render for DialogView {
                                     .border_color(p.border)
                                     .child(crate::text_menu::input(&n.input).appearance(false)),
                             )
+                            .children(if ni == 2 { unit.take() } else { None })
                             .child(step(-1, "−"))
                             .child(step(1, "+"))
                             .child(div().flex_1())
@@ -756,7 +942,7 @@ impl Render for DialogView {
             .child(
                 v_flex()
                     .relative()
-                    .w(px(if self.rich.is_some() { RICH_W } else { PLAIN_W }))
+                    .w(px(if compact { width } else if self.rich.is_some() { RICH_W } else { PLAIN_W }))
                     .when(!windowed, |d| d.rounded(theme::RADIUS).bg(p.card_bg).border_1().border_color(p.border).shadow_lg())
                     // a window of its own: the glass is its surface, with the popups' wash over it, and it is as tall as this card
                     .when(windowed, |d| {
@@ -766,10 +952,10 @@ impl Render for DialogView {
                     .overflow_hidden()
                     .text_color(p.text)
                     .children(self.rich.as_ref().map(|r| rich_body(&self.title, self.message.clone(), r, &p)))
-                    .when(self.rich.is_none(), |d| d.child(
-                        v_flex()
-                            .p_6()
-                            .gap_3()
+                    .when(self.rich.is_none(), |d| {
+                        let body = v_flex()
+                            .when(!compact, |d| d.p_6().gap_3())
+                            .when(compact, |d| d.p_4().gap_2().flex_none().w_full())
                             .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()))
                             .children(self.message.clone().map(|m| div().text_sm().text_color(p.text_secondary).child(m)))
                             .children(self.input.as_ref().map(|i| {
@@ -802,10 +988,20 @@ impl Render for DialogView {
                             }))
                             .children(self.error.clone().map(|e| div().text_xs().text_color(p.danger).child(e)))
                             .children(choice_rows)
+                            .when(archive.is_some_and(|a| a.mode() == ArchiveMode::Limits), |d|
+                                d.child(div().text_xs().text_color(p.text_secondary).child(crate::t!("0 = sınırsız"))))
                             .children(number_rows)
-                            .when(!self.checks.is_empty(), |d| d.child(self.check_list(&p, cx))),
-                    ))
-                    .child(div().px_6().py_4().bg(p.hover).border_t_1().border_color(p.divider).child(buttons))
+                            .when(!self.checks.is_empty(), |d| d.child(self.check_list(&p, cx)));
+                        if let Some(scroll) = &self.archive_scroll {
+                            use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+                            d.child(div().relative()
+                                .child(div().id("archive-scroll").max_h(px(body_max)).overflow_y_scroll().track_scroll(scroll).child(body))
+                                .child(Scrollbar::vertical(scroll).id("archive-bar").mode(ScrollbarMode::Always)))
+                        } else {
+                            d.child(body)
+                        }
+                    })
+                    .child(div().px_6().py_4().flex_none().bg(p.hover).border_t_1().border_color(p.divider).child(buttons))
                     .with_animation("dialog-in", Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_out_quint()), move |el, t| {
                         if windowed { el.opacity(t) } else { el.opacity(t).mt(px(10. * (1. - t))) }
                     }),

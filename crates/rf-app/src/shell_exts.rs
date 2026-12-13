@@ -107,6 +107,60 @@ fn is_an_entry(it: &ShellItem) -> bool {
     !it.separator && !it.label.trim().is_empty()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Tool {
+    TextUtils,
+    Sublime,
+    WinRarMenu,
+}
+
+fn tool(label: &str, verb: &str) -> Option<Tool> {
+    [verb, label].into_iter().find_map(|s| match normalize(s).trim_end_matches(['.', '…']) {
+        "text utils pack" | "textutilspack" => Some(Tool::TextUtils),
+        "winrar" => Some(Tool::WinRarMenu),
+        "open with sublime text" | "open with sublime" | "sublime text" | "sublimetext" |
+        "открыть в sublime text" | "открыть с помощью sublime text" => Some(Tool::Sublime),
+        _ => None,
+    })
+}
+
+// Use only the commands Windows returned for this selection. The persisted defaults
+// change position, never invocation, and never undo a later manual unpin or hide.
+fn pin_tools(prefs: &mut Vec<ShellExtPref>, items: &[ShellItem], text: &mut bool, sublime: &mut bool, winrar_menu: &mut bool) -> bool {
+    let mut changed = false;
+    // WinRAR can also supply one native submenu with an empty verb instead of
+    // the individual commands handled by SF-014. Keep its original children.
+    for (kind, done) in [(Tool::TextUtils, text), (Tool::Sublime, sublime), (Tool::WinRarMenu, winrar_menu)] {
+        if *done {
+            continue;
+        }
+        let Some(it) = items.iter().find(|it| is_an_entry(it) && tool(&it.label, &it.verb) == Some(kind)) else { continue };
+        let key = key_of(it);
+        let Some(pref) = prefs.iter_mut().find(|p| p.key == key) else { continue };
+        pref.pinned = true;
+        pref.group.clear();
+        *done = true;
+        changed = true;
+    }
+    if changed {
+        let index = |kind| prefs.iter().position(|p| p.pinned && tool(&p.label, &p.key) == Some(kind));
+        if let (Some(t), Some(s)) = (index(Tool::TextUtils), index(Tool::Sublime)) {
+            let row = prefs.remove(s);
+            prefs.insert(if s < t { t } else { t + 1 }, row);
+        }
+    }
+    changed
+}
+
+pub fn same_tool(left: &str, right: &str) -> bool {
+    tool(left, "").is_some_and(|kind| tool(right, "") == Some(kind))
+}
+
+pub fn unique_tools(items: &mut Vec<ShellItem>) {
+    let mut seen = std::collections::HashSet::new();
+    items.retain(|it| tool(&it.label, &it.verb).is_none_or(|t| seen.insert(t)));
+}
+
 /// SF-014: the WinRAR rows that belong together under one pinned submenu: add to an archive and the three
 /// ways of extracting. WinRAR's verbs are the same in every language (`WinRAR.AddOptions`,
 /// `WinRAR.ExtractHere`…); its email, convert, test and profile rows stay in "Show more options", where
@@ -340,15 +394,22 @@ pub fn note_in_app(cx: &mut App, items: &[ShellItem]) {
     use std::sync::atomic::{AtomicU64, Ordering};
     let mut prefs = cx.global::<Settings>().menu.shell_exts.clone();
     let mut winrar_pinned = cx.global::<Settings>().menu.winrar_pinned;
+    let mut text = cx.global::<Settings>().menu.text_utils_pinned;
+    let mut sublime = cx.global::<Settings>().menu.sublime_pinned;
+    let mut winrar_menu = cx.global::<Settings>().menu.winrar_menu_pinned;
     let remembered = remember(&mut prefs, items);
+    let tools = pin_tools(&mut prefs, items, &mut text, &mut sublime, &mut winrar_menu);
     // SF-014: WinRAR's add/extract rows join the menu's own level without a trip through the settings.
     let pinned = pin_winrar_once(&mut prefs, items, &mut winrar_pinned);
-    if !remembered && !pinned {
+    if !remembered && !pinned && !tools {
         return;
     }
     cx.update_global::<Settings, _>(|s, _| {
         s.menu.shell_exts = prefs;
         s.menu.winrar_pinned = winrar_pinned;
+        s.menu.text_utils_pinned = text;
+        s.menu.sublime_pinned = sublime;
+        s.menu.winrar_menu_pinned = winrar_menu;
     });
     static SERIAL: AtomicU64 = AtomicU64::new(0);
     let mine = SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
@@ -388,6 +449,95 @@ mod tests {
 
     fn labels(items: &[ShellItem]) -> Vec<String> {
         items.iter().map(|i| if i.separator { "---".to_string() } else { i.label.clone() }).collect()
+    }
+
+    #[test]
+    fn archive_tools_keep_session_ids_order_and_user_choices() {
+        let mut p = prefs(&[("sublimetext", false, false, ""), ("other", false, true, "")]);
+        let mut sub = item("Open with Sublime Text", "SublimeText");
+        sub.id = 42;
+        let mut text = item("Text Utils Pack", "");
+        text.deferred = Some(3);
+        let items = vec![sub, item("Other", "other"), text, item("Open with Sublime", ""), item("Unrelated", "free")];
+        let (mut t, mut s, mut w) = (false, false, false);
+        remember(&mut p, &items);
+        assert!(super::pin_tools(&mut p, &items, &mut t, &mut s, &mut w));
+        let mut arranged = apply(items.clone(), &p);
+        super::unique_tools(&mut arranged);
+        let (pins, rest) = super::pinned_and_rest(arranged, &p);
+        assert_eq!(labels(&pins), ["Other", "Text Utils Pack", "Open with Sublime Text"]);
+        assert_eq!((pins[1].deferred, pins[2].id), (Some(3), 42));
+        assert_eq!(labels(&rest), ["---", "Unrelated"]);
+        p.iter_mut().find(|r| r.key == "sublimetext").unwrap().pinned = false;
+        assert!(!super::pin_tools(&mut p, &items, &mut t, &mut s, &mut w));
+        assert!(!p.iter().find(|r| r.key == "sublimetext").unwrap().pinned);
+    }
+
+    #[test]
+    fn native_winrar_keeps_children_and_hidden_tools_stay_hidden() {
+        let mut native = item("WinRAR", "");
+        native.children.push(item("Extract", "WinRAR.ExtractHere"));
+        let items = vec![native, item("Text Utils Pack", "textutilspack")];
+        let mut p = prefs(&[("textutilspack", true, false, "")]);
+        remember(&mut p, &items);
+        let (mut text, mut sublime, mut winrar) = (false, false, false);
+        assert!(super::pin_tools(&mut p, &items, &mut text, &mut sublime, &mut winrar));
+        assert!(winrar && !sublime);
+        let (pinned, rest) = super::pinned_and_rest(apply(items, &p), &p);
+        assert!(rest.is_empty());
+        assert_eq!(labels(&pinned), ["WinRAR"]);
+        assert_eq!(labels(&pinned[0].children), ["Extract"]);
+        assert!(super::same_tool("Open with Sublime Text", "Sublime Text"));
+        assert!(!super::same_tool("WinRAR", "WinRAR help"));
+    }
+
+    #[test]
+    #[ignore = "queries installed Windows shell extensions on synthetic items without invoking commands"]
+    fn archive_tools_live_shell() {
+        use rf_win::ctxmenu::{self, ShellTarget};
+        let root = std::env::temp_dir().join(format!("sf025-shell-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("sample.txt");
+        let zip = root.join("sample.zip");
+        std::fs::write(&file, b"synthetic").unwrap();
+        rf_archive::compress(std::slice::from_ref(&file), &zip, rf_archive::Format::Zip, 1, &mut |_| {}, &|| false).unwrap();
+        for path in [file, zip, root.clone()] {
+            let mut p = Vec::new();
+            let (mut t, mut s, mut w, mut native) = (false, false, false, false);
+            let mut previous = None;
+            for _ in 0..3 {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let target = ShellTarget::Items(vec![path.clone()]);
+                rf_win::sta::run(move |owner| {
+                    let result = ctxmenu::build_deferring(owner, &target).map(|(session, rows)| {
+                        ctxmenu::release(session);
+                        rows
+                    });
+                    let _ = tx.send(result);
+                });
+                let items = rx.recv_timeout(std::time::Duration::from_secs(8)).unwrap().unwrap();
+                remember(&mut p, &items);
+                super::pin_tools(&mut p, &items, &mut t, &mut s, &mut native);
+                super::pin_winrar_once(&mut p, &items, &mut w);
+                let mut arranged = apply(items, &p);
+                super::unique_tools(&mut arranged);
+                let (pins, rest) = super::pinned_and_rest(arranged, &p);
+                let names = labels(&pins);
+                eprintln!("{:?} top={names:?}", path.extension());
+                for it in &rest {
+                    assert!(super::tool(&it.label, &it.verb).is_none(), "still in More: {}", it.label);
+                }
+                let sig = super::pinned_signature(&root, std::slice::from_ref(&path), &p).unwrap();
+                super::store_pinned_meta(&pins, sig);
+                let preview: Vec<_> = super::pinned_meta(sig).unwrap_or_default().into_iter().map(|row| row.label).collect();
+                assert_eq!(preview, names);
+                if let Some(last) = previous {
+                    assert_eq!(names, last);
+                }
+                previous = Some(names);
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

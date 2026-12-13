@@ -528,3 +528,33 @@ focused passes), aes64.log, metrics.txt, app-release.log, pdf.log. Independent
 99/0/3, rf-app 1345/0/17, rf-core 481/0/0, rf-win 2491/3/41, passed/failed/
 ignored); `run2-ignored.log` exit 0, 7.82 s, same 1/1/1/3/22 distribution.
 See STINGER_PROGRESS for isolated GUI observations and unrelated failures.
+
+### SF-025-B — dialog and shell acceptance on e9edbbfb + UI changes
+
+Windows 11, system scale **150% throughout**. Temporary debug instrumentation
+opened the Russian dialog directly, measured GPUI layout and was removed before
+the clean builds. No mouse or keyboard automation. Logical window sizes model
+1440×900 at five scale factors; only the 150% case is a native DPI match.
+Logs under `%TEMP%\opencode\sf025-ui-200318\layout-*\rustyfiles.log`.
+
+| Model | Logical viewport | ZIP limits vertical scroll range | Create bottom gap |
+|---|---|---:|---:|
+| 100% | 1440×900 | 0 | 190.7 |
+| 125% | 1152×720 | 0 | 100.7 |
+| 150% | 960×600 | 0 | 40.7 |
+| 175% | 822.7×514 | 64.67 | 30 |
+| 200% | 720×450 | 128.67 | 30 |
+
+Also measured ZIP single, ZIP volumes, 7z count and TAR single. All nine
+windows exited 0. Both footer buttons inside viewport, all measured choice
+bounds inside the reachable area, horizontal scroll range 0. Not a pixel or
+glyph comparison. Release smoke: isolated main window responded and exited 0.
+
+`%TEMP%\opencode\sf025ui-val-20261213-203044\logs`: `01` locked regression
+exit 101, rf-app 1349/0/18, rf-archive 99/0/3, rf-core 481/0/0, rf-win
+2491/3/41 (pass/fail/ignored); `02` and `06` same three failures on repeat
+and clean e9edbbfb. `05` live shell: three queries per synthetic TXT, ZIP and
+folder, preview labels matched and stable. No commands invoked. No live
+two-window flicker measurement. `03`/`04` RU and catalog passed. Full locale
+audit: 3215 problems in 47 locales before, 4401 in 46 after; RU complete,
+26 new source IDs untranslated in each of 46 other locales.

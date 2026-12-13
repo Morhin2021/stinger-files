@@ -15855,5 +15855,161 @@
   "key": "Dosya ve boyut sınırları yalnızca ZIP için geçerlidir",
   "tr": "Dosya ve boyut sınırları yalnızca ZIP için geçerlidir",
   "en": "The file and size limits work only for ZIP"
+ },
+ {
+  "id": "2335c6b1",
+  "key": "Sıkıştırma yok",
+  "tr": "Sıkıştırma yok",
+  "en": "No compression"
+ },
+ {
+  "id": "f1f3b016",
+  "key": "Parolasız",
+  "tr": "Parolasız",
+  "en": "No password"
+ },
+ {
+  "id": "2631e3d6",
+  "key": "Bölme",
+  "tr": "Bölme",
+  "en": "Do not split"
+ },
+ {
+  "id": "9a105c37",
+  "key": "Arşivleme modu",
+  "tr": "Arşivleme modu",
+  "en": "Archive mode"
+ },
+ {
+  "id": "36acb705",
+  "key": "Tek arşiv",
+  "tr": "Tek arşiv",
+  "en": "Single archive"
+ },
+ {
+  "id": "dae7108e",
+  "key": "Çok parçalı",
+  "tr": "Çok parçalı",
+  "en": "Volumes"
+ },
+ {
+  "id": "c003e024",
+  "key": "Sayıya göre",
+  "tr": "Sayıya göre",
+  "en": "By count"
+ },
+ {
+  "id": "182e485b",
+  "key": "Sınırlara göre",
+  "tr": "Sınırlara göre",
+  "en": "By limits"
+ },
+ {
+  "id": "60e43595",
+  "key": "Bu dosya arşiv sınırına sığmıyor: {name} ({size} bayt; sınır {max} bayt)",
+  "tr": "Bu dosya arşiv sınırına sığmıyor: {name} ({size} bayt; sınır {max} bayt)",
+  "en": "File does not fit: {name} ({size} bytes; limit {max} bytes)"
+ },
+ {
+  "id": "058eba01",
+  "key": "Klasör arşiv sınırına sığmıyor",
+  "tr": "Klasör arşiv sınırına sığmıyor",
+  "en": "Folder exceeds the archive limit"
+ },
+ {
+  "id": "22746bd2",
+  "key": "Arşiv sınırı aşıldı",
+  "tr": "Arşiv sınırı aşıldı",
+  "en": "Archive limit exceeded"
+ },
+ {
+  "id": "e34083e9",
+  "key": "Arşiv boyutu",
+  "tr": "Arşiv boyutu",
+  "en": "Archive size"
+ },
+ {
+  "id": "d517247c",
+  "key": "Kaynak değişti",
+  "tr": "Kaynak değişti",
+  "en": "Source changed"
+ },
+ {
+  "id": "fabe7fc8",
+  "key": "Geçersiz kaynak yolu",
+  "tr": "Geçersiz kaynak yolu",
+  "en": "Invalid source path"
+ },
+ {
+  "id": "72867ab6",
+  "key": "Kaynak bulunamadı",
+  "tr": "Kaynak bulunamadı",
+  "en": "Source not found"
+ },
+ {
+  "id": "8e59ce34",
+  "key": "Klasör okunamadı",
+  "tr": "Klasör okunamadı",
+  "en": "Couldn't read folder"
+ },
+ {
+  "id": "67a95848",
+  "key": "Dosya okunamadı",
+  "tr": "Dosya okunamadı",
+  "en": "Couldn't read file"
+ },
+ {
+  "id": "c4463433",
+  "key": "Dosya açılamadı",
+  "tr": "Dosya açılamadı",
+  "en": "Couldn't open file"
+ },
+ {
+  "id": "f18e3910",
+  "key": "Okunamadı",
+  "tr": "Okunamadı",
+  "en": "Read failed"
+ },
+ {
+  "id": "c680942d",
+  "key": "Oluşturulamadı",
+  "tr": "Oluşturulamadı",
+  "en": "Creation failed"
+ },
+ {
+  "id": "783abb9c",
+  "key": "Yazılamadı",
+  "tr": "Yazılamadı",
+  "en": "Write failed"
+ },
+ {
+  "id": "dabf8642",
+  "key": "Eklenemedi",
+  "tr": "Eklenemedi",
+  "en": "Couldn't add file"
+ },
+ {
+  "id": "a95d0835",
+  "key": "Arşiv kapatılamadı",
+  "tr": "Arşiv kapatılamadı",
+  "en": "Couldn't close archive"
+ },
+ {
+  "id": "f4c0db90",
+  "key": "Arşiv kaydedilemedi",
+  "tr": "Arşiv kaydedilemedi",
+  "en": "Couldn't save archive"
+ },
+ {
+  "id": "90e8399d",
+  "key": "Arşiv girdisi geri alınamadı",
+  "tr": "Arşiv girdisi geri alınamadı",
+  "en": "Couldn't roll back archive entry"
+ },
+ {
+  "id": "019b76e0",
+  "key": "Parçalara bölme ile arşiv sınırları birlikte kullanılamaz",
+  "tr": "Parçalara bölme ile arşiv sınırları birlikte kullanılamaz",
+  "en": "Archive limits cannot be used with volumes"
  }
 ]

@@ -967,6 +967,14 @@ impl MenuView {
     }
 
     pub fn resolve_pinned(&mut self, answer: Pending, cx: &mut Context<Self>) {
+        // A fresh profile has no placeholder yet. A newly discovered automatic pin
+        // must not disappear from both levels on that very first right click.
+        if self.pinned_block.is_none() && matches!(&answer, Pending::Ready(rows) if !rows.is_empty())
+            && !self.root.iter().any(|i| matches!(i, Item::Sub { items: Sub::Pending { key: "pinned", .. }, .. })) {
+            let at = self.root.iter().position(|i| matches!(i, Item::Sub { items: Sub::Pending { key: "more", .. }, .. }))
+                .unwrap_or(self.root.len());
+            self.pinned_block = Some(at..at);
+        }
         let Some(block) = self.pinned_block.take() else {
             self.set_pending("pinned", answer, cx);
             self.inline_pending("pinned", cx);

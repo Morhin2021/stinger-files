@@ -282,3 +282,9 @@ on top.
 - SF-025-A: fixed exact AES limits, splitting trees containing only empty
   directories, repeated selections and cancellation at the last progress
   update. Limited ZIP runs now report scan errors and detected file changes.
+- SF-025-B: Create archive now shows only relevant settings for the selected
+  format and mode, keeps the size unit beside the value and scrolls the form
+  above fixed action buttons. Added Russian archive labels and errors.
+- SF-025-B: removed the Select submenu, not selection shortcuts. Text Utils
+  Pack, Sublime Text and the native WinRAR submenu now default to the first
+  level when supplied by Windows.

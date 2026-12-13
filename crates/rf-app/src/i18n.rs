@@ -388,6 +388,15 @@ pub fn td(s: &str) -> String {
     if let Some(t) = lookup(s) {
         return t.to_string();
     }
+    // The archive crate includes the original file name. Parse from the right and
+    // substitute it last: braces and parentheses in a name must survive verbatim.
+    if let Some(detail) = s.strip_prefix("Bu dosya arşiv sınırına sığmıyor: ")
+        && let Some((name, numbers)) = detail.rsplit_once(" (")
+        && let Some((size, max)) = numbers.strip_suffix(" bayt)").and_then(|n| n.split_once(" bayt; sınır "))
+    {
+        return t("Bu dosya arşiv sınırına sığmıyor: {name} ({size} bayt; sınır {max} bayt)")
+            .replace("{size}", size).replace("{max}", max).replace("{name}", name);
+    }
     // "<text> (kod 87)": a text with a system code after it. The number makes the whole text one nobody listed, so it was shown in
     // Turkish in every language (issue 23, a user of the English interface, with a picture: "Listeleme hatası (kod 87)").
     if let Some((head, code)) = coded(s) {
@@ -533,6 +542,17 @@ mod tests {
         // every locale file: readable, and a missing text falls back to English
         for i in 0..LOCALES.len() as u16 {
             set(Lang::Other(i));
+            if LOCALES[i as usize].0 == "ru-RU" {
+                assert_eq!(t("Sıkıştırma yok"), "Без сжатия");
+                assert_eq!(t("Parolasız"), "Без пароля");
+                assert_eq!(t("Bölme"), "Не разбивать");
+                assert_eq!(t("Boyut birimi"), "Единица измерения");
+                assert_eq!(t("Arşiv başına en çok dosya"), "Максимум файлов на архив");
+                assert_eq!(t("Arşiv başına en çok boyut"), "Максимальный размер архива");
+                assert_eq!(t("0 = sınırsız"), "0 — без ограничений");
+                assert_eq!(td("Bu dosya arşiv sınırına sığmıyor: a ({max}).txt (123 bayt; sınır 43 bayt)"),
+                    "Файл не помещается в архив: a ({max}).txt (размер: 123 байт, лимит: 43 байт)");
+            }
             assert!(!table(i).unwrap().is_empty(), "{} is empty or unreadable", LOCALES[i as usize].0);
             assert!(!t("Yeni klasör").is_empty());
             assert!(items(5).contains('5'));

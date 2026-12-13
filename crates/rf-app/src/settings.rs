@@ -493,8 +493,7 @@ pub struct MenuPrefs {
     /// "Dönüştür": pictures into another format, next to the originals (the converter).
     pub convert: bool,
     pub tags: bool,
-    /// "Seç": select all, none, invert (Discord, 2026-11-29: "a new context sub menu that gives you options to quickly select/de-select
-    /// items without having to rely on keyboard shortcuts").
+    /// Retained for older profiles; selection commands now live on the toolbar and keyboard only.
     pub select: bool,
     pub shelf: bool,
     pub terminal: bool,
@@ -531,6 +530,10 @@ pub struct MenuPrefs {
     /// SF-014: WinRAR's add/extract rows were already brought to the menu's own level once. Kept apart
     /// from `shell_exts` so the automatic pinning is not repeated after the user unpins them by hand.
     pub winrar_pinned: bool,
+    /// One-time defaults; later manual unpinning must stick.
+    pub sublime_pinned: bool,
+    pub text_utils_pinned: bool,
+    pub winrar_menu_pinned: bool,
 }
 
 /// One entry of Windows' shell extensions in our menus ("7-Zip", "Scan with Defender"…): whether it
@@ -579,6 +582,9 @@ impl Default for MenuPrefs {
             show_hidden: true,
             shell_exts: Vec::new(),
             winrar_pinned: false,
+            sublime_pinned: false,
+            text_utils_pinned: false,
+            winrar_menu_pinned: false,
         }
     }
 }
