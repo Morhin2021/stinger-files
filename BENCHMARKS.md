@@ -392,3 +392,11 @@ Independent run: 1 rf-app and 2 rf-win passed, no rf-core match.
 `%TEMP%\opencode\sf024g-run\test-run.log`. Checked occupied destination,
 preserved mock data and info, missing source, parent recreation, blocked
 parent and early cancellation. No live bin, notification or shell fallback.
+
+## SF-024-H — recycle history transitions
+
+Independent isolated run: 7 rf-app, 2 rf-win passed; no rf-core match.
+`%TEMP%\opencode\sf024h-verify-20261213-135046\cargo-test.log`.
+Four synthetic history tests cover fresh paths, unrelated redo, cancellation,
+missing/conflicting entries, invalidation, dropped work and capacity. No real
+thread launch failure, GUI, live bin or shell conflict dialog exercised.

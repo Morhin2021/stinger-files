@@ -1698,6 +1698,22 @@ fn short_name(name: &str, most: usize) -> String {
 }
 
 pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, record: bool) {
+    let history = if record && !permanent { DeleteRecord::New } else { DeleteRecord::Skip };
+    delete_recorded(cx, paths, permanent, history);
+}
+
+pub(crate) enum DeleteRecord {
+    Skip,
+    New,
+    Replay(crate::undo::PendingReplay<'static>),
+}
+
+pub(crate) fn delete_recorded(
+    cx: &mut App,
+    paths: Vec<std::path::PathBuf>,
+    permanent: bool,
+    mut history: DeleteRecord,
+) {
     // a pinned folder that is deleted leaves the sidebar (its question was answered before this)
     for p in &paths {
         crate::places::pins_follow(cx, p, None);
@@ -1719,12 +1735,19 @@ pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, 
             crate::workspace::reload_bins(cx);
         }
     });
+    let record = !matches!(history, DeleteRecord::Skip) && !permanent;
     let id = start_with_id(cx, title, move |t| {
         // (the name index waits while this runs: SF-008)
         let _busy = rf_win::activity::begin();
         noted.note_delete(&paths);
         // the preview pane lets go of a file it shows from these first (issue 1134, see `release_paths`)
         rf_win::preview_host::release_paths(&paths, std::time::Duration::from_secs(2));
+        if let DeleteRecord::Replay(work) = &mut history {
+            if t.cancel.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
+            drop(work.begin());
+        }
         // permanent: our parallel delete (the shell takes what it can't); recycle bin: the shell
         let r = if permanent && fast {
             rf_win::fastdelete::delete_permanent(&paths, t.clone(), rf_win::fastdelete::threads_for(&paths))
@@ -1736,17 +1759,22 @@ pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, 
         } else {
             fileops::delete_tracked(&paths, permanent, t.clone())
         };
-        if record && !permanent {
+        if record {
             let pairs = t.take_finished_results();
             if pairs.is_empty() {
                 return r;
             }
             *marker.lock().unwrap() = pairs.first().map(|(_, bin)| bin.clone());
-            crate::undo::push(crate::undo::UndoOp::Recycled { pairs });
+            let op = crate::undo::UndoOp::Recycled { pairs };
+            match history {
+                DeleteRecord::New => crate::undo::push(op),
+                DeleteRecord::Replay(work) => work.recycled(op),
+                DeleteRecord::Skip => unreachable!(),
+            }
         }
         r
     }, Some(on_done));
-    if record && !permanent {
+    if record {
         set_extras(cx, id, None, None, Some(mark));
     }
     set_card_names(cx, id, listed);

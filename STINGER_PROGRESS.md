@@ -283,3 +283,12 @@ and view snapshots without touching the user's bin or discarding undo records.
 Switched to non-replacing rename. Three targeted tests passed independently.
 Next: SF-024-H, avoid stale recycle names after redo and keep unrelated redo
 entries. Direct no-clobber alone does not establish source identity.
+
+## SF-024-H — fresh recycle history
+
+Implemented guarded replay and actual-result recording. Review follow-up:
+return unstarted operations on closure drop. Independent run: 9 passed.
+Partial or shell restores deliberately have no redo for that batch. A panic
+after mutation cannot safely reconstruct progress. Path-based records still
+cannot detect external file replacement. No real shell test. Resume SF-022
+retention measurements and SF-023 audit next.

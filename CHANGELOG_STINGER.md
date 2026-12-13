@@ -265,3 +265,5 @@ on top.
   once and no longer copies the list of pinned folders for each selected path.
 - SF-024-G: direct restore no longer replaces a file created at the original
   name during restoration. Access failures are not counted as missing files.
+- SF-024-H: undo after a repeated deletion uses the new recycle paths. A
+  partial restore or shell conflict does not authorize repeating that deletion.

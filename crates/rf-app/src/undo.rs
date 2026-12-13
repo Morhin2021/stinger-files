@@ -3,6 +3,7 @@
 
 use crate::t;
 use std::path::PathBuf;
+use std::sync::{Arc, Weak};
 
 use gpui_kit::*;
 use parking_lot::Mutex;
@@ -24,18 +25,105 @@ pub enum UndoOp {
     Organized { rec: crate::organizer::Record },
 }
 
-static STACK: Mutex<Vec<UndoOp>> = Mutex::new(Vec::new());
-static REDO: Mutex<Vec<UndoOp>> = Mutex::new(Vec::new());
+struct History {
+    undo: Vec<UndoOp>,
+    redo: Vec<UndoOp>,
+    // The worker holds the sole strong reference. A failed spawn or panic
+    // must not leave the history permanently locked.
+    replay: Weak<()>,
+}
+
+static HISTORY: Mutex<History> = Mutex::new(History::new());
 const MAX: usize = 50;
+
+// Until the worker actually starts, dropping its closure must put the command
+// back. Once mutations begin, only confirmed results are safe to record.
+pub(crate) struct PendingReplay<'a> {
+    history: &'a Mutex<History>,
+    ticket: Arc<()>,
+    pairs: Option<Vec<(PathBuf, PathBuf)>>,
+    redo: bool,
+}
+
+impl PendingReplay<'_> {
+    pub(crate) fn begin(&mut self) -> Vec<(PathBuf, PathBuf)> {
+        self.pairs.take().expect("replay starts once")
+    }
+
+    pub(crate) fn recycled(self, op: UndoOp) {
+        self.history.lock().record(op);
+    }
+}
+
+impl Drop for PendingReplay<'_> {
+    fn drop(&mut self) {
+        let Some(pairs) = self.pairs.take() else { return };
+        let mut history = self.history.lock();
+        if history.replay.ptr_eq(&Arc::downgrade(&self.ticket)) {
+            let op = UndoOp::Recycled { pairs };
+            if self.redo {
+                history.redo.push(op);
+            } else {
+                history.record(op);
+            }
+        }
+    }
+}
+
+impl History {
+    const fn new() -> Self {
+        Self { undo: Vec::new(), redo: Vec::new(), replay: Weak::new() }
+    }
+
+    fn record(&mut self, op: UndoOp) {
+        self.undo.push(op);
+        if self.undo.len() > MAX {
+            self.undo.remove(0);
+        }
+    }
+
+    fn push(&mut self, op: UndoOp) {
+        self.redo.clear();
+        self.replay = Weak::new();
+        self.record(op);
+    }
+
+    fn take(&mut self, redo: bool) -> Option<(UndoOp, Arc<()>)> {
+        if self.replay.strong_count() != 0 {
+            return None;
+        }
+        let op = if redo { self.redo.pop()? } else { self.undo.pop()? };
+        let ticket = Arc::new(());
+        if matches!(op, UndoOp::Recycled { .. }) {
+            self.replay = Arc::downgrade(&ticket);
+        } else if redo {
+            self.record(op.clone());
+        } else if !matches!(op, UndoOp::Created { .. } | UndoOp::CreatedAll { .. }) {
+            self.redo.push(op.clone());
+        }
+        Some((op, ticket))
+    }
+
+    fn restored(&mut self, ticket: &Arc<()>, mut pairs: Vec<(PathBuf, PathBuf)>, result: &rf_win::recycle::Restored) {
+        if !self.replay.ptr_eq(&Arc::downgrade(ticket)) {
+            return;
+        }
+        let processed = result.done + result.gone + result.taken.len();
+        if processed < pairs.len() {
+            // Cancellation leaves the untouched suffix available for another Ctrl+Z.
+            pairs.drain(..processed);
+            self.record(UndoOp::Recycled { pairs });
+        } else if result.done == pairs.len() && !pairs.is_empty() {
+            // A shell conflict may have restored elsewhere or not at all. Never
+            // offer to delete the occupant of an unconfirmed original path.
+            self.redo.push(UndoOp::Recycled { pairs });
+        }
+    }
+}
 
 /// Records a new user operation (a new operation drops whatever could be redone).
 pub fn push(op: UndoOp) {
-    REDO.lock().clear();
-    let mut s = STACK.lock();
-    s.push(op);
-    if s.len() > MAX {
-        s.remove(0);
-    }
+    HISTORY.lock().push(op);
 }
 
 /// A short name for what an operation did, for a menu entry that says what it would undo ("Geri al: Silme").
@@ -53,20 +141,25 @@ fn label(op: &UndoOp) -> &'static str {
 
 /// What Ctrl+Z would undo now and what Ctrl+Y would redo (`None`: nothing).
 pub fn next_labels() -> (Option<&'static str>, Option<&'static str>) {
-    (STACK.lock().last().map(label), REDO.lock().last().map(label))
+    let history = HISTORY.lock();
+    if history.replay.strong_count() != 0 {
+        return (None, None);
+    }
+    (history.undo.last().map(label), history.redo.last().map(label))
 }
 
 /// Reverses the most recent operation (in the background, through the Status Center).
 pub fn undo(cx: &mut App) {
-    let Some(op) = STACK.lock().pop() else { return };
-    undo_op(op, cx);
+    let Some((op, ticket)) = HISTORY.lock().take(false) else { return };
+    undo_op(op, ticket, cx);
 }
 
 /// Whether the most recent operation is a copy, move or recycle that made `path` (a copy or
 /// move's new item, or the item's place in the Recycle Bin). The cards that offer "Geri al" ask
 /// this: the button undoes the top of the stack, so it must be their own operation's record.
 pub fn last_made(path: &std::path::Path) -> bool {
-    top_made(&STACK.lock(), path)
+    let history = HISTORY.lock();
+    history.replay.strong_count() == 0 && top_made(&history.undo, path)
 }
 
 fn top_made(stack: &[UndoOp], path: &std::path::Path) -> bool {
@@ -80,6 +173,82 @@ fn top_made(stack: &[UndoOp], path: &std::path::Path) -> bool {
 mod tests {
     // (not `use super::*`: the toolkit's glob brings an attribute named `test` that shadows the real one)
     use super::{PathBuf, Transfer, UndoOp, top_made};
+
+    fn recycled(bin: &str) -> UndoOp {
+        UndoOp::Recycled { pairs: vec![("source".into(), bin.into())] }
+    }
+
+    #[test]
+    fn recycle_replay_waits_for_fresh_results_and_preserves_other_redos() {
+        let mut h = super::History::new();
+        h.push(recycled("old"));
+        h.redo.push(UndoOp::Renamed { from: "a".into(), to: "b".into() });
+        let (UndoOp::Recycled { pairs }, ticket) = h.take(false).unwrap() else { panic!() };
+        assert!(h.take(true).is_none());
+        h.restored(&ticket, pairs, &rf_win::recycle::Restored { done: 1, ..Default::default() });
+        drop(ticket);
+        let (UndoOp::Recycled { pairs }, ticket) = h.take(true).unwrap() else { panic!() };
+        assert!(h.undo.is_empty());
+        assert!(h.take(true).is_none());
+        let history = super::Mutex::new(h);
+        let mut work = super::PendingReplay { history: &history, ticket, pairs: Some(pairs), redo: true };
+        drop(work.begin());
+        work.recycled(recycled("fresh"));
+        let mut h = history.into_inner();
+        assert!(!top_made(&h.undo, std::path::Path::new("old")));
+        assert!(top_made(&h.undo, std::path::Path::new("fresh")));
+        assert!(matches!(h.take(true), Some((UndoOp::Renamed { .. }, _))));
+    }
+
+    #[test]
+    fn recycle_replay_excludes_conflicts_missing_and_cancelled_items() {
+        let mut h = super::History::new();
+        h.push(UndoOp::Recycled { pairs: (0..4).map(|i| (format!("src{i}").into(), format!("bin{i}").into())).collect() });
+        let (UndoOp::Recycled { pairs }, ticket) = h.take(false).unwrap() else { panic!() };
+        let result = rf_win::recycle::Restored { done: 1, gone: 1, taken: vec![pairs[2].clone()] };
+        h.restored(&ticket, pairs, &result);
+        drop(ticket);
+        assert!(h.take(true).is_none());
+        let (UndoOp::Recycled { pairs }, ticket) = h.take(false).unwrap() else { panic!() };
+        assert_eq!(pairs, vec![(PathBuf::from("src3"), PathBuf::from("bin3"))]);
+        h.push(recycled("newer"));
+        h.restored(&ticket, pairs, &rf_win::recycle::Restored { done: 1, ..Default::default() });
+        drop(ticket);
+        assert!(h.take(true).is_none());
+        assert!(top_made(&h.undo, std::path::Path::new("newer")));
+    }
+
+    #[test]
+    fn recycle_replay_releases_failed_worker_and_keeps_history_bounded() {
+        let mut h = super::History::new();
+        for i in 0..=super::MAX {
+            h.push(recycled(&i.to_string()));
+        }
+        assert_eq!(h.undo.len(), super::MAX);
+        assert!(top_made(&h.undo[..1], std::path::Path::new("1")));
+        drop(h.take(false).unwrap());
+        assert!(h.take(true).is_none());
+        assert!(h.take(false).is_some());
+    }
+
+    #[test]
+    fn recycle_replay_returns_unstarted_work_to_its_own_stack() {
+        let history = super::Mutex::new(super::History::new());
+        for redo in [false, true] {
+            if redo {
+                history.lock().redo.push(recycled("old"));
+            } else {
+                history.lock().push(recycled("old"));
+            }
+            let (UndoOp::Recycled { pairs }, ticket) = history.lock().take(redo).unwrap() else { panic!() };
+            drop(super::PendingReplay { history: &history, ticket, pairs: Some(pairs), redo });
+            let (UndoOp::Recycled { pairs }, ticket) = history.lock().take(redo).unwrap() else { panic!() };
+            let mut work = super::PendingReplay { history: &history, ticket, pairs: Some(pairs), redo };
+            assert_eq!(work.begin()[0].1, std::path::Path::new("old"));
+            drop(work);
+            assert!(history.lock().take(redo).is_none());
+        }
+    }
 
     #[test]
     fn the_undo_button_of_a_card_needs_its_own_record_on_top_of_the_stack() {
@@ -101,25 +270,14 @@ mod tests {
 /// 50 newer operations have pushed it off, or it was undone already.
 pub fn forget_organized(token: u64) -> bool {
     // (one lock for the search and the removal: a push from another thread cannot slip in between)
-    let op = {
-        let mut s = STACK.lock();
-        let at = s.iter().rposition(|op| matches!(op, UndoOp::Organized { rec } if rec.token == token));
-        at.map(|i| s.remove(i))
-    };
-    match op {
-        Some(op) => {
-            REDO.lock().push(op);
-            true
-        }
-        None => false,
-    }
+    let mut history = HISTORY.lock();
+    let Some(at) = history.undo.iter().rposition(|op| matches!(op, UndoOp::Organized { rec } if rec.token == token)) else { return false };
+    let op = history.undo.remove(at);
+    history.redo.push(op);
+    true
 }
 
-fn undo_op(op: UndoOp, cx: &mut App) {
-    // creating an item can't be replayed (its contents may have changed), everything else can
-    if !matches!(op, UndoOp::Created { .. } | UndoOp::CreatedAll { .. }) {
-        REDO.lock().push(op.clone());
-    }
+fn undo_op(op: UndoOp, ticket: Arc<()>, cx: &mut App) {
     match op {
         UndoOp::Renamed { from, to } => {
             let name = from.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -146,10 +304,16 @@ fn undo_op(op: UndoOp, cx: &mut App) {
         }
         UndoOp::Recycled { pairs } => {
             let n = pairs.len();
+            let mut work = PendingReplay { history: &HISTORY, ticket, pairs: Some(pairs), redo: false };
             crate::status_center::start(cx, format!("{} {}", t!("Geri dönüşüm kutusundan geri yükleniyor:"), crate::i18n::items(n)), move |t| {
                 // each item moved back by us, one at a time and cancellable (issue 571: the shell's verb could wait for ever)
                 let cancel = t.cancel.clone();
+                let pairs = work.begin();
                 let r = rf_win::recycle::restore_moved(&pairs, &|| cancel.load(std::sync::atomic::Ordering::Relaxed));
+                HISTORY.lock().restored(&work.ticket, pairs, &r);
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(false);
+                }
                 // an item whose old place is taken goes to the shell's restore, which asks what to do
                 if !r.taken.is_empty() {
                     let wanted: Vec<String> = r.taken.iter().map(|(_, bin)| bin.to_string_lossy().to_lowercase()).collect();
@@ -157,6 +321,9 @@ fn undo_op(op: UndoOp, cx: &mut App) {
                         .into_iter()
                         .filter(|it| wanted.contains(&it.parsing_path.to_lowercase()))
                         .collect();
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Ok(false);
+                    }
                     if !items.is_empty() {
                         rf_win::recycle::restore(&items)?;
                     }
@@ -175,9 +342,7 @@ fn undo_op(op: UndoOp, cx: &mut App) {
 
 /// Repeats the last undone operation.
 pub fn redo(cx: &mut App) {
-    let Some(op) = REDO.lock().pop() else { return };
-    // it becomes undoable again
-    STACK.lock().push(op.clone());
+    let Some((op, ticket)) = HISTORY.lock().take(true) else { return };
     match op {
         UndoOp::Renamed { from, to } => {
             let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -198,7 +363,9 @@ pub fn redo(cx: &mut App) {
             }
         }
         UndoOp::Recycled { pairs } => {
-            crate::status_center::delete_ex(cx, pairs.into_iter().map(|(orig, _)| orig).collect(), false, false)
+            let paths = pairs.iter().map(|(orig, _)| orig.clone()).collect();
+            let work = PendingReplay { history: &HISTORY, ticket, pairs: Some(pairs), redo: true };
+            crate::status_center::delete_recorded(cx, paths, false, crate::status_center::DeleteRecord::Replay(work));
         }
         UndoOp::Flattened { dir, rec } => {
             let name = rf_core::history::display_name(&dir);

@@ -690,6 +690,15 @@ distinguish missing sources from other failures and preserve the bin record
 on conflict. `items_are_put_back_without_the_shell` uses isolated fake
 records without shell notifications. No change to shell conflict resolution.
 
+### SF-024-H — rebuild recycle history from actual replay results
+
+`crates/rf-app/src/{undo,status_center}.rs`: Ctrl+Y used to reinsert the old
+bin names before deleting again. Record only newly reported pairs, without
+clearing unrelated redo entries. Gate recycle replay while pending, roll back
+unstarted work, and allow redo only after a complete direct restore. Keep an
+untouched cancelled suffix for another undo unless superseded by a new action.
+Tests: `recycle_replay_*`, card ownership and mock restore (BENCHMARKS).
+
 ## SF-023 — upstream audit checkpoint
 
 `scripts/sf023_index.py` generates the file/hunk inventory without changing refs.
