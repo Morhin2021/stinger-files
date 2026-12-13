@@ -181,6 +181,30 @@ pub struct CompressOptions {
     pub volume_size: Option<u64>,
 }
 
+/// Limits for one archive of an independent-archive run (SF-025): the most files it may hold and the
+/// most bytes it may take **when finished** (compressed data, headers, central directory, encryption).
+///
+/// `None` is no limit; a `Some(0)` means no limit as well, so a dialog can offer "0 = unlimited"
+/// without a second flag. The two limits are independent and may be used together.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SplitLimits {
+    pub max_files: Option<usize>,
+    pub max_bytes: Option<u64>,
+}
+
+impl SplitLimits {
+    /// The same limits with a zero read as "no limit".
+    pub fn normalized(self) -> SplitLimits {
+        SplitLimits { max_files: self.max_files.filter(|m| *m > 0), max_bytes: self.max_bytes.filter(|m| *m > 0) }
+    }
+
+    /// Whether any limit is set.
+    pub fn any(self) -> bool {
+        let n = self.normalized();
+        n.max_files.is_some() || n.max_bytes.is_some()
+    }
+}
+
 /// One archive member as shown in the preview list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveEntry {
@@ -1516,6 +1540,308 @@ pub fn compress_with(
     }
 }
 
+/// The folder entries above `item` (a file), outermost first, with the modification time the disk
+/// has. An archive that starts in the middle of a tree repeats them, so it opens on its own.
+fn ancestors(item: &Item) -> Vec<(String, Option<SystemTime>)> {
+    let parts: Vec<&str> = item.name.split('/').collect();
+    if parts.len() < 2 {
+        return Vec::new();
+    }
+    let mut acc = String::new();
+    let mut names = Vec::with_capacity(parts.len() - 1);
+    for seg in &parts[..parts.len() - 1] {
+        if !acc.is_empty() {
+            acc.push('/');
+        }
+        acc.push_str(seg);
+        names.push(acc.clone());
+    }
+    let mut disk: Vec<&Path> = item.path.ancestors().skip(1).take(names.len()).collect();
+    disk.reverse();
+    names
+        .into_iter()
+        .zip(disk)
+        .map(|(name, path)| {
+            let mtime = fs::symlink_metadata(path).ok().and_then(|m| m.modified().ok());
+            (name, mtime)
+        })
+        .collect()
+}
+
+/// `dest` for part `index` (0-based) of a limited run: `out.zip` → `out-1.zip`, `out-2.zip`, …
+fn numbered_part(dest: &Path, index: usize) -> PathBuf {
+    let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let (stem, ext) = split_name(&name);
+    dest.parent().unwrap_or_else(|| Path::new("")).join(format!("{stem}-{}{ext}", index + 1))
+}
+
+/// Writes `sources` as independent ZIP archives, each holding at most `limits.max_files` files and
+/// taking at most `limits.max_bytes` bytes **once finished** (SF-025). Unlike
+/// [`CompressOptions::volume_size`] these are separate archives, not parts of one: each one opens on
+/// its own.
+///
+/// The selection is walked once (folders under their own names, junctions and symlinks skipped,
+/// empty folders kept) and filled into archives in that order; an archive that starts in the middle
+/// of a tree repeats the folder entries above its first file. Nothing is overwritten: every archive
+/// is reserved as `<name>.part` and published under a free name, and a cancelled or failed run
+/// removes its unfinished part. Source files are never changed or deleted.
+///
+/// A file that does not fit under `max_bytes` even in an archive of its own stops the run with its
+/// name; the archives finished before it stay (each is complete and valid).
+pub fn compress_zip_parts(
+    sources: &[PathBuf],
+    dest_archive: &Path,
+    level: u32,
+    opts: &CompressOptions,
+    limits: SplitLimits,
+    progress: &mut dyn FnMut(Progress),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<CompressStats>> {
+    let limits = limits.normalized();
+    if sources.is_empty() {
+        bail!("Sıkıştırılacak öğe yok");
+    }
+    if !limits.any() {
+        return compress_with(sources, dest_archive, Format::Zip, level, opts, progress, cancelled).map(|s| vec![s]);
+    }
+    if opts.volume_size.filter(|v| *v > 0).is_some() {
+        bail!("Parçalara bölme ile arşiv sınırları birlikte kullanılamaz");
+    }
+    let level = level.min(9);
+    if let Some(parent) = dest_archive.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    // The walk happens before any part exists, so a part written into a folder being archived can
+    // never end up inside a later archive of the same run.
+    let skip = [dest_archive.to_path_buf()];
+    let items = collect(sources, &skip)?;
+    if items.is_empty() {
+        bail!("Sıkıştırılacak öğe yok");
+    }
+    let total: u64 = items.iter().map(|i| i.size).sum();
+    let mut ctx = CompressCtx { progress, cancelled, done: 0, total, last_emit: 0, was_cancelled: false, current: String::new() };
+    let part_name = |index: usize| numbered_part(dest_archive, index);
+    let password = opts.password.as_deref().filter(|p| !p.is_empty());
+    let res = match password {
+        None => zipwrite::write_split(&items, &part_name, level, limits, &mut ctx),
+        Some(pw) => write_zip_encrypted_split(&items, &part_name, level, pw, limits, &mut ctx),
+    };
+    match res {
+        Ok(parts) => Ok(parts),
+        Err(e) => {
+            if ctx.was_cancelled || cancelled() {
+                Err(Cancelled.into())
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+/// A writer that knows how many bytes it has taken: the encrypted path checks a part's size while
+/// the `zip` crate still owns the file. `Cell` because after `abort_file` the crate hands out only a
+/// shared reference, and the bytes it seeked back over still have to be dropped.
+struct CountingFile {
+    file: File,
+    pos: std::cell::Cell<u64>,
+}
+
+impl CountingFile {
+    fn pos(&self) -> u64 {
+        self.pos.get()
+    }
+
+    /// Cuts the file at the current position: `abort_file` only seeks back, it leaves the entry's
+    /// bytes behind, and they would sit after the end record of the finished archive.
+    fn truncate(&self) -> io::Result<()> {
+        self.file.set_len(self.pos.get())
+    }
+}
+
+impl Write for CountingFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.file.write(buf)?;
+        self.pos.set(self.pos.get() + n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Seek for CountingFile {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        let p = self.file.seek(from)?;
+        self.pos.set(p);
+        Ok(p)
+    }
+}
+
+/// Bytes an entry still adds after the writer was flushed: the final Deflate block and the AES
+/// authentication code (10 bytes). The data descriptor is not used (the file is seekable).
+const ENCRYPTED_ENTRY_TAIL: u64 = 32;
+
+/// Upper bound of one central directory record the `zip` crate writes: the fixed part, the name, the
+/// extended timestamp, the AES extra field (files) and a ZIP64 field for sizes and the offset. The
+/// real record is never longer, so a part closed under this bound never passes the limit.
+fn encrypted_central_bound(name: &str, is_dir: bool) -> u64 {
+    46 + name.len() as u64 + 9 + if is_dir { 0 } else { 11 } + 28
+}
+
+/// One archive of an encrypted limited run (WinZip AES through the `zip` crate).
+struct EncPart {
+    dest: PathBuf,
+    part: PathBuf,
+    zw: Option<zip::ZipWriter<CountingFile>>,
+    entries: usize,
+    files: usize,
+    dirs: usize,
+    bytes: u64,
+    /// Sum of [`encrypted_central_bound`] over the entries so far.
+    cd: u64,
+    names: std::collections::HashSet<String>,
+}
+
+impl Drop for EncPart {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.part);
+    }
+}
+
+impl EncPart {
+    fn open(index: usize, part_name: &dyn Fn(usize) -> PathBuf) -> Result<EncPart> {
+        let (dest, part, file) = reserve_archive(&part_name(index), false)?;
+        Ok(EncPart {
+            dest,
+            part,
+            zw: Some(zip::ZipWriter::new(CountingFile { file, pos: std::cell::Cell::new(0) })),
+            entries: 0,
+            files: 0,
+            dirs: 0,
+            bytes: 0,
+            cd: 0,
+            names: std::collections::HashSet::new(),
+        })
+    }
+
+    /// Whether the archive would stay within `max` if it held `extra_cd` more bytes of central
+    /// directory and `entries` entries, with the data written so far at `pos`. The `zip` crate adds
+    /// the ZIP64 end records over 4 GiB as well as over 65534 entries, so both need the longer tail.
+    fn fits(&self, pos: u64, extra_cd: u64, entries: usize, max: u64) -> bool {
+        let cd = self.cd + extra_cd;
+        let tail = if entries >= 0xFFFF || pos >= 0xFFFF_FFFF || cd >= 0xFFFF_FFFF { 98 } else { 22 };
+        pos + cd + tail <= max
+    }
+
+    fn finish(mut self) -> Result<CompressStats> {
+        let zw = self.zw.take().expect("part open");
+        let writer = zw.finish().map_err(|e| anyhow::Error::new(e).context("Arşiv kapatılamadı"))?;
+        let archive_bytes = writer.pos();
+        drop(writer); // the file is closed before it is renamed
+        publish_new(&self.part, &self.dest).with_context(|| format!("Arşiv kaydedilemedi: {}", self.dest.display()))?;
+        Ok(CompressStats {
+            path: self.dest.clone(),
+            files: self.files as u64,
+            dirs: self.dirs as u64,
+            bytes: self.bytes,
+            archive_bytes,
+        })
+    }
+}
+
+/// Writes the folder entries above `item` into an archive that starts with it.
+fn enc_put_ancestors(part: &mut EncPart, item: &Item, level: u32, password: &str, ctx: &mut CompressCtx) -> Result<()> {
+    for (name, mtime) in ancestors(item) {
+        if part.names.contains(&name) {
+            continue;
+        }
+        let dir = Item { path: PathBuf::new(), name: name.clone(), is_dir: true, size: 0, mtime };
+        zip_put(part.zw.as_mut().expect("part open"), &dir, level, Some(password), ctx)?;
+        part.cd += encrypted_central_bound(&name, true);
+        part.entries += 1;
+        part.dirs += 1;
+        part.names.insert(name);
+    }
+    Ok(())
+}
+
+/// Closes the current encrypted archive and opens the next one, with the folders above `file`.
+fn enc_roll(part: &mut EncPart, parts: &mut Vec<CompressStats>, part_name: &dyn Fn(usize) -> PathBuf, file: &Item, level: u32, password: &str, ctx: &mut CompressCtx) -> Result<()> {
+    let next = EncPart::open(parts.len() + 1, part_name)?;
+    let old = std::mem::replace(part, next);
+    parts.push(old.finish()?);
+    enc_put_ancestors(part, file, level, password, ctx)
+}
+
+/// [`compress_zip_parts`] with a password: the `zip` crate writes WinZip AES. The limit is checked
+/// after each entry from the bytes really written plus an upper bound of the central directory, so an
+/// encrypted archive is never larger than asked; it can end a few dozen bytes per entry smaller. One
+/// entry per archive is compressed twice — the one that no longer fits.
+fn write_zip_encrypted_split(
+    items: &[Item],
+    part_name: &dyn Fn(usize) -> PathBuf,
+    level: u32,
+    password: &str,
+    limits: SplitLimits,
+    ctx: &mut CompressCtx,
+) -> Result<Vec<CompressStats>> {
+    let max = limits.max_bytes.unwrap_or(u64::MAX);
+    let mut parts: Vec<CompressStats> = Vec::new();
+    let mut part = EncPart::open(0, part_name)?;
+    for item in items {
+        if (ctx.cancelled)() {
+            ctx.was_cancelled = true;
+            bail!("iptal");
+        }
+        ctx.current = item.name.clone();
+        if !item.is_dir && limits.max_files.is_some_and(|m| part.files >= m) {
+            enc_roll(&mut part, &mut parts, part_name, item, level, password, ctx)?;
+        }
+        loop {
+            zip_put(part.zw.as_mut().expect("part open"), item, level, Some(password), ctx)?;
+            // The crate keeps the end of the entry (its last Deflate block, the AES code) in the
+            // compressor; flushing pushes those bytes to the file, so the position is the real one.
+            part.zw.as_mut().expect("part open").flush().map_err(|e| anyhow::Error::new(e).context("Arşiv yazılamadı"))?;
+            let pos = part.zw.as_ref().and_then(|z| z.get_ref()).map_or(0, CountingFile::pos) + ENCRYPTED_ENTRY_TAIL;
+            let bound = encrypted_central_bound(&item.name, item.is_dir);
+            if part.fits(pos, bound, part.entries + 1, max) {
+                part.cd += bound;
+                part.entries += 1;
+                if item.is_dir {
+                    part.dirs += 1;
+                } else {
+                    part.files += 1;
+                    part.bytes += item.size;
+                }
+                part.names.insert(item.name.clone());
+                break;
+            }
+            // does not fit here: take it out again (the crate seeks back, the bytes must go too)
+            {
+                let zw = part.zw.as_mut().expect("part open");
+                zw.abort_file().map_err(|e| anyhow::Error::new(e).context("Arşiv girdisi geri alınamadı"))?;
+                if let Some(w) = zw.get_ref() {
+                    w.truncate()?;
+                }
+            }
+            if part.files == 0 {
+                bail!("{}", too_big_message(&item.name, item.size, max));
+            }
+            // it will be read (and compressed) a second time in the next archive
+            ctx.done = ctx.done.saturating_sub(item.size);
+            enc_roll(&mut part, &mut parts, part_name, item, level, password, ctx)?;
+        }
+    }
+    parts.push(part.finish()?);
+    Ok(parts)
+}
+
+/// A file too large for one archive under the limit: the run stops and says which one.
+fn too_big_message(name: &str, size: u64, max: u64) -> String {
+    format!("Bu dosya arşiv sınırına sığmıyor: {name} ({size} bayt; sınır {max} bayt)")
+}
+
 /// An existing part can be a live reservation or an interrupted operation.
 /// Leave it alone and try the same numbered names as for an occupied archive.
 fn reserve_archive(p: &Path, split: bool) -> Result<(PathBuf, PathBuf, File)> {
@@ -2405,6 +2731,388 @@ mod tests {
         assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
         let _ = fs::remove_dir_all(root.parent().unwrap());
         let _ = fs::remove_dir_all(&out);
+    }
+
+    // ---------------------------------------------------------- SF-025: limited independent archives
+
+    /// Extracts a part and checks every file in it against the source tree; returns its archive
+    /// names (sorted) so a caller can prove every item went to exactly one archive.
+    fn assert_part_matches(part: &Path, root: &Path, tag: &str) -> Vec<String> {
+        fn sha(path: &Path) -> [u8; 32] {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(fs::read(path).unwrap()).into()
+        }
+        let out = tmp(tag).join("cikti");
+        extract(part, &out, &mut |_| {}, &|| false).unwrap();
+        let base = root.parent().unwrap();
+        let mut names = Vec::new();
+        fn walk(dir: &Path, out: &Path, base: &Path, names: &mut Vec<String>) {
+            let mut children: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+            children.sort();
+            for p in children {
+                if p.is_dir() {
+                    walk(&p, out, base, names);
+                    continue;
+                }
+                let rel = p.strip_prefix(out).unwrap();
+                let src = base.join(rel);
+                // the same bytes: an identical SHA-256, and the size the source has
+                assert_eq!(sha(&p), sha(&src), "{}", rel.display());
+                names.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        walk(&out, &out, base, &mut names);
+        names.sort();
+        names
+    }
+
+    /// Bytes Deflate cannot make smaller: the high bits of a full-period linear generator.
+    fn noise(len: usize, seed: u64) -> Vec<u8> {
+        let mut s = seed | 1;
+        (0..len)
+            .map(|_| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (s >> 33) as u8
+            })
+            .collect()
+    }
+
+    /// `n` files of a few bytes each, half of them in a subfolder.
+    fn many_files(tag: &str, n: usize) -> PathBuf {
+        let root = tmp(tag).join("proje");
+        fs::create_dir_all(root.join("alt")).unwrap();
+        for i in 0..n {
+            let dir = if i % 2 == 0 { root.clone() } else { root.join("alt") };
+            fs::write(dir.join(format!("f{i:05}.txt")), format!("içerik {i}\n")).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn limited_archives_split_by_file_count() {
+        let root = many_files("sf025-count", 10);
+        let out = tmp("sf025-count-out");
+        let dest = out.join("arsiv.zip");
+        let limits = SplitLimits { max_files: Some(3), max_bytes: None };
+        let parts = compress_zip_parts(&[root.clone()], &dest, 1, &CompressOptions::default(), limits, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(parts.iter().map(|p| p.files).collect::<Vec<_>>(), vec![3, 3, 3, 1]);
+        assert_eq!(parts.len(), 4);
+        let mut seen = Vec::new();
+        for (i, p) in parts.iter().enumerate() {
+            assert_eq!(p.path, out.join(format!("arsiv-{}.zip", i + 1)));
+            assert!(p.archive_bytes > 0);
+            // every archive opens on its own and keeps the folders above its files
+            let listed = list(&p.path).unwrap();
+            assert!(listed.iter().any(|e| e.path == "proje" && e.is_dir), "{:?}", listed);
+            seen.extend(assert_part_matches(&p.path, &root, &format!("sf025-count-x{i}")));
+        }
+        seen.sort();
+        let mut want: Vec<String> = (0..10)
+            .map(|i| {
+                let dir = if i % 2 == 0 { "proje" } else { "proje/alt" };
+                format!("{dir}/f{i:05}.txt")
+            })
+            .collect();
+        want.sort();
+        assert_eq!(seen, want, "every file exactly once");
+        assert_eq!(fs::read_dir(&out).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "part")).count(), 0);
+    }
+
+    #[test]
+    fn limited_archives_never_pass_the_finished_size() {
+        let root = tmp("sf025-size").join("proje");
+        fs::create_dir_all(root.join("alt/derin")).unwrap();
+        // compressible and incompressible data, so the boundary is not simply "one file per part"
+        let text = "satır satır tekrar eden metin\n".repeat(400);
+        for i in 0..6 {
+            fs::write(root.join(format!("metin{i}.txt")), &text).unwrap();
+            let noise = noise(40_000, i as u64 + 1);
+            fs::write(root.join("alt").join(format!("gurultu{i}.bin")), noise).unwrap();
+            fs::write(root.join("alt/derin").join(format!("k{i}.txt")), format!("kısa {i}")).unwrap();
+        }
+        let out = tmp("sf025-size-out");
+        let dest = out.join("sinirli.zip");
+        let limit = 120_000;
+        let limits = SplitLimits { max_files: None, max_bytes: Some(limit) };
+        let parts = compress_zip_parts(&[root.clone()], &dest, 1, &CompressOptions::default(), limits, &mut |_| {}, &|| false).unwrap();
+        assert!(parts.len() > 1, "the limit must have split the run");
+        let mut seen = Vec::new();
+        for (i, p) in parts.iter().enumerate() {
+            let real = fs::metadata(&p.path).unwrap().len();
+            assert!(real <= limit, "part {} is {real} bytes, limit {limit}", p.path.display());
+            assert_eq!(real, p.archive_bytes);
+            seen.extend(assert_part_matches(&p.path, &root, &format!("sf025-size-x{i}")));
+        }
+        seen.sort();
+        let mut want: Vec<String> = Vec::new();
+        for i in 0..6 {
+            want.push(format!("proje/metin{i}.txt"));
+            want.push(format!("proje/alt/gurultu{i}.bin"));
+            want.push(format!("proje/alt/derin/k{i}.txt"));
+        }
+        want.sort();
+        assert_eq!(seen, want);
+    }
+
+    #[test]
+    fn a_size_limit_equal_to_the_archive_holds_it_in_one_archive() {
+        let root = make_tree();
+        let out = tmp("sf025-exact");
+        let single = compress(std::slice::from_ref(&root), &out.join("tek.zip"), Format::Zip, 1, &mut |_| {}, &|| false).unwrap();
+        let size = single.archive_bytes;
+        let limits = SplitLimits { max_files: None, max_bytes: Some(size) };
+        let parts = compress_zip_parts(std::slice::from_ref(&root), &out.join("sinir.zip"), 1, &CompressOptions::default(), limits, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(parts.len(), 1, "the whole selection fits exactly");
+        assert_eq!(parts[0].archive_bytes, size, "the predicted size is the real one");
+        let limits = SplitLimits { max_files: None, max_bytes: Some(size - 1) };
+        let parts = compress_zip_parts(std::slice::from_ref(&root), &out.join("bir-eksik.zip"), 1, &CompressOptions::default(), limits, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(parts.len(), 2, "one byte less needs a second archive");
+        assert!(parts.iter().all(|p| p.archive_bytes <= size - 1));
+        let mut seen = Vec::new();
+        for (i, p) in parts.iter().enumerate() {
+            seen.extend(assert_part_matches(&p.path, &root, &format!("sf025-exact-x{i}")));
+        }
+        seen.sort();
+        let want: Vec<String> = ["proje/a.txt", "proje/big.bin", "proje/sub/b.txt", "proje/sub/deep/c.txt"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(seen, want, "every file once");
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn a_file_that_cannot_fit_names_itself() {
+        let out = tmp("sf025-too-big");
+        let root = out.join("proje");
+        fs::create_dir_all(&root).unwrap();
+        let noise = noise(200_000, 7);
+        fs::write(root.join("buyuk.bin"), noise).unwrap();
+        fs::write(root.join("kucuk.txt"), b"kucuk").unwrap();
+        let dest = out.join("arsiv.zip");
+        let limits = SplitLimits { max_files: None, max_bytes: Some(4096) };
+        let err = compress_zip_parts(std::slice::from_ref(&root), &dest, 1, &CompressOptions::default(), limits, &mut |_| {}, &|| false).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("buyuk.bin"), "the message names the file: {text}");
+        let leftovers: Vec<_> = fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(leftovers.iter().all(|n| n != "arsiv-1.zip" && n != "arsiv.zip"), "{leftovers:?}");
+        fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn file_count_and_size_limits_work_together() {
+        let root = many_files("sf025-both", 9);
+        let out = tmp("sf025-both-out");
+        let dest = out.join("iki.zip");
+        // two files per archive, and enough room for both
+        let limits = SplitLimits { max_files: Some(2), max_bytes: Some(10 << 20) };
+        let parts = compress_zip_parts(&[root.clone()], &dest, 1, &CompressOptions::default(), limits, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(parts.iter().map(|p| p.files).collect::<Vec<_>>(), vec![2, 2, 2, 2, 1]);
+        // a size limit that bites first keeps the count below the limit
+        let limits = SplitLimits { max_files: Some(9), max_bytes: Some(600) };
+        let parts = compress_zip_parts(&[root.clone()], &out.join("uc.zip"), 1, &CompressOptions::default(), limits, &mut |_| {}, &|| false).unwrap();
+        assert!(parts.len() > 1);
+        assert!(parts.iter().all(|p| p.files <= 9 && p.archive_bytes <= 600));
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+        fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn empty_folders_are_kept_and_every_archive_carries_its_folders() {
+        let root = make_tree();
+        let out = tmp("sf025-folders");
+        let dest = out.join("klasor.zip");
+        let limits = SplitLimits { max_files: Some(1), max_bytes: None };
+        let parts = compress_zip_parts(std::slice::from_ref(&root), &dest, 1, &CompressOptions::default(), limits, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(parts.len(), 4, "four files, one each");
+        let mut empty_seen = 0;
+        let mut deep_ok = false;
+        for p in &parts {
+            let listed = list(&p.path).unwrap();
+            assert!(listed.iter().any(|e| e.path == "proje" && e.is_dir), "{:?}", p.path);
+            empty_seen += listed.iter().filter(|e| e.path == "proje/empty" && e.is_dir).count();
+            if listed.iter().any(|e| e.path == "proje/sub/deep/c.txt") {
+                for dir in ["proje/sub", "proje/sub/deep"] {
+                    assert!(listed.iter().any(|e| e.path == dir && e.is_dir), "{dir} missing in {}", p.path.display());
+                }
+                deep_ok = true;
+            }
+        }
+        assert_eq!(empty_seen, 1, "the empty folder belongs to exactly one archive");
+        assert!(deep_ok);
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+        fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_no_longer_fits_starts_the_next_archive() {
+        let root = tmp("sf025-late-dir").join("proje");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.bin"), noise(50_000, 7)).unwrap();
+        let out = tmp("sf025-late-dir-out");
+        // the size of the archive holding only the folder and the file
+        let first = out.join("once.zip");
+        let parts = compress_zip_parts(std::slice::from_ref(&root), &first, 1, &CompressOptions::default(), SplitLimits { max_files: None, max_bytes: Some(1 << 20) }, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(parts.len(), 1);
+        let one = parts[0].archive_bytes;
+        // an empty folder that sorts after the file: at exactly `one` bytes it has no room left
+        fs::create_dir_all(root.join("zzz")).unwrap();
+        let dest = out.join("gec.zip");
+        let limits = SplitLimits { max_files: None, max_bytes: Some(one) };
+        let parts = compress_zip_parts(&[root.clone()], &dest, 1, &CompressOptions::default(), limits, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(parts.len(), 2, "the folder starts the next archive instead of failing the run");
+        assert!(parts.iter().all(|p| p.archive_bytes <= one), "{:?}", parts);
+        let listed = list(&parts[1].path).unwrap();
+        assert!(listed.iter().any(|e| e.path == "proje/zzz" && e.is_dir), "{listed:?}");
+        assert!(listed.iter().any(|e| e.path == "proje" && e.is_dir), "the folder above it too");
+        assert!(assert_part_matches(&parts[0].path, &root, "sf025-late-dir-x0").contains(&"proje/a.bin".to_string()));
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+        fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn two_sources_with_the_same_name_stay_apart() {
+        let out = tmp("sf025-names");
+        let (a, b) = (out.join("a"), out.join("b"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("aynı ad.txt"), "birinci").unwrap();
+        fs::write(b.join("aynı ad.txt"), "ikinci").unwrap();
+        let dest = out.join("adlar.zip");
+        let limits = SplitLimits { max_files: Some(1), max_bytes: None };
+        let parts = compress_zip_parts(&[a.join("aynı ad.txt"), b.join("aynı ad.txt")], &dest, 1, &CompressOptions::default(), limits, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(parts.len(), 2);
+        let mut names: Vec<String> = parts.iter().flat_map(|p| list(&p.path).unwrap().into_iter().map(|e| e.path)).collect();
+        names.sort();
+        assert_eq!(names, vec!["aynı ad (2).txt".to_string(), "aynı ad.txt".to_string()]);
+        fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn cancel_leaves_only_complete_archives() {
+        let root = many_files("sf025-cancel", 8);
+        let out = tmp("sf025-cancel-out");
+        let dest = out.join("iptal.zip");
+        let limits = SplitLimits { max_files: Some(2), max_bytes: None };
+        let n = std::cell::Cell::new(0);
+        let cancelled = || {
+            n.set(n.get() + 1);
+            n.get() > 6
+        };
+        let err = compress_zip_parts(&[root.clone()], &dest, 1, &CompressOptions::default(), limits, &mut |_| {}, &cancelled).unwrap_err();
+        assert!(err.downcast_ref::<Cancelled>().is_some(), "{err:#}");
+        let mut complete = 0;
+        for e in fs::read_dir(&out).unwrap() {
+            let p = e.unwrap().path();
+            assert_eq!(p.extension().unwrap(), "zip", "a leftover part: {}", p.display());
+            // whatever is published must be a valid archive
+            assert!(!list(&p).unwrap().is_empty(), "{}", p.display());
+            complete += 1;
+        }
+        assert!(complete < 4, "cancel stopped the run");
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+        fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn an_existing_archive_name_is_never_replaced() {
+        let root = many_files("sf025-taken", 2);
+        let out = tmp("sf025-taken-out");
+        let taken = out.join("dolu-1.zip");
+        fs::write(&taken, b"old archive").unwrap();
+        let dest = out.join("dolu.zip");
+        let limits = SplitLimits { max_files: Some(1), max_bytes: None };
+        let parts = compress_zip_parts(&[root.clone()], &dest, 1, &CompressOptions::default(), limits, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(fs::read(&taken).unwrap(), b"old archive");
+        assert_eq!(parts[0].path, out.join("dolu-1 (2).zip"));
+        assert_eq!(parts[1].path, out.join("dolu-2.zip"));
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+        fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn a_password_limits_the_finished_size_too() {
+        let root = tmp("sf025-pw").join("proje");
+        fs::create_dir_all(&root).unwrap();
+        for i in 0..5 {
+            let noise = noise(30_000, i as u64 + 11);
+            fs::write(root.join(format!("s{i}.bin")), noise).unwrap();
+        }
+        let out = tmp("sf025-pw-out");
+        let dest = out.join("gizli.zip");
+        let opts = CompressOptions { password: Some("parola".into()), ..CompressOptions::default() };
+        let limit = 90_000;
+        let limits = SplitLimits { max_files: None, max_bytes: Some(limit) };
+        let parts = compress_zip_parts(std::slice::from_ref(&root), &dest, 1, &opts, limits, &mut |_| {}, &|| false).unwrap();
+        assert!(parts.len() > 1, "the encrypted run must have split");
+        for p in &parts {
+            let real = fs::metadata(&p.path).unwrap().len();
+            assert!(real <= limit, "{} is {real} bytes", p.path.display());
+            // WinZip AES keeps the names readable but every file encrypted
+            assert!(list(&p.path).unwrap().iter().all(|e| e.is_dir || e.encrypted), "{}", p.path.display());
+            let back = tmp("sf025-pw-read").join("x");
+            extract_with(&p.path, &back, &Options { password: Some("parola".into()), ..Options::default() }, &mut |_| {}, &|| false).unwrap();
+        }
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+        fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn no_limits_write_the_plain_name() {
+        let root = many_files("sf025-plain", 3);
+        let out = tmp("sf025-plain-out");
+        let dest = out.join("tek.zip");
+        let parts = compress_zip_parts(&[root.clone()], &dest, 1, &CompressOptions::default(), SplitLimits::default(), &mut |_| {}, &|| false).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].path, dest);
+        assert_eq!(parts[0].files, 3);
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+        fs::remove_dir_all(&out).unwrap();
+    }
+
+    #[test]
+    fn limits_refuse_multi_volume_parts() {
+        let root = many_files("sf025-vol", 2);
+        let out = tmp("sf025-vol-out");
+        let opts = CompressOptions { volume_size: Some(1 << 20), ..CompressOptions::default() };
+        let limits = SplitLimits { max_files: Some(1), max_bytes: None };
+        let err = compress_zip_parts(&[root.clone()], &out.join("v.zip"), 1, &opts, limits, &mut |_| {}, &|| false).unwrap_err();
+        assert!(format!("{err:#}").contains("Parçalara bölme"), "{err:#}");
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+        fs::remove_dir_all(&out).unwrap();
+    }
+
+    /// The sizes the request asked to try. Run with `-- --ignored` (a thousand files is slow in a
+    /// debug build, ten thousand slower still).
+    #[test]
+    #[ignore = "10 000 files: run by hand (see BENCHMARKS.md)"]
+    fn one_ten_hundred_a_thousand_and_ten_thousand_files_split_by_size() {
+        for n in [1usize, 10, 100, 1000, 10_000] {
+            let root = many_files(&format!("sf025-many{n}"), n);
+            let out = tmp(&format!("sf025-many{n}-out"));
+            let dest = out.join("cok.zip");
+            let limits = SplitLimits { max_files: None, max_bytes: Some(64 << 10) };
+            let parts = compress_zip_parts(&[root.clone()], &dest, 1, &CompressOptions::default(), limits, &mut |_| {}, &|| false).unwrap();
+            let files: u64 = parts.iter().map(|p| p.files).sum();
+            assert_eq!(files, n as u64, "{n} files in {} archives", parts.len());
+            for p in &parts {
+                assert!(fs::metadata(&p.path).unwrap().len() <= 64 << 10, "{}", p.path.display());
+            }
+            // every archive opens on its own and gives its files back byte for byte (SHA-256)
+            let mut seen = Vec::new();
+            for (i, p) in parts.iter().enumerate() {
+                seen.extend(assert_part_matches(&p.path, &root, &format!("sf025-many{n}-x{i}")));
+            }
+            seen.sort();
+            seen.dedup();
+            assert_eq!(seen.len(), n, "{n} files, each in exactly one archive");
+            eprintln!(
+                "{n} files -> {} archives, {} bytes (limit 65536 each)",
+                parts.len(),
+                parts.iter().map(|p| p.archive_bytes).sum::<u64>()
+            );
+            let _ = fs::remove_dir_all(root.parent().unwrap());
+            fs::remove_dir_all(&out).unwrap();
+        }
     }
 
     #[test]

@@ -793,3 +793,47 @@ delete operations. See BENCHMARKS and VALIDATION. No product behavior change.
 See STINGER_DOWNLOAD_ARCHITECTURE.md and BENCHMARKS. The official source is a
 separate Rust workspace; client and catalog updates do not replace the engine.
 Isolated HTTP tests only. No added dependency or browser registration.
+
+## SF-025 — independent ZIP archives under limits
+
+`crates/rf-archive/src/{lib,zipwrite}.rs` add `SplitLimits { max_files, max_bytes }`
+and `compress_zip_parts`: the selection is walked once (folders kept, junctions
+and symlinks skipped) and filled into separate ZIP archives, each at most
+`max_files` files and at most `max_bytes` **finished** bytes — compressed data,
+local headers, central directory and AES overhead included. Unlike
+`CompressOptions::volume_size` these are independent archives, not volumes of
+one; the two limits are independent and may be used together, and `0`/`None`
+means no limit. The legacy count mode (`compress_opts_split`, `archive_ranges`)
+and the multi-volume mode are untouched; a request that asks for both is
+refused.
+
+The split writer (`zipwrite.rs`) keeps the exact central-directory length of
+every entry and predicts the ZIP64 end records, so a part is closed only when
+its real size stays within the limit. A file too large to be held in memory is
+streamed into the current archive and, when it does not fit, truncated and
+written once more into the next one; an in-memory file is never compressed
+twice. An archive that starts in the middle of a tree repeats the folder
+entries above its first file, so each one opens on its own. Every part is
+reserved as a `.part` file and published under a free name (never replacing an
+existing archive); a cancelled or failed run removes its unfinished part and
+leaves the completed archives. A single file that cannot fit even alone stops
+the run with its name.
+
+The dialog (`rf-app/src/ctx_menu.rs`) adds "most files per archive", "most
+bytes per archive" and a KB/MB/GB unit; `status_center::compress_zip_limited`
+runs it on a worker with the usual progress, pause and cancel. Limits are
+offered for ZIP only (refused with 7z/RAR, with "split into parts" and with the
+independent-archive count, which are other ways to make several archives).
+Tests: `limited_archives_split_by_file_count`,
+`limited_archives_never_pass_the_finished_size`,
+`a_size_limit_equal_to_the_archive_holds_it_in_one_archive`,
+`a_file_that_cannot_fit_names_itself`, `file_count_and_size_limits_work_together`,
+`empty_folders_are_kept_and_every_archive_carries_its_folders`,
+`a_folder_that_no_longer_fits_starts_the_next_archive`,
+`two_sources_with_the_same_name_stay_apart`, `cancel_leaves_only_complete_archives`,
+`an_existing_archive_name_is_never_replaced`, `a_password_limits_the_finished_size_too`,
+`no_limits_write_the_plain_name`, `limits_refuse_multi_volume_parts`, the ignored
+`one_ten_hundred_a_thousand_and_ten_thousand_files_split_by_size`, and
+`ctx_menu::limit_tests` for the dialog fields (including which combinations the
+dialog refuses). Each part is extracted again and compared with its sources by
+SHA-256. Measurements in BENCHMARKS.

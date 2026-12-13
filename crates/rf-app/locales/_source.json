@@ -15795,5 +15795,65 @@
   "key": "Dosyalar bu pencereden sonra değişti; karşılaştırmalar yenilendi. Devam ederse güncel dosyalar kullanılır.",
   "tr": "Dosyalar bu pencereden sonra değişti; karşılaştırmalar yenilendi. Devam ederse güncel dosyalar kullanılır.",
   "en": "The files changed after this window opened; comparisons were refreshed. Continuing uses the current files."
+ },
+ {
+  "id": "8a64e73e",
+  "key": "Güvensiz arşiv girdisi (bağlantı)",
+  "tr": "Güvensiz arşiv girdisi (bağlantı)",
+  "en": "Unsafe archive entry (linked folder)"
+ },
+ {
+  "id": "a87f81b1",
+  "key": "Arşiv başına en çok dosya",
+  "tr": "Arşiv başına en çok dosya",
+  "en": "Most files per archive"
+ },
+ {
+  "id": "337591b6",
+  "key": "Arşiv başına en çok boyut",
+  "tr": "Arşiv başına en çok boyut",
+  "en": "Most bytes per archive"
+ },
+ {
+  "id": "ded71b5a",
+  "key": "Boyut birimi",
+  "tr": "Boyut birimi",
+  "en": "Size unit"
+ },
+ {
+  "id": "af8dfe07",
+  "key": "0 = sınırsız",
+  "tr": "0 = sınırsız",
+  "en": "0 = no limit"
+ },
+ {
+  "id": "7bded006",
+  "key": "Dosya sınırı 0 ile 10000000 arasında bir tam sayı olmalı",
+  "tr": "Dosya sınırı 0 ile 10000000 arasında bir tam sayı olmalı",
+  "en": "The file limit must be a whole number from 0 to 10000000"
+ },
+ {
+  "id": "152f51f9",
+  "key": "Boyut sınırı 0 ile 1000000 arasında bir tam sayı olmalı",
+  "tr": "Boyut sınırı 0 ile 1000000 arasında bir tam sayı olmalı",
+  "en": "The size limit must be a whole number from 0 to 1000000"
+ },
+ {
+  "id": "64d2818c",
+  "key": "Dosya ve boyut sınırları parçalara bölmeyle birlikte kullanılamaz",
+  "tr": "Dosya ve boyut sınırları parçalara bölmeyle birlikte kullanılamaz",
+  "en": "The file and size limits cannot be used with splitting into parts"
+ },
+ {
+  "id": "7a730751",
+  "key": "Dosya ve boyut sınırları bağımsız arşiv sayısıyla birlikte kullanılamaz",
+  "tr": "Dosya ve boyut sınırları bağımsız arşiv sayısıyla birlikte kullanılamaz",
+  "en": "The file and size limits cannot be used with the archive count"
+ },
+ {
+  "id": "fa63378b",
+  "key": "Dosya ve boyut sınırları yalnızca ZIP için geçerlidir",
+  "tr": "Dosya ve boyut sınırları yalnızca ZIP için geçerlidir",
+  "en": "The file and size limits work only for ZIP"
  }
 ]

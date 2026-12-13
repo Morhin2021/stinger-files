@@ -33,6 +33,8 @@ oem_cp = "2"
 
 [dev-dependencies]
 crc32fast.workspace = true
+# the tests compare extracted files with their sources by SHA-256
+sha2.workspace = true
 # the ISO writer is only used to build test images
 hadris-iso = { workspace = true, features = ["write"] }
 hadris-fs = { workspace = true, features = ["std"] }

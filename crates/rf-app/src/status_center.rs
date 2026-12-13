@@ -1530,6 +1530,23 @@ pub fn compress_opts_split(cx: &mut App, sources: Vec<std::path::PathBuf>, dest:
     });
 }
 
+/// Creates independent ZIP archives under limits (SF-025): each one holds at most `limits.max_files`
+/// files and takes at most `limits.max_bytes` bytes once finished (headers, central directory and
+/// encryption included). Unlike [`compress_opts_split`] the selection is not divided by count: the
+/// walk fills one archive after another, and each one opens on its own.
+pub fn compress_zip_limited(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, level: u32, opts: rf_archive::CompressOptions, limits: rf_archive::SplitLimits) {
+    let title = format!("{} {} → {}", t!("Sıkıştırılıyor:"), named(&sources), short(&dest));
+    start(cx, title, move |t| {
+        let cancel = t.cancel.clone();
+        let mut prog = archive_progress(&t);
+        match rf_archive::compress_zip_parts(&sources, &dest, level, &opts, limits, &mut prog, &|| cancel.load(Ordering::Relaxed)) {
+            Ok(_) => Ok(true),
+            Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(false),
+            Err(e) => Err(e),
+        }
+    });
+}
+
 /// RAR through WinRAR's Rar.exe (`level` 0…9).
 pub fn compress_rar(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, level: u32, password: Option<String>) {
     compress_rar_split(cx, sources, dest, level, password, 1)

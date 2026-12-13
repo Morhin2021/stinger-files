@@ -6712,6 +6712,7 @@ dependencies = [
  "oem_cp",
  "rarchive",
  "sevenz-rust2",
+ "sha2 0.10.9",
  "tar",
  "windows 0.62.2",
  "zip 9.3.0",

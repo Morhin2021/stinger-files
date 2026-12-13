@@ -464,3 +464,35 @@ Independent run `%TEMP%\opencode\sf023b-val-20261213-143626-fd9a9a`:
 1135 rows, hunk/character hashes, 25 binary rows and overlap flags verified.
 Pre-existing destination rejected with exit 2; 31 output digests unchanged.
 Word diff content and semantic review not validated by these checks.
+
+## SF-025 — limited independent archives
+
+Windows 11 Pro 26200, Ryzen 9 9900X3D, 61.4 GiB. Debug test build (`cargo test`,
+no `--release`), working tree on 6c2e2a21. Command:
+`cargo test -p rf-archive --lib one_ten_hundred -- --ignored --nocapture`.
+
+| Files | Archives at 64 KiB each | Bytes written | Time |
+|---:|---:|---:|---:|
+| 1 | 1 | 378 | — |
+| 10 | 1 | 1642 | — |
+| 100 | 1 | 14332 | — |
+| 1000 | 3 | 142502 | — |
+| 10000 | 22 | 1433074 | — |
+
+The whole run (11111 files, each archive extracted again and every file
+compared by SHA-256) finished in 6.36 s. 10000 files at 64 KiB per archive
+produced 22 archives, none over the limit; 1000 files fitted in 3. An archive
+that is split by count (1 file each) and by size is checked in the other SF-025
+tests with a few files, a 120000-byte limit, an exact-size limit and a
+password. No release-build throughput, live window, pause during a real GUI run
+or network path measured here.
+
+Independent runs on the final commit (stinger-tester, logs under
+`%TEMP%\opencode\sf025-verify-20261213-175539` and `...-180435`): rf-archive 90
+passed / 2 ignored, rf-app 1345 passed / 17 ignored, rf-core 481 passed, rf-win
+2491 passed / 3 failed (the same three tests fail on the parent 6c2e2a21),
+`i18n_source.py --check` 0 new / 0 gone, `cargo check -p rf-app --all-targets`
+with no errors. One parallel rf-app run failed
+`transfer_view::tests::speeds_are_in_the_apps_own_sizes` (language-dependent
+unit word); it passed alone and on the repeated run, and that file is untouched
+by SF-025.

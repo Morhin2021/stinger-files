@@ -1441,6 +1441,111 @@ fn compress(cx: &mut App, items: Vec<PathBuf>, format: rf_archive::Format) {
     crate::status_center::compress(cx, items, dest, format);
 }
 
+/// SF-025: a limit field the dialog refuses (the caller turns it into a message in the user's
+/// language, so this stays a pure function the tests can call).
+#[derive(Debug, PartialEq)]
+enum LimitError {
+    Files,
+    Size,
+}
+
+/// SF-025: the dialog's two limit fields as limits. 0 (or an empty field) is "no limit"; the unit is
+/// 0 = KB, 1 = MB, 2 = GB (1 KB = 1024 bytes). Text that is not a whole number in range is refused,
+/// so the dialog stays open with a message instead of silently changing the request.
+fn split_limits(max_files: &str, max_size: &str, unit: usize) -> Result<rf_archive::SplitLimits, LimitError> {
+    fn number(text: &str, max: usize, which: LimitError) -> Result<usize, LimitError> {
+        let text = text.trim();
+        // a cleared field asks for no limit, the same as the "0" it opened with
+        if text.is_empty() {
+            return Ok(0);
+        }
+        text.parse::<usize>().ok().filter(|n| *n <= max).ok_or(which)
+    }
+    let files = number(max_files, 10_000_000, LimitError::Files)?;
+    let size = number(max_size, 1_000_000, LimitError::Size)?;
+    let unit = [1u64 << 10, 1 << 20, 1 << 30][unit.min(2)];
+    Ok(rf_archive::SplitLimits { max_files: (files > 0).then_some(files), max_bytes: (size > 0).then_some(size as u64 * unit) })
+}
+
+/// SF-025: why the limits cannot go with this request, or `None` when they can. Each refusal names
+/// the row that is another way of asking for several archives, so one request never asks for two.
+fn limits_refusal(
+    limits: rf_archive::SplitLimits,
+    volume_size: Option<u64>,
+    archive_count: usize,
+    format: Option<rf_archive::Format>,
+) -> Option<&'static str> {
+    if !limits.any() {
+        return None;
+    }
+    if volume_size.is_some() {
+        return Some("Dosya ve boyut sınırları parçalara bölmeyle birlikte kullanılamaz");
+    }
+    if archive_count != 1 {
+        return Some("Dosya ve boyut sınırları bağımsız arşiv sayısıyla birlikte kullanılamaz");
+    }
+    if !matches!(format, Some(rf_archive::Format::Zip)) {
+        return Some("Dosya ve boyut sınırları yalnızca ZIP için geçerlidir");
+    }
+    None
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::{limits_refusal, split_limits, LimitError};
+    use rf_archive::{Format, SplitLimits};
+
+    #[test]
+    fn the_limits_only_go_with_one_zip_request() {
+        let limits = SplitLimits { max_files: Some(100), max_bytes: None };
+        // the only combination that starts the limited writer
+        assert_eq!(limits_refusal(limits, None, 1, Some(Format::Zip)), None);
+        // each of the other rows is a different way of asking for several archives
+        assert_eq!(
+            limits_refusal(limits, Some(1 << 20), 1, Some(Format::Zip)),
+            Some("Dosya ve boyut sınırları parçalara bölmeyle birlikte kullanılamaz")
+        );
+        assert_eq!(
+            limits_refusal(limits, None, 2, Some(Format::Zip)),
+            Some("Dosya ve boyut sınırları bağımsız arşiv sayısıyla birlikte kullanılamaz")
+        );
+        for fmt in [Some(Format::SevenZ), Some(Format::TarZst), Some(Format::Tar), None] {
+            assert_eq!(limits_refusal(limits, None, 1, fmt), Some("Dosya ve boyut sınırları yalnızca ZIP için geçerlidir"), "{fmt:?}");
+        }
+        // no limit: the legacy count and volume modes keep their own rules
+        assert_eq!(limits_refusal(SplitLimits::default(), Some(1 << 20), 3, Some(Format::SevenZ)), None);
+    }
+
+    #[test]
+    fn the_limit_fields_mean_bytes_in_the_chosen_unit() {
+        // what the dialog opens with: no limit at all
+        let none = split_limits("0", "0", 1).unwrap();
+        assert_eq!((none.max_files, none.max_bytes), (None, None));
+        assert!(!none.any());
+        // a cleared field is "no limit" too
+        assert_eq!(split_limits("", " ", 0).unwrap(), none);
+        // 1 KB / 1 MB / 1 GB are 1024-based, and only the limit that was given is set
+        assert_eq!(split_limits("7", "100", 0).unwrap().max_bytes, Some(100 << 10));
+        assert_eq!(split_limits("7", "100", 1).unwrap().max_bytes, Some(100 << 20));
+        assert_eq!(split_limits("7", "100", 2).unwrap().max_bytes, Some(100 << 30));
+        let files = split_limits("1000", "0", 1).unwrap();
+        assert_eq!((files.max_files, files.max_bytes), (Some(1000), None));
+        assert!(files.any());
+        // a row out of range falls back to the last unit (GB) rather than panicking
+        assert_eq!(split_limits("0", "1", 9).unwrap().max_bytes, Some(1 << 30));
+    }
+
+    #[test]
+    fn a_limit_that_is_not_a_number_in_range_is_refused() {
+        for text in ["-1", "1.5", "abc", "10000001"] {
+            assert_eq!(split_limits(text, "0", 1).unwrap_err(), LimitError::Files, "{text:?}");
+        }
+        assert_eq!(split_limits("0", "1000001", 1).unwrap_err(), LimitError::Size);
+        // the edges themselves are accepted
+        assert_eq!(split_limits("10000000", "1000000", 1).unwrap(), rf_archive::SplitLimits { max_files: Some(10_000_000), max_bytes: Some(1_000_000 << 20) });
+    }
+}
+
 /// Files' "Create archive" dialog: name, format and compression level.
 fn create_archive_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
     use crate::prompt::{Button, Choice, Kind, Number};
@@ -1459,6 +1564,19 @@ fn create_archive_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App)
         s.set_value("1", window, cx);
         s
     });
+    // SF-025: limits of one archive: at most N files and at most N KB / MB / GB once finished.
+    // 0 means "no limit" in both, so the dialog needs no extra switches.
+    let max_files_input = cx.new(|cx| {
+        let mut s = InputState::new(window, cx).placeholder("0");
+        s.set_value("0", window, cx);
+        s
+    });
+    let max_size_input = cx.new(|cx| {
+        let mut s = InputState::new(window, cx).placeholder("0");
+        s.set_value("0", window, cx);
+        s
+    });
+    let size_unit = std::rc::Rc::new(std::cell::Cell::new(1usize));
     // (None = RAR, WinRAR's format: offered only when its Rar.exe is installed)
     let mut formats = vec![
         ("ZIP", Some(rf_archive::Format::Zip)),
@@ -1490,15 +1608,15 @@ fn create_archive_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App)
             options: std::iter::once(SharedString::from(t!("Otomatik"))).chain(DICT_SIZES.iter().map(|(n, _)| SharedString::from(*n))).collect(),
             selected: dict.clone(),
         },
+        // SF-025: the unit of the "most bytes per archive" number (1 KB = 1024 bytes).
+        Choice { label: t!("Boyut birimi").into(), options: vec!["KB".into(), "MB".into(), "GB".into()], selected: size_unit.clone() },
     ];
     // Stinger: how many independent archives one "Create archive" writes (see status_center::compress_opts_split)
-    let numbers = vec![Number {
-        label: t!("Bağımsız arşiv sayısı").into(),
-        input: archives_input.clone(),
-        min: 1,
-        max: count.max(1),
-        presets: vec![1, 2, 4, 10],
-    }];
+    let numbers = vec![
+        Number { label: t!("Bağımsız arşiv sayısı").into(), input: archives_input.clone(), min: 1, max: count.max(1), presets: vec![1, 2, 4, 10] },
+        Number { label: t!("Arşiv başına en çok dosya").into(), input: max_files_input.clone(), min: 0, max: 10_000_000, presets: vec![0, 100, 1000, 10000] },
+        Number { label: t!("Arşiv başına en çok boyut").into(), input: max_size_input.clone(), min: 0, max: 1_000_000, presets: vec![0, 100, 700, 1000] },
+    ];
     let create = Button::new(t!("Oluştur"), Kind::Primary, move |name, window, cx| {
         let name = name.unwrap_or_default();
         let name = name.trim();
@@ -1521,6 +1639,15 @@ fn create_archive_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App)
             }
             _ => return Err(t!("Bağımsız arşiv sayısı pozitif bir tam sayı olmalı").into()),
         };
+        // SF-025: the limits. A number that is not one keeps the dialog open, like the count above.
+        let limits = match split_limits(&max_files_input.read(cx).value(), &max_size_input.read(cx).value(), size_unit.get()) {
+            Ok(l) => l,
+            Err(LimitError::Files) => return Err(t!("Dosya sınırı 0 ile 10000000 arasında bir tam sayı olmalı").into()),
+            Err(LimitError::Size) => return Err(t!("Boyut sınırı 0 ile 1000000 arasında bir tam sayı olmalı").into()),
+        };
+        if let Some(key) = limits_refusal(limits, volume_size, archive_count, fmt) {
+            return Err(crate::i18n::t(key).into());
+        }
         let Some(fmt) = fmt else {
             if volume_size.is_some() {
                 return Err(t!("RAR parçalara bölünemiyor; ZIP ya da 7z seçin").into());
@@ -1547,17 +1674,25 @@ fn create_archive_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App)
             let d = dest.clone();
             let finish: Finish = Rc::new(move |cx, pw| {
                 let opts = rf_archive::CompressOptions { password: Some(pw), ..opts.clone() };
-                crate::status_center::compress_opts_split(cx, items.clone(), dest.clone(), fmt, lvl, opts, archive_count)
+                if limits.any() {
+                    crate::status_center::compress_zip_limited(cx, items.clone(), dest.clone(), lvl, opts, limits)
+                } else {
+                    crate::status_center::compress_opts_split(cx, items.clone(), dest.clone(), fmt, lvl, opts, archive_count)
+                }
             });
             window.defer(cx, move |window, cx| archive_password(d, finish, None, window, cx));
             return Ok(());
         }
-        crate::status_center::compress_opts_split(cx, items.clone(), dest, fmt, lvl, opts, archive_count);
+        if limits.any() {
+            crate::status_center::compress_zip_limited(cx, items.clone(), dest, lvl, opts, limits);
+        } else {
+            crate::status_center::compress_opts_split(cx, items.clone(), dest, fmt, lvl, opts, archive_count);
+        }
         Ok(())
     });
     crate::prompt::show_with_numbers(
         t!("Arşiv oluştur"),
-        Some(format!("{} — {}", crate::i18n::items(count),t!("uzantı biçime göre eklenir"))),
+        Some(format!("{} — {} · {}", crate::i18n::items(count), t!("uzantı biçime göre eklenir"), t!("0 = sınırsız"))),
         Some((stem, t!("Arşiv adı").to_string())),
         choices,
         numbers,

@@ -325,3 +325,33 @@ Default index reproduced; independent extended index matched. Upstream:
 spans. See UPSTREAM_AUDIT for the direct vs cumulative counts. Semantic
 review remains open. Next SF-025: plan recursive independent archive batches
 without changing legacy count mode or weakening no-clobber publication.
+
+## SF-025 — independent ZIP archives under limits
+
+Implemented `SplitLimits` and `compress_zip_parts` in rf-archive (a split ZIP
+writer that knows the exact finished size, including ZIP64 end records and the
+central directory), the AES path through the `zip` crate with an upper bound per
+entry, and the dialog fields plus `status_center::compress_zip_limited` in
+rf-app. Legacy count mode, multi-volume mode and the upstream updater are
+untouched. Local commits only; no push, install or live system change.
+
+Tests: `cargo test -p rf-archive --lib` 90 passed / 2 ignored (the 10000-file
+run is one of them and passed separately), `cargo test -p rf-app --lib`
+1345 passed / 17 ignored, `cargo test -p rf-core` 481 passed. `rf-win`:
+2491 passed, 3 failed — `default_fm::tests::enable_disable_in_scratch_key`,
+`dock::island::tests::a_popup_made_from_a_framed_window_has_no_frame_left`,
+`look::pdf::tests::renders_a_page`; all three fail on a clean `main` too
+(checked with `git stash`), so they are not SF-025 regressions.
+
+Known limits: the encrypted path can end a few dozen bytes per entry below the
+limit (upper bounds, never above); a streamed file larger than 64 MiB may be
+compressed twice at a boundary; an archive that holds only folders can appear
+when the size limit is smaller than the folder chain. Measurements in
+BENCHMARKS; the GUI was not exercised in a live window in this step.
+
+Test evidence and one flake: logs under `%TEMP%\opencode\sf025-verify-*`.
+`transfer_view::tests::speeds_are_in_the_apps_own_sizes` failed once in a
+parallel `cargo test -p rf-app --lib` ("44,0 МБ/sn": the unit word comes from
+the interface language) and passed alone and on the repeated full run. The test
+and `transfer_view.rs` are untouched by SF-025; its own comment records the
+race with the test that walks every language. Not fixed or skipped here.

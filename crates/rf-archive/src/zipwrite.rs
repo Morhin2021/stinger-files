@@ -11,10 +11,10 @@
 //!   stored (whatever is smaller), ZIP64 where sizes, offsets or the entry count need it.
 //! * No encryption here: a password goes through the `zip` crate (WinZip AES).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::SystemTime;
@@ -23,7 +23,7 @@ use anyhow::{Context, Result, bail};
 use flate2::Compression;
 use flate2::write::DeflateEncoder;
 
-use super::{CompressCtx, Item, timeconv};
+use super::{CompressCtx, CompressStats, Item, SplitLimits, timeconv};
 
 // tests use a small threshold so the streaming path runs on small files
 const IN_MEMORY: u64 = if cfg!(test) { 64 << 10 } else { 64 << 20 };
@@ -40,6 +40,7 @@ struct Packed {
 }
 
 /// What the writer needs to know about a written entry (for the central directory).
+#[derive(Clone)]
 struct Written {
     name: Vec<u8>,
     method: u16,
@@ -50,6 +51,9 @@ struct Written {
     dos: (u16, u16),
     unix: Option<u32>,
     is_dir: bool,
+    /// The local header was written with the ZIP64 extra field (streamed files always are), so its
+    /// length is 20 bytes more than the sizes alone would need.
+    local64: bool,
 }
 
 fn dos_time(t: Option<SystemTime>) -> (u16, u16) {
@@ -318,6 +322,7 @@ pub(crate) fn write(items: &[Item], file: File, part: &Path, level: u32, ctx: &m
                     dos: dos_time(item.mtime),
                     unix: unix_secs(item.mtime),
                     is_dir: item.is_dir,
+                    local64: false,
                 };
                 ctx.current = item.name.clone();
                 if item.is_dir {
@@ -376,6 +381,7 @@ pub(crate) fn write(items: &[Item], file: File, part: &Path, level: u32, ctx: &m
 fn stream_big<W: Write + Seek>(out: &mut Out<W>, w: &mut Written, item: &Item, level: u32, ctx: &mut CompressCtx) -> Result<()> {
     // ZIP64 header layout from the start, so the patch has room for any size
     w.method = if level == 0 { STORED } else { DEFLATE };
+    w.local64 = true;
     let header = local_header(w, true);
     out.put(&header)?;
     let data_start = out.pos;
@@ -418,6 +424,373 @@ fn stream_big<W: Write + Seek>(out: &mut Out<W>, w: &mut Written, item: &Item, l
     out.w.write_all(&patched)?;
     out.w.seek(SeekFrom::Start(end))?;
     Ok(())
+}
+
+// ------------------------------------------------- SF-025: independent archives under a limit
+
+/// One archive of a limited run: the reserved file, the entries written so far and the exact number
+/// of bytes its central directory will take.
+struct Part {
+    dest: PathBuf,
+    part: PathBuf,
+    out: Out<BufWriter<File>>,
+    written: Vec<Written>,
+    /// Sum of the central directory records of `written` (their exact lengths).
+    cd: u64,
+    /// Names already in this archive (a folder may be added again by [`roll`]).
+    names: HashSet<Vec<u8>>,
+    files: usize,
+    dirs: usize,
+    bytes: u64,
+}
+
+impl Drop for Part {
+    /// Only `finish` gives a part its final name; anything still here was cancelled or failed and
+    /// must never be left behind as an archive.
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.part);
+    }
+}
+
+/// The exact bytes an entry takes outside its data: its local header and its central directory
+/// record. `central_entry` decides the ZIP64 fields from the sizes and the offset, so the sum of
+/// these lengths is the central directory the archive will really have.
+fn cost(w: &Written) -> (u64, u64) {
+    let zip64 = w.local64 || w.size >= U32_MAX || w.packed >= U32_MAX;
+    (local_header(w, zip64).len() as u64, central_entry(w, false).len() as u64)
+}
+
+/// Bytes of the end records: the ZIP64 end of central directory and its locator when the counts or
+/// offsets need them, plus the plain end record.
+fn tail(pos: u64, cd: u64, entries: u64) -> u64 {
+    if entries >= 0xFFFF || pos >= U32_MAX || cd >= U32_MAX { 98 } else { 22 }
+}
+
+impl Part {
+    fn open(index: usize, part_name: &dyn Fn(usize) -> PathBuf) -> Result<Part> {
+        let (dest, part, file) = super::reserve_archive(&part_name(index), false)?;
+        Ok(Part {
+            dest,
+            part,
+            out: Out { w: BufWriter::with_capacity(1 << 20, file), pos: 0 },
+            written: Vec::new(),
+            cd: 0,
+            names: HashSet::new(),
+            files: 0,
+            dirs: 0,
+            bytes: 0,
+        })
+    }
+
+    /// Whether an entry that takes `local` bytes of local header, `data` bytes of data and `central`
+    /// bytes of central directory still keeps the finished archive within `max`.
+    fn fits(&self, local: u64, data: u64, central: u64, max: u64) -> bool {
+        let pos = self.out.pos + local + data;
+        let cd = self.cd + central;
+        pos + cd + tail(pos, cd, self.written.len() as u64 + 1) <= max
+    }
+
+    /// The size the archive would have if it were closed right now, with `central` more bytes of
+    /// central directory (for an entry already written into it).
+    fn size_with(&self, central: u64) -> u64 {
+        let cd = self.cd + central;
+        self.out.pos + cd + tail(self.out.pos, cd, self.written.len() as u64 + 1)
+    }
+
+    /// Drops everything written from `at` on (a big file that turned out not to fit).
+    fn truncate(&mut self, at: u64) -> Result<()> {
+        self.out.w.flush()?;
+        self.out.w.get_ref().set_len(at)?;
+        self.out.w.seek(SeekFrom::Start(at))?;
+        self.out.pos = at;
+        Ok(())
+    }
+
+    /// Writes the central directory and the end records, then gives the file its final name. A name
+    /// taken in the meantime is never replaced (`publish_new`). Called once per part: by `finish`,
+    /// or by [`stop`] to keep a part that already holds files.
+    fn publish(&mut self) -> Result<CompressStats> {
+        let cd_start = self.out.pos;
+        for w in &self.written {
+            let record = central_entry(w, false);
+            self.out.put(&record)?;
+        }
+        let cd_size = self.out.pos - cd_start;
+        let n = self.written.len() as u64;
+        if n >= 0xFFFF || cd_start >= U32_MAX || cd_size >= U32_MAX {
+            let z64 = self.out.pos;
+            let mut e = Le::default();
+            e.u32(0x0606_4b50).u64(44).u16(45).u16(45).u32(0).u32(0).u64(n).u64(n).u64(cd_size).u64(cd_start);
+            e.u32(0x0706_4b50).u32(0).u64(z64).u32(1);
+            self.out.put(&e.0)?;
+        }
+        let mut e = Le::default();
+        let c16 = |v: u64| if v >= 0xFFFF { 0xFFFF } else { v as u16 };
+        let c32 = |v: u64| if v >= U32_MAX { U32_MAX as u32 } else { v as u32 };
+        e.u32(0x0605_4b50).u16(0).u16(0).u16(c16(n)).u16(c16(n)).u32(c32(cd_size)).u32(c32(cd_start)).u16(0);
+        self.out.put(&e.0)?;
+        self.out.w.flush()?;
+        let archive_bytes = self.out.pos;
+        let dest = std::mem::take(&mut self.dest);
+        super::publish_new(&self.part, &dest).with_context(|| format!("Arşiv kaydedilemedi: {}", dest.display()))?;
+        Ok(CompressStats { path: dest, files: self.files as u64, dirs: self.dirs as u64, bytes: self.bytes, archive_bytes })
+    }
+
+    /// Closes the part for good: the last archive of a run.
+    fn finish(mut self) -> Result<CompressStats> {
+        self.publish()
+    }
+}
+
+/// Keeps the part that is open when a run stops because a file cannot fit anywhere: one that already
+/// holds files is closed and published, so the work done so far is not lost. A part with only
+/// folders is dropped (the next archive would write those folders again).
+fn stop(part: &mut Part, parts: &mut Vec<CompressStats>) -> Result<()> {
+    if part.files > 0 {
+        parts.push(part.publish()?);
+    }
+    Ok(())
+}
+
+/// The folder entry written for `name` at `offset`: one place for the prediction ([`dir_fits`],
+/// [`fits_fresh`]) and the real entry ([`put_dir`]), so the two can never disagree about the
+/// modification-time field or the name's trailing slash.
+fn dir_entry(name: &str, mtime: Option<SystemTime>, offset: u64) -> Written {
+    Written {
+        name: format!("{}/", name.trim_end_matches('/')).into_bytes(),
+        method: STORED,
+        crc: 0,
+        size: 0,
+        packed: 0,
+        offset,
+        dos: dos_time(mtime),
+        unix: unix_secs(mtime),
+        is_dir: true,
+        local64: false,
+    }
+}
+
+/// Whether a fresh archive holding the folders above `item` and `w` would stay within `max`. When
+/// this is false no later archive can take the entry either, so the run stops instead of trying.
+fn fits_fresh(w: &Written, item: &Item, max: u64) -> bool {
+    let mut pos = 0u64;
+    let mut cd = 0u64;
+    let mut n = 0u64;
+    for (name, mtime) in super::ancestors(item) {
+        let d = dir_entry(&name, mtime, pos);
+        let (local, central) = cost(&d);
+        pos += local;
+        cd += central;
+        n += 1;
+    }
+    let at = Written { offset: pos, ..w.clone() };
+    let (local, central) = cost(&at);
+    pos += local + at.packed;
+    cd += central;
+    pos + cd + tail(pos, cd, n + 1) <= max
+}
+
+/// Whether the folder entry `name` still fits in the open archive (a folder that is already there
+/// always does: [`put_dir`] writes nothing for it).
+fn dir_fits(part: &Part, name: &str, mtime: Option<SystemTime>, max: u64) -> bool {
+    let w = dir_entry(name, mtime, part.out.pos);
+    if part.names.contains(&w.name) {
+        return true;
+    }
+    let (local, central) = cost(&w);
+    part.fits(local, 0, central, max)
+}
+
+/// Writes one folder entry. Empty folders are kept, and [`roll`] writes the folders above a file
+/// again into the archive that starts with it, so every archive opens with the same relative paths.
+fn put_dir(part: &mut Part, name: &str, mtime: Option<SystemTime>, max: u64) -> Result<()> {
+    let w = dir_entry(name, mtime, part.out.pos);
+    if part.names.contains(&w.name) {
+        return Ok(());
+    }
+    let (local, central) = cost(&w);
+    if !part.fits(local, 0, central, max) {
+        bail!("Klasör arşiv sınırına sığmıyor: {}", name.trim_end_matches('/'));
+    }
+    part.out.put(&local_header(&w, false))?;
+    part.cd += central;
+    part.names.insert(w.name.clone());
+    part.written.push(w);
+    part.dirs += 1;
+    Ok(())
+}
+
+/// Closes the current archive and opens the next one. `file`: the file that will open it; the
+/// folders above it are written first, so an archive whose first file is deep in a tree still
+/// carries its paths.
+fn roll(part: &mut Part, parts: &mut Vec<CompressStats>, part_name: &dyn Fn(usize) -> PathBuf, file: &Item, max: u64) -> Result<()> {
+    let next = Part::open(parts.len() + 1, part_name)?;
+    let old = std::mem::replace(part, next);
+    parts.push(old.finish()?);
+    for (name, mtime) in super::ancestors(file) {
+        put_dir(part, &name, mtime, max)?;
+    }
+    Ok(())
+}
+
+/// [`write`] with limits (SF-025): fills an archive until the next file would pass `limits.max_files`
+/// or the finished archive would pass `limits.max_bytes`, then starts the next one.
+///
+/// Every file is compressed once: the pool packs them ahead in item order, and an archive boundary
+/// only changes where the packed bytes go. Only a file too big to be held in memory (over 64 MiB) is
+/// streamed into the current archive, so one that turns out not to fit is written a second time into
+/// the next one — at most one such file per boundary.
+pub(crate) fn write_split(
+    items: &[Item],
+    part_name: &dyn Fn(usize) -> PathBuf,
+    level: u32,
+    limits: SplitLimits,
+    ctx: &mut CompressCtx,
+) -> Result<Vec<CompressStats>> {
+    let max = limits.max_bytes.unwrap_or(u64::MAX);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 32);
+    let pool = Pool {
+        items,
+        level,
+        dispatch: Mutex::new(Dispatch { next: 0, reserved: 0 }),
+        room: Condvar::new(),
+        done: Mutex::new(BTreeMap::new()),
+        ready: Condvar::new(),
+        stop: AtomicBool::new(false),
+    };
+    let mut parts: Vec<CompressStats> = Vec::new();
+    let mut part = Part::open(0, part_name)?;
+    let res = std::thread::scope(|s| -> Result<()> {
+        for _ in 0..threads {
+            s.spawn(|| pool.worker());
+        }
+        let r = (|| -> Result<()> {
+            for (i, item) in items.iter().enumerate() {
+                if (ctx.cancelled)() {
+                    ctx.was_cancelled = true;
+                    bail!("iptal");
+                }
+                ctx.current = item.name.clone();
+                if item.is_dir {
+                    // a folder that no longer fits after this archive's files starts the next one
+                    // (only folders are tiny, so this needs a size limit close to the folder cost)
+                    if part.files > 0 && !dir_fits(&part, &item.name, item.mtime, max) {
+                        roll(&mut part, &mut parts, part_name, item, max)?;
+                    }
+                    put_dir(&mut part, &item.name, item.mtime, max)?;
+                    ctx.emit(false);
+                    continue;
+                }
+                // a file count limit starts the next archive before this file
+                if limits.max_files.is_some_and(|m| part.files >= m) {
+                    roll(&mut part, &mut parts, part_name, item, max)?;
+                }
+                let name = item.name.clone().into_bytes();
+                let (w, central) = if pool.in_memory(i) {
+                    let Some(p) = pool.take(i, ctx.cancelled) else {
+                        ctx.was_cancelled = true;
+                        bail!("iptal");
+                    };
+                    let p = p?;
+                    let mut w = Written {
+                        name,
+                        method: p.method,
+                        crc: p.crc,
+                        size: p.size,
+                        packed: p.data.len() as u64,
+                        offset: part.out.pos,
+                        dos: dos_time(item.mtime),
+                        unix: unix_secs(item.mtime),
+                        is_dir: false,
+                        local64: false,
+                    };
+                    let (mut local, mut central) = cost(&w);
+                    if !part.fits(local, w.packed, central, max) {
+                        if !fits_fresh(&w, item, max) {
+                            // no archive can hold it: keep what is complete and name the file
+                            stop(&mut part, &mut parts)?;
+                            bail!("{}", super::too_big_message(&item.name, w.size, max));
+                        }
+                        // the packed bytes are still here: the file is not compressed a second time
+                        roll(&mut part, &mut parts, part_name, item, max)?;
+                        w.offset = part.out.pos;
+                        (local, central) = cost(&w);
+                        if !part.fits(local, w.packed, central, max) {
+                            stop(&mut part, &mut parts)?;
+                            bail!("{}", super::too_big_message(&item.name, w.size, max));
+                        }
+                    }
+                    let zip64 = w.local64 || w.size >= U32_MAX || w.packed >= U32_MAX;
+                    part.out.put(&local_header(&w, zip64))?;
+                    part.out.put(&p.data).with_context(|| format!("Yazılamadı: {}", item.path.display()))?;
+                    ctx.done += w.size;
+                    drop(p);
+                    pool.release(i);
+                    (w, central)
+                } else {
+                    // a big file: its packed size is only known once it has been written
+                    let stored = Written {
+                        name,
+                        method: STORED,
+                        crc: 0,
+                        size: item.size,
+                        packed: item.size,
+                        offset: part.out.pos,
+                        dos: dos_time(item.mtime),
+                        unix: unix_secs(item.mtime),
+                        is_dir: false,
+                        local64: true,
+                    };
+                    let (local, central) = cost(&stored);
+                    // no room for even an empty entry: the file starts the next archive
+                    if !part.fits(local, 0, central, max) && part.files > 0 {
+                        roll(&mut part, &mut parts, part_name, item, max)?;
+                    }
+                    let mut w = Written { offset: part.out.pos, ..stored };
+                    let start = part.out.pos;
+                    stream_big(&mut part.out, &mut w, item, level, ctx)?;
+                    let (_, central) = cost(&w);
+                    if part.size_with(central) > max {
+                        part.truncate(start)?;
+                        ctx.done = ctx.done.saturating_sub(w.size);
+                        if !fits_fresh(&w, item, max) {
+                            stop(&mut part, &mut parts)?;
+                            bail!("{}", super::too_big_message(&item.name, w.size, max));
+                        }
+                        // the packed bytes are gone: this one file is read and compressed again
+                        roll(&mut part, &mut parts, part_name, item, max)?;
+                        let start = part.out.pos;
+                        w.offset = start;
+                        stream_big(&mut part.out, &mut w, item, level, ctx)?;
+                        let (_, central) = cost(&w);
+                        if part.size_with(central) > max {
+                            part.truncate(start)?;
+                            ctx.done = ctx.done.saturating_sub(w.size);
+                            stop(&mut part, &mut parts)?;
+                            bail!("{}", super::too_big_message(&item.name, w.size, max));
+                        }
+                        (w, central)
+                    } else {
+                        (w, central)
+                    }
+                };
+                part.cd += central;
+                part.bytes += w.size;
+                part.names.insert(w.name.clone());
+                part.written.push(w);
+                part.files += 1;
+                ctx.emit(false);
+            }
+            Ok(())
+        })();
+        // workers stop at their next file (after an error / cancel), or ran out of work
+        pool.stop.store(true, Ordering::Relaxed);
+        pool.room.notify_all();
+        r
+    });
+    res?;
+    parts.push(part.finish()?);
+    Ok(parts)
 }
 
 #[cfg(test)]

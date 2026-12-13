@@ -275,3 +275,7 @@ on top.
   unselected regular files now checks cancellation between reads, including TAR.
 - SF-023-B: extended the local upstream inventory through 1.2.1 and the pinned
   post-release main without merging upstream or changing the official updater.
+- SF-025: "Create archive" can fill independent ZIP archives up to a chosen
+  number of files and a chosen finished size (KB/MB/GB). Each archive opens on
+  its own, folders are repeated where needed, nothing is overwritten and a
+  cancelled run leaves only complete archives. A file that cannot fit is named.
