@@ -259,3 +259,5 @@ on top.
   SVG thumbnails from loading files named inside the drawing.
 - SF-024-F: Nearby rejects duplicate streams, incorrect lengths, invalid
   resume offsets and incomplete hashes before publishing received files.
+- SF-022-C: while a window is busy, file operations keep the latest progress
+  instead of queuing every file name. Conflict and retry questions stay in order.

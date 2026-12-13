@@ -360,3 +360,20 @@ received bytes for speed estimates. Final independent `cargo test --offline
 discovery disabled, temporary state and inbox. Log:
 `%TEMP%\opencode\sf-024f-verify-20261213-132106\cargo-test.log`.
 No physical devices, cancellation, mixed-version peers or GUI tested.
+
+## SF-022-C — stalled progress consumer
+
+Fresh debug test processes, 700,000 synthetic named events, no consumer until
+after the second sample. Private commit delta in bytes (not peak RSS):
+
+| Queue | Run 1 | Run 2 | Independent |
+|---|---:|---:|---:|
+| Old unbounded channel | 68,464,640 | 68,468,736 | 68,460,544 |
+| New EventSender | 4,096 | 4,096 | 4,096 |
+
+Set `SF022_QUEUE=old` or `new` for `cargo test --offline --locked -p rf-app
+--lib stalled_window_private_commit -- --ignored --nocapture`. First two pairs:
+`%TEMP%\opencode\sf022c-132756\bench.log`. Independent verification also passed
+5 targeted tests (4 rf-app, 1 rf-win, no rf-core match), including 4 concurrent
+producers and the wake-before-drain interval. No real GUI, disk deletion or
+bin activity. This measures only queue retention, not the reported 16.4 GB.

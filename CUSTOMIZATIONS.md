@@ -666,6 +666,14 @@ on early returns and probe resume paths off runtime workers. Missing offsets
 mean restart at zero. Tests: concurrent claims, overflow, JSON headers, link
 paths and local loopback including damaged partial recovery (BENCHMARKS).
 
+### SF-022-C — coalesce pending progress before waking the window
+
+`crates/rf-app/src/status_center.rs`: named updates bypassed time throttling
+and queued every file name. EventSender combines adjacent progress reports,
+retaining the latest nonzero total/count pair and latest supplied name.
+Ask, InUse and Done are never merged. Tests cover concurrent producers,
+wake delivery, reply order, shutdown and private commit (BENCHMARKS).
+
 ## SF-023 — upstream audit checkpoint
 
 `scripts/sf023_index.py` generates the file/hunk inventory without changing refs.

@@ -179,6 +179,55 @@ enum Ev {
     Done(Result<bool, String>),
 }
 
+#[derive(Default)]
+struct PendingEvents {
+    events: Vec<Ev>,
+    finished: bool,
+}
+
+#[derive(Clone)]
+struct EventSender {
+    pending: std::sync::Weak<parking_lot::Mutex<PendingEvents>>,
+    wake: mpsc::UnboundedSender<()>,
+}
+
+impl EventSender {
+    fn new(pending: &Arc<parking_lot::Mutex<PendingEvents>>) -> (Self, mpsc::UnboundedReceiver<()>) {
+        let (wake, rx) = mpsc::unbounded();
+        // Closing the window must drop unanswered reply senders even while workers wait.
+        (Self { pending: Arc::downgrade(pending), wake }, rx)
+    }
+
+    fn send(&self, event: Ev) -> Result<(), ()> {
+        let queue = self.pending.upgrade().ok_or(())?;
+        let mut pending = queue.lock();
+        if pending.finished || self.wake.is_closed() {
+            return Err(());
+        }
+        // SF-022-C: a stalled window needs one update, not every file name.
+        // Questions and completion stay in order and separate progress runs.
+        if let Some(Ev::Progress(total, done, name)) = pending.events.last_mut()
+            && let Ev::Progress(t, d, cur) = event
+        {
+            if t > 0 {
+                *total = t;
+                *done = d;
+            }
+            if cur.is_some() {
+                *name = cur;
+            }
+            return Ok(());
+        }
+        pending.finished = matches!(event, Ev::Done(_));
+        pending.events.push(event);
+        if pending.events.len() == 1 && self.wake.unbounded_send(()).is_err() {
+            pending.events.clear();
+            return Err(());
+        }
+        Ok(())
+    }
+}
+
 impl Ops {
     pub fn new(_: &mut Context<Self>) -> Self {
         Self::blank()
@@ -588,7 +637,8 @@ pub fn start_with_id(
     let bytes = Arc::new(ByteProgress::default());
     // questions about the operation go to the window it was started from
     let origin = cx.active_window();
-    let (tx, mut rx) = mpsc::unbounded::<Ev>();
+    let pending = Arc::default();
+    let (tx, mut rx) = EventSender::new(&pending);
     let (id, tick) = entity.update(cx, |ops, cx| {
         let id = ops.next;
         ops.next += 1;
@@ -616,7 +666,7 @@ pub fn start_with_id(
             let mut l = last.lock().unwrap();
             if cur.is_some() || l.elapsed() >= Duration::from_millis(50) || d >= t {
                 *l = Instant::now();
-                let _ = ptx.unbounded_send(Ev::Progress(t, d, cur));
+                let _ = ptx.send(Ev::Progress(t, d, cur));
             }
         }),
         cancel,
@@ -626,7 +676,7 @@ pub fn start_with_id(
     let atx = tx.clone();
     tracker.ask = Some(Box::new(move |list| {
         let (rtx, rrx) = std::sync::mpsc::channel();
-        atx.unbounded_send(Ev::Ask(list.to_vec(), rtx)).ok()?;
+        atx.send(Ev::Ask(list.to_vec(), rtx)).ok()?;
         // no reply (the dialog went away) or the operation cancelled meanwhile = cancel
         loop {
             match rrx.recv_timeout(Duration::from_millis(200)) {
@@ -640,7 +690,7 @@ pub fn start_with_id(
     let held_cancel = tracker.cancel.clone();
     tracker.in_use = Some(Box::new(move |items, held| {
         let (rtx, rrx) = std::sync::mpsc::channel();
-        if htx.unbounded_send(Ev::InUse(items.to_vec(), held, rtx)).is_err() {
+        if htx.send(Ev::InUse(items.to_vec(), held, rtx)).is_err() {
             return false;
         }
         // no reply (the window went away) or the operation cancelled meanwhile = do not try again
@@ -659,18 +709,15 @@ pub fn start_with_id(
             rf_win::shell::ensure_com();
             // (a failure the shell's absence causes gets a sentence that says so: shellless.rs)
             let r = work(tracker).map_err(|e| crate::shellless::op_failure_text(&e));
-            let _ = tx.unbounded_send(Ev::Done(r));
+            let _ = tx.send(Ev::Done(r));
         })
         .ok();
 
     cx.spawn(async move |cx| {
         let mut ended = false;
         let mut ok = false;
-        while let Some(first) = rx.next().await {
-            let mut evs = vec![first];
-            while let Ok(e) = rx.try_recv() {
-                evs.push(e);
-            }
+        while let Some(()) = rx.next().await {
+            let evs = std::mem::take(&mut pending.lock().events);
             let mut finished = false;
             let mut asks = Vec::new();
             let mut helds = Vec::new();
@@ -2083,6 +2130,98 @@ fn fmt_duration_with(secs: f32, (sec, min, hour): (&str, &str, &str)) -> String 
 
 #[cfg(test)]
 mod tests {
+    // Run each mode alone in a fresh test process so allocator reuse cannot hide the backlog.
+    #[test]
+    #[ignore = "manual SF-022-C private commit measurement"]
+    fn stalled_window_private_commit() {
+        use super::{Arc, Ev, EventSender, mpsc};
+        let mode = std::env::var("SF022_QUEUE").expect("set SF022_QUEUE to old or new");
+        let private = || rf_win::bench::process_memory(std::process::id()).unwrap().1;
+        let event = |i| Ev::Progress(700_000, i, Some(format!("sample-file-{i:06}.txt")));
+        let before = private();
+        let after = match mode.as_str() {
+            "old" => {
+                let (tx, mut rx) = mpsc::unbounded();
+                for i in 0..700_000 {
+                    tx.unbounded_send(event(i)).unwrap();
+                }
+                let after = private();
+                assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 700_000);
+                after
+            }
+            "new" => {
+                let pending = Arc::default();
+                let (tx, mut rx) = EventSender::new(&pending);
+                for i in 0..700_000 {
+                    tx.send(event(i)).unwrap();
+                }
+                let after = private();
+                rx.try_recv().unwrap();
+                assert!(matches!(&pending.lock().events[..], [Ev::Progress(_, 699_999, _)]));
+                after
+            }
+            _ => panic!("expected old or new"),
+        };
+        println!("SF022_QUEUE={mode} private before={before} after={after} delta={}", i128::from(after) - i128::from(before));
+    }
+
+    #[test]
+    fn stalled_window_gets_one_progress_event_and_one_wake() {
+        use super::{Arc, Ev, EventSender};
+        let pending = Arc::default();
+        let (tx, mut rx) = EventSender::new(&pending);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for i in 0..25_000 {
+                        tx.send(Ev::Progress(100_000, i, Some(i.to_string()))).unwrap();
+                    }
+                });
+            }
+        });
+        tx.send(Ev::Progress(0, 0, Some("last".into()))).unwrap();
+        tx.send(Ev::Progress(100_000, 100_000, None)).unwrap();
+        rx.try_recv().unwrap();
+        // A producer can run after wake delivery but before the UI takes the batch.
+        tx.send(Ev::Progress(0, 0, None)).unwrap();
+        assert!(rx.try_recv().is_err());
+        let events = std::mem::take(&mut pending.lock().events);
+        assert!(matches!(&events[..], [Ev::Progress(100_000, 100_000, Some(name))] if name == "last"));
+        tx.send(Ev::Done(Ok(true))).unwrap();
+        rx.try_recv().unwrap();
+        assert!(tx.send(Ev::Progress(1, 0, None)).is_err());
+        assert!(matches!(&pending.lock().events[..], [Ev::Done(Ok(true))]));
+    }
+
+    #[test]
+    fn progress_preserves_questions_and_releases_waiters_on_close() {
+        use super::{Arc, Ev, EventSender};
+        let pending = Arc::default();
+        let (tx, mut rx) = EventSender::new(&pending);
+        let (ask, answer) = std::sync::mpsc::channel();
+        let (held, retry) = std::sync::mpsc::channel();
+        tx.send(Ev::Progress(3, 1, None)).unwrap();
+        tx.send(Ev::Ask(vec![], ask)).unwrap();
+        tx.send(Ev::Progress(3, 2, None)).unwrap();
+        tx.send(Ev::Progress(0, 0, Some("line".into()))).unwrap();
+        tx.send(Ev::InUse(vec![], rf_win::fileops::Held::Delete, held)).unwrap();
+        rx.try_recv().unwrap();
+        let events = std::mem::take(&mut pending.lock().events);
+        let [Ev::Progress(3, 1, None), Ev::Ask(_, a), Ev::Progress(3, 2, Some(line)), Ev::InUse(_, _, h)] = &events[..] else {
+            panic!("question order changed");
+        };
+        assert_eq!(line, "line");
+        a.send(None).unwrap();
+        h.send(true).unwrap();
+        assert!(answer.try_recv().unwrap().is_none());
+        assert!(retry.try_recv().unwrap());
+        let (held, retry) = std::sync::mpsc::channel();
+        tx.send(Ev::InUse(vec![], rf_win::fileops::Held::Move, held)).unwrap();
+        drop(rx);
+        drop(pending);
+        assert_eq!(retry.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
+    }
+
     #[test]
     fn card_names_keep_the_count_but_only_copy_the_visible_prefix() {
         let paths: Vec<_> = (0..1000).map(|i| std::path::PathBuf::from(format!("sample-{i}"))).collect();

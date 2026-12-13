@@ -263,3 +263,11 @@ probes to a blocking worker. Independent validation: 11 unit + 8 loopback
 passed, including resuming a partial file and retrying damaged content.
 No live device test. Next: SF-022 progress queue and view retention; the
 16.4 GB report remains unexplained. SF-023 semantic audit still incomplete.
+
+## SF-022-C — progress backlog
+
+Coalesced adjacent progress at the producer; retained control messages and
+disconnected unanswered replies on shutdown. Independent review and 5 targeted
+tests passed. Three isolated pairs at 700k named updates: ~65.3 MiB vs 4 KiB
+private commit growth with no consumer. Next inspect selection/view snapshots
+and retained operation history. No reproduction of 16.4 GB yet.
