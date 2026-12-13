@@ -706,6 +706,13 @@ listing, selection, one entry snapshot and local recycle history separately.
 Synthetic inputs only. See BENCHMARKS for exact filters and limits. No change
 to runtime history limits or view behavior.
 
+### SF-022-F — separate private working set from private commit
+
+`scripts/sf022_sample.py` now reads PROCESS_MEMORY_COUNTERS_EX2 for the
+specific child PID, leaves unavailable samples blank, redirects TEMP/TMP
+and reports the PID if graceful close times out. Verified on a child process
+and two isolated app launches (BENCHMARKS); no runtime app change.
+
 ## SF-023 — upstream audit checkpoint
 
 `scripts/sf023_index.py` generates the file/hunk inventory without changing refs.

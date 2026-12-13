@@ -13,8 +13,33 @@ import time
 import psutil
 import win32api
 import win32com.client
+import win32con
 import win32gui
 import win32process
+
+
+class MemoryCountersEx2(ctypes.Structure):
+    _fields_ = [
+        ("cb", ctypes.c_uint32), ("PageFaultCount", ctypes.c_uint32),
+        ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t),
+        ("PrivateUsage", ctypes.c_size_t), ("PrivateWorkingSetSize", ctypes.c_size_t),
+        ("SharedCommitUsage", ctypes.c_uint64),
+    ]
+
+
+def private_working_set(handle):
+    # Older providers can accept a larger buffer but fill only its EX prefix.
+    missing = ctypes.c_size_t(-1).value
+    counters = MemoryCountersEx2(cb=ctypes.sizeof(MemoryCountersEx2), PrivateWorkingSetSize=missing)
+    if not ctypes.windll.psapi.GetProcessMemoryInfo(
+            ctypes.c_void_p(int(handle)), ctypes.byref(counters), counters.cb):
+        return None
+    if counters.PrivateWorkingSetSize == missing:
+        return None
+    return counters.PrivateWorkingSetSize
 
 
 def windows(pid):
@@ -32,8 +57,9 @@ def windows(pid):
 def sample(proc, wmi, started):
     mem = proc.memory_info()
     gui = ctypes.windll.user32.GetGuiResources
-    handle = win32api.OpenProcess(0x0400, False, proc.pid)
+    handle = win32api.OpenProcess(win32con.PROCESS_QUERY_INFORMATION, False, proc.pid)
     try:
+        private_ws = private_working_set(handle)
         gdi, user = (gui(ctypes.c_void_p(int(handle)), kind) for kind in (0, 1))
     finally:
         handle.Close()
@@ -51,7 +77,7 @@ def sample(proc, wmi, started):
                 windows=len(windows(proc.pid)), ws=mem.wset, peak_ws=mem.peak_wset,
                 private=mem.private, commit=mem.pagefile, peak_commit=mem.peak_pagefile,
                 threads=proc.num_threads(), handles=proc.num_handles(), gdi=gdi, user=user,
-                dedicated=dedicated, shared=shared)
+                dedicated=dedicated, shared=shared, private_ws=private_ws)
 
 
 def main():
@@ -65,6 +91,7 @@ def main():
     with exe.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     base = Path(os.environ["TEMP"]) / "opencode"
+    base.mkdir(exist_ok=True)
     if shutil.disk_usage(base).free < 4 * 1024**3:
         raise RuntimeError("Low disk space")
     root = Path(tempfile.mkdtemp(prefix="sf022-", dir=base))
@@ -80,7 +107,8 @@ def main():
             print(name, file=manifest)
     if {p.name for p in folder.iterdir()} != set((root / "manifest.txt").read_text().splitlines()):
         raise RuntimeError("Fixture differs from manifest")
-    env = dict(os.environ, RUSTYFILES_CONFIG_DIR=str(config), RUSTYFILES_MULTI_INSTANCE="1")
+    env = dict(os.environ, RUSTYFILES_CONFIG_DIR=str(config), RUSTYFILES_MULTI_INSTANCE="1",
+               TEMP=str(root), TMP=str(root))
     env.pop("RUSTYFILES_STATE_API", None)
     wmi = win32com.client.GetObject("winmgmts:root/cimv2")
     started = time.monotonic()
@@ -110,7 +138,10 @@ def main():
             for hwnd in windows(child.pid):
                 if child.poll() is None and win32process.GetWindowThreadProcessId(hwnd)[1] == child.pid:
                     win32gui.PostMessage(hwnd, 0x0010, 0, 0)  # WM_CLOSE
-            child.wait(timeout=10)
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(f"Test PID {child.pid} still open; close it manually. Profile: {config}") from exc
         print("Exit:", child.returncode)
 
 

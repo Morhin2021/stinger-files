@@ -269,3 +269,5 @@ on top.
   partial restore or shell conflict does not authorize repeating that deletion.
 - SF-022-E: added manual measurements for listing snapshots and undo history.
   The reported 16.4 GB was not reproduced in these isolated scenarios.
+- SF-022-F: diagnostic CSV now distinguishes resident private memory from
+  private commit and total working set for the isolated process.

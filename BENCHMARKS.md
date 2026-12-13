@@ -426,3 +426,21 @@ Logs under `%TEMP%\opencode`: `sf022e-135247\measure.log`,
 `sf022e-probe1-view\probe1.log`, `sf022e-probe2-history\probe2.log`.
 No live rendering, shell, actual files or global history. Idle samples do not
 identify the allocator's behavior or rule out a leak in the application.
+
+## SF-022-F — private working set in isolated windows
+
+`cargo build --offline --locked -p rf-app --bin rustyfiles` at d2066c24,
+debug SHA-256 `ab8afecb775b478d6e6da30654fa018a7578bf38cfae93feb9d227c049222344`.
+`python -B scripts/sf022_sample.py COUNT --seconds SECONDS` in separate
+fresh profiles. Both ended via WM_CLOSE, exit 0. Bytes for one PID:
+
+| Files / s | Valid samples | Max sampled private WS | Final private WS | Final private commit | Peak total WS | Peak commit |
+|---|---:|---:|---:|---:|---:|---:|
+| 0 / 15 | 15/15 | 33071104 | 28471296 | 79638528 | 108138496 | 84295680 |
+| 100000 / 30 | 29/29 | 61026304 | 46899200 | 106876928 | 146878464 | 130752512 |
+
+`%TEMP%\opencode\{sf022-x3270m6w,sf022-vn550zb9}\samples.csv`. Verified
+PROCESS_QUERY_INFORMATION alone returned private WS for a separate child
+and both app PIDs. No extra VM_READ permission needed on this machine.
+Sample maxima can miss transient peaks. Folder open only, not deletion,
+navigation, preview or a reproduction of the reported workload.

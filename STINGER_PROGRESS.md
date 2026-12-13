@@ -301,3 +301,12 @@ history: 74.2 MiB. Both below 1 MiB delta two seconds after dropping the test
 data. Neither reproduces 16.4 GB. Next identify the exact process, operation
 and memory counter in the report before a live isolated window run. Continue
 SF-023 separately; no installation, publication or real bin access.
+
+## SF-022-F — isolated PID measurements
+
+User confirmed 16.4 GB was shown for Stinger Files itself; operation and
+counter unknown. New private WS column present in all 44 samples. Empty
+folder and 100k-file windows exited normally. Max sampled private WS 31.5
+and 58.2 MiB respectively. Debug build at d2066c24 (hash in BENCHMARKS).
+No cause established. Next investigate repeated work within one process
+without input automation; continue selective upstream audit.
