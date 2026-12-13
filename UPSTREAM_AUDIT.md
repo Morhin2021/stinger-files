@@ -59,3 +59,10 @@ cross-file conflicts, already implemented work, security and performance review.
   use the replay marker from `undo.rs` in `status_center.rs` on the worker, apply
   only to local moves, surface errors. Does not reconstruct renamed conflict names
   or address live path substitution. Test actual merge pairs and replay.
+* **SF-024-E / security and RAM / adapted**: post-1.2.1 `50919ba1` (PSD,
+  EPS) and `94e266c5` (SVG). Applied the former against identical source,
+  tightened RLE row bounds and DIB offsets. Adapted the latter without importing
+  the newer viewer: shared embedded-only image resolver, no minimum scale, bounded
+  axes for both thumbnail and package commands. No new dependency. External
+  images in SVG no longer appear; embedded data remains supported. Not proof
+  that any of these decoders caused the reported mass deletion memory growth.

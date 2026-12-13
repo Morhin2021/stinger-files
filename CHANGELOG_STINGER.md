@@ -255,3 +255,5 @@ on top.
   recycle bookkeeping without using the Windows Recycle Bin.
 - SF-022-B: avoid copying entire selections for operation cards and duplicating
   completed path pairs when recording undo.
+- SF-024-E: bounded preview allocations for PSD, EPS, DIB and SVG and stopped
+  SVG thumbnails from loading files named inside the drawing.

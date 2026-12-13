@@ -183,9 +183,22 @@ pub fn svg_thumbnail(path: &Path, size: u32) -> Option<Bgra> {
     decoded.frames.into_iter().next().map(|(frame, _)| frame)
 }
 
+// SF-024-E: listing a folder must not fetch files named by an image, even
+// when dimensions alone are requested. Embedded data stays self-contained.
+pub(crate) fn svg_options<'a>() -> resvg::usvg::Options<'a> {
+    use resvg::usvg;
+    usvg::Options {
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+            resolve_string: Box::new(|_, _| None),
+        },
+        ..usvg::Options::default()
+    }
+}
+
 fn svg(bytes: &[u8], max_side: u32) -> anyhow::Result<Decoded> {
     use resvg::{tiny_skia, usvg};
-    let mut opt = usvg::Options::default();
+    let mut opt = svg_options();
     // sistem yazı tipleri yalnız metin içeren SVG'de gerekir; yüklemesi pahalı, bir kez yapılır
     if bytes.windows(5).any(|w| w == b"<text") {
         static FONTS: std::sync::OnceLock<std::sync::Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
@@ -202,9 +215,11 @@ fn svg(bytes: &[u8], max_side: u32) -> anyhow::Result<Decoded> {
     let (w, h) = (size.width().max(1.0), size.height().max(1.0));
     // küçük SVG'ler net görünsün diye en az 1024 piksele büyütülür
     let target = max_side.min(4096).max(1) as f32;
-    let s = (target.min(w.max(h).max(1024.0)) / w.max(h)).max(0.01);
-    let (pw, ph) = ((w * s).ceil() as u32, (h * s).ceil() as u32);
-    let mut pix = tiny_skia::Pixmap::new(pw.max(1), ph.max(1)).ok_or_else(|| anyhow!("svg size"))?;
+    // A lower bound on scale lets a declared canvas override the thumbnail budget.
+    let s = target.min(w.max(h).max(1024.0)) / w.max(h);
+    let side = |v: f32| ((v * s).ceil() as u32).clamp(1, target as u32);
+    let (pw, ph) = (side(w), side(h));
+    let mut pix = tiny_skia::Pixmap::new(pw, ph).ok_or_else(|| anyhow!("svg size"))?;
     resvg::render(&tree, tiny_skia::Transform::from_scale(s, s), &mut pix.as_mut());
     // tiny-skia önceden çarpılmış RGBA verir: düz alfaya çevir
     let mut data = pix.take();
@@ -446,7 +461,7 @@ pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
     }
     if ext == "svg" || ext == "svgz" {
         let bytes = std::fs::read(path).ok()?;
-        let tree = resvg::usvg::Tree::from_data(&bytes, &resvg::usvg::Options::default()).ok()?;
+        let tree = resvg::usvg::Tree::from_data(&bytes, &svg_options()).ok()?;
         return Some((tree.size().width().round() as u32, tree.size().height().round() as u32));
     }
     if !is_raw(&ext) {
@@ -590,6 +605,26 @@ mod tests {
 
     fn data(name: &str) -> std::path::PathBuf {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name)
+    }
+
+    #[test]
+    fn svg_draws_inline_images_but_not_local_files() {
+        let path = data("look/a.png");
+        assert!(path.is_file());
+        let visible = |href: &str| {
+            let xml = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><image width="32" height="32" href="{href}"/></svg>"#);
+            let d = super::svg(xml.as_bytes(), 32).unwrap();
+            d.frames[0].0.data.chunks_exact(4).any(|p| p[3] != 0)
+        };
+        assert!(!visible(&path.display().to_string().replace('&', "&amp;")));
+        assert!(visible("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="));
+    }
+
+    #[test]
+    fn svg_never_exceeds_the_requested_canvas() {
+        let xml = br#"<svg xmlns="http://www.w3.org/2000/svg" width="2000000" height="1"><rect width="100%" height="100%"/></svg>"#;
+        let d = super::svg(xml, 96).unwrap();
+        assert_eq!((d.frames[0].0.width, d.frames[0].0.height), (96, 1));
     }
 
     /// Issue 1001: an SVG gets a thumbnail of its own, fitted into the size asked for.

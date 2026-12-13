@@ -648,6 +648,14 @@ pairs into undo without a second path copy. Organizer batches are untouched.
 `fastrecycle.rs` reserves the exact bin path length. Tests: card_names_keep,
 finished_results_keep, replay, and `sf022_delete_probe.rs` as in BENCHMARKS.
 
+### SF-024-E — bound image preview allocations
+
+`rf-win/src/{design,psd_thumb,look/decode,apppkg/vector,pkgverbs}.rs`:
+adapt 50919ba1 and 94e266c5. Reject oversized PSD tables/rows, invalid DIB
+offsets and excess palette TIFF strips. Keep SVG file references inaccessible
+and bound output pixels in both preview and package icons. Tests: PSD header,
+DIB palette, inline vs local SVG, extreme canvas, existing decoder/cache suites.
+
 ## SF-023 — upstream audit checkpoint
 
 `scripts/sf023_index.py` generates the file/hunk inventory without changing refs.

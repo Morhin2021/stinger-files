@@ -229,11 +229,17 @@ fn palette_tiff(b: &[u8]) -> Option<RgbaImage> {
     if w as u64 * h as u64 > PIXELS_MAX || offsets.len() != counts.len() {
         return None;
     }
-    let mut data = Vec::with_capacity((w * h * spp) as usize);
+    let need = (w as usize).checked_mul(h as usize)?.checked_mul(spp as usize)?;
+    // (strips are taken only up to what the image needs: they may all point at the same bytes, and appending every one
+    // first let a small file grow this without end and end the program; reported privately)
+    let mut data = Vec::with_capacity(need);
     for (&o, &n) in offsets.iter().zip(&counts) {
-        data.extend_from_slice(b.get(o as usize..(o as usize).checked_add(n as usize)?)?);
+        let n = (n as usize).min(need - data.len());
+        data.extend_from_slice(b.get(o as usize..(o as usize).checked_add(n)?)?);
+        if data.len() == need {
+            break;
+        }
     }
-    let need = (w * h * spp) as usize;
     if data.len() < need {
         return None;
     }
@@ -343,10 +349,15 @@ fn dib(d: &[u8]) -> Option<RgbaImage> {
     let used = u32_le(d, 32) as usize;
     let colors = if used > 0 { used } else if bits <= 8 { 1 << bits } else { 0 };
     let masks = if compression == 3 && header == 40 { 12 } else { 0 };
-    let pixels_at = 14 + header + masks + colors * 4;
-    let mut bmp = Vec::with_capacity(14 + d.len());
+    // Both offsets include the synthetic BMP header, not just the DIB.
+    let length = u32::try_from(d.len().checked_add(14)?).ok()?;
+    let pixels_at = header.checked_add(masks)?.checked_add(colors.checked_mul(4)?)?.checked_add(14)?;
+    if pixels_at >= length as usize {
+        return None;
+    }
+    let mut bmp = Vec::with_capacity(length as usize);
     bmp.extend_from_slice(b"BM");
-    bmp.extend_from_slice(&((14 + d.len()) as u32).to_le_bytes());
+    bmp.extend_from_slice(&length.to_le_bytes());
     bmp.extend_from_slice(&[0, 0, 0, 0]);
     bmp.extend_from_slice(&(pixels_at as u32).to_le_bytes());
     bmp.extend_from_slice(d);
@@ -405,6 +416,19 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+
+    #[test]
+    fn dib_palette_must_fit_before_the_pixels() {
+        let mut d = [0u8; 44];
+        d[..4].copy_from_slice(&40u32.to_le_bytes());
+        d[4] = 1;
+        d[8] = 1;
+        d[12] = 1;
+        d[14] = 24;
+        assert_eq!(dib(&d).unwrap().dimensions(), (1, 1));
+        d[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(dib(&d).is_none());
+    }
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rf-design-{}", std::process::id()));

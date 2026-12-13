@@ -351,7 +351,7 @@ fn decode_raster(path: &Path, size: u32) -> Option<crate::thumbs::Bgra> {
 fn decode_svg(path: &Path, size: u32) -> Option<crate::thumbs::Bgra> {
     use resvg::{tiny_skia, usvg};
     let bytes = std::fs::read(path).ok()?;
-    let mut opt = usvg::Options::default();
+    let mut opt = crate::look::decode::svg_options();
     if bytes.windows(5).any(|w| w == b"<text") {
         static FONTS: std::sync::OnceLock<std::sync::Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
         opt.fontdb = FONTS
@@ -365,8 +365,10 @@ fn decode_svg(path: &Path, size: u32) -> Option<crate::thumbs::Bgra> {
     let tree = usvg::Tree::from_data(&bytes, &opt).ok()?;
     let tsize = tree.size();
     let (w, h) = (tsize.width().max(1.0), tsize.height().max(1.0));
-    let scale = (size as f32 / w.max(h)).max(0.01);
-    let (pw, ph) = ((w * scale).round().max(1.0) as u32, (h * scale).round().max(1.0) as u32);
+    let limit = size.clamp(1, 4096);
+    let scale = limit as f32 / w.max(h);
+    let side = |v: f32| ((v * scale).round() as u32).clamp(1, limit);
+    let (pw, ph) = (side(w), side(h));
     let mut pix = tiny_skia::Pixmap::new(pw, ph)?;
     resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pix.as_mut());
     // tiny-skia outputs premultiplied RGBA; convert to straight BGRA

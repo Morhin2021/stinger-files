@@ -249,3 +249,8 @@ history 33.8 → 35.8 MiB; no long-term leak conclusion. No shell notifications
 or GPUI in this probe. 100k callbacks are produced by the real record loop.
 Next: bound queued progress without losing control messages, audit current
 upstream and investigate real view snapshots. Do not query the user's bin.
+
+## SF-024-E — additional upstream image safeguards
+
+Adapted 50919ba1 and 94e266c5 from the fetched main after 1.2.1. Independent
+50-test run passed. Next review upstream transfer integrity and new audit spans.

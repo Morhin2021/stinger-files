@@ -342,3 +342,11 @@ transient peak, **not** an improvement in retained memory or elapsed time.
 One run per variant, no application-level RAM or speed claim. Also independently
 verified 10000 nested (`hat7qppf`, 0.277 s) and 17 targeted safe tests across
 rf-app/rf-win/rf-core. No full rf-win rerun: some tests query the real bin.
+
+## SF-024-E — isolated decoder verification
+
+50 passed in seven nonempty positive filters (4 PSD, 7 design, 13 decode,
+2 package vector, 7 package verbs, 10 image cache, 7 thumbnail cache).
+`%TEMP%\opencode\sf024e-verify-20261213-130446\test.log`. Initial invocation
+with misplaced filters failed at argument parsing; separate suites succeeded.
+`parse_icon` matched zero and is not counted. No GUI or speed claim.
