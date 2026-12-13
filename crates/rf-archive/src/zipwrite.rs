@@ -71,8 +71,13 @@ fn unix_secs(t: Option<SystemTime>) -> Option<u32> {
 }
 
 /// Reads and compresses one file in memory (stored when Deflate doesn't help).
-fn pack(path: &Path, level: u32) -> Result<Packed> {
-    let raw = std::fs::read(path).with_context(|| format!("Dosya okunamadı: {}", path.display()))?;
+fn pack(item: &Item, level: u32) -> Result<Packed> {
+    let path = &item.path;
+    // A file growing after the walk must not bypass the pool's memory reservation.
+    let mut raw = Vec::with_capacity(item.size as usize);
+    File::open(path).and_then(|f| f.take(item.size + 1).read_to_end(&mut raw))
+        .with_context(|| format!("Dosya okunamadı: {}", path.display()))?;
+    super::check_source(item, raw.len() as u64)?;
     let crc = crc32fast::hash(&raw);
     let size = raw.len() as u64;
     if level == 0 || raw.is_empty() {
@@ -134,10 +139,17 @@ impl Pool<'_> {
                     d = self.room.wait(d).unwrap();
                 }
             };
-            let r = pack(&self.items[i].path, self.level);
+            let r = pack(&self.items[i], self.level);
             self.done.lock().unwrap().insert(i, r);
             self.ready.notify_all();
         }
+    }
+
+    fn shutdown(&self) {
+        // Synchronize with room.wait so cancellation cannot lose the last wakeup.
+        let _guard = self.dispatch.lock().unwrap();
+        self.stop.store(true, Ordering::Relaxed);
+        self.room.notify_all();
     }
 
     fn release(&self, i: usize) {
@@ -349,8 +361,7 @@ pub(crate) fn write(items: &[Item], file: File, part: &Path, level: u32, ctx: &m
             Ok(())
         })();
         // workers stop at their next file (after an error / cancel), or ran out of work
-        pool.stop.store(true, Ordering::Relaxed);
-        pool.room.notify_all();
+        pool.shutdown();
         r
     });
     res?;
@@ -442,13 +453,16 @@ struct Part {
     files: usize,
     dirs: usize,
     bytes: u64,
+    max: u64,
 }
 
 impl Drop for Part {
     /// Only `finish` gives a part its final name; anything still here was cancelled or failed and
     /// must never be left behind as an archive.
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.part);
+        if !self.part.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.part);
+        }
     }
 }
 
@@ -467,7 +481,7 @@ fn tail(pos: u64, cd: u64, entries: u64) -> u64 {
 }
 
 impl Part {
-    fn open(index: usize, part_name: &dyn Fn(usize) -> PathBuf) -> Result<Part> {
+    fn open(index: usize, part_name: &dyn Fn(usize) -> PathBuf, max: u64) -> Result<Part> {
         let (dest, part, file) = super::reserve_archive(&part_name(index), false)?;
         Ok(Part {
             dest,
@@ -479,6 +493,7 @@ impl Part {
             files: 0,
             dirs: 0,
             bytes: 0,
+            max,
         })
     }
 
@@ -530,9 +545,13 @@ impl Part {
         e.u32(0x0605_4b50).u16(0).u16(0).u16(c16(n)).u16(c16(n)).u32(c32(cd_size)).u32(c32(cd_start)).u16(0);
         self.out.put(&e.0)?;
         self.out.w.flush()?;
-        let archive_bytes = self.out.pos;
+        let archive_bytes = self.out.w.get_ref().metadata()?.len();
+        if archive_bytes != self.out.pos || archive_bytes > self.max {
+            bail!("Arşiv boyutu: {}", self.dest.display());
+        }
         let dest = std::mem::take(&mut self.dest);
         super::publish_new(&self.part, &dest).with_context(|| format!("Arşiv kaydedilemedi: {}", dest.display()))?;
+        self.part.clear();
         Ok(CompressStats { path: dest, files: self.files as u64, dirs: self.dirs as u64, bytes: self.bytes, archive_bytes })
     }
 
@@ -624,7 +643,7 @@ fn put_dir(part: &mut Part, name: &str, mtime: Option<SystemTime>, max: u64) -> 
 /// folders above it are written first, so an archive whose first file is deep in a tree still
 /// carries its paths.
 fn roll(part: &mut Part, parts: &mut Vec<CompressStats>, part_name: &dyn Fn(usize) -> PathBuf, file: &Item, max: u64) -> Result<()> {
-    let next = Part::open(parts.len() + 1, part_name)?;
+    let next = Part::open(parts.len() + 1, part_name, max)?;
     let old = std::mem::replace(part, next);
     parts.push(old.finish()?);
     for (name, mtime) in super::ancestors(file) {
@@ -659,7 +678,7 @@ pub(crate) fn write_split(
         stop: AtomicBool::new(false),
     };
     let mut parts: Vec<CompressStats> = Vec::new();
-    let mut part = Part::open(0, part_name)?;
+    let mut part = Part::open(0, part_name, max)?;
     let res = std::thread::scope(|s| -> Result<()> {
         for _ in 0..threads {
             s.spawn(|| pool.worker());
@@ -672,9 +691,12 @@ pub(crate) fn write_split(
                 }
                 ctx.current = item.name.clone();
                 if item.is_dir {
-                    // a folder that no longer fits after this archive's files starts the next one
-                    // (only folders are tiny, so this needs a size limit close to the folder cost)
-                    if part.files > 0 && !dir_fits(&part, &item.name, item.mtime, max) {
+                    // A directory-only archive can fill up too. Do not publish a useless
+                    // prefix if even a fresh archive cannot contain this path.
+                    if !part.written.is_empty() && !dir_fits(&part, &item.name, item.mtime, max) {
+                        if !fits_fresh(&dir_entry(&item.name, item.mtime, 0), item, max) {
+                            bail!("Klasör arşiv sınırına sığmıyor: {}", item.name);
+                        }
                         roll(&mut part, &mut parts, part_name, item, max)?;
                     }
                     put_dir(&mut part, &item.name, item.mtime, max)?;
@@ -742,13 +764,18 @@ pub(crate) fn write_split(
                         local64: true,
                     };
                     let (local, central) = cost(&stored);
+                    if level == 0 && !part.fits(local, stored.packed, central, max) && !fits_fresh(&stored, item, max) {
+                        stop(&mut part, &mut parts)?;
+                        bail!("{}", super::too_big_message(&item.name, item.size, max));
+                    }
                     // no room for even an empty entry: the file starts the next archive
-                    if !part.fits(local, 0, central, max) && part.files > 0 {
+                    if !part.fits(local, if level == 0 { stored.packed } else { 0 }, central, max) && part.files > 0 {
                         roll(&mut part, &mut parts, part_name, item, max)?;
                     }
                     let mut w = Written { offset: part.out.pos, ..stored };
                     let start = part.out.pos;
                     stream_big(&mut part.out, &mut w, item, level, ctx)?;
+                    super::check_source(item, w.size)?;
                     let (_, central) = cost(&w);
                     if part.size_with(central) > max {
                         part.truncate(start)?;
@@ -762,6 +789,7 @@ pub(crate) fn write_split(
                         let start = part.out.pos;
                         w.offset = start;
                         stream_big(&mut part.out, &mut w, item, level, ctx)?;
+                        super::check_source(item, w.size)?;
                         let (_, central) = cost(&w);
                         if part.size_with(central) > max {
                             part.truncate(start)?;
@@ -784,11 +812,13 @@ pub(crate) fn write_split(
             Ok(())
         })();
         // workers stop at their next file (after an error / cancel), or ran out of work
-        pool.stop.store(true, Ordering::Relaxed);
-        pool.room.notify_all();
+        pool.shutdown();
         r
     });
     res?;
+    if (ctx.cancelled)() {
+        return Err(super::Cancelled.into());
+    }
     parts.push(part.finish()?);
     Ok(parts)
 }
@@ -870,6 +900,26 @@ mod tests {
             check(&arch, &root);
         }
         let _ = fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn sf025_zip64_count_boundary() {
+        let b = base("sf025-count64");
+        let names = |i| b.join(format!("{i}.zip"));
+        let mut part = Part::open(0, &names, u64::MAX).unwrap();
+        for i in 0..65534 {
+            put_dir(&mut part, &format!("d{i}"), None, u64::MAX).unwrap();
+        }
+        let (local, central) = cost(&dir_entry("last", None, part.out.pos));
+        let exact = part.out.pos + local + part.cd + central + 98;
+        assert!(!dir_fits(&part, "last", None, exact - 1));
+        put_dir(&mut part, "last", None, exact).unwrap();
+        let stats = part.finish().unwrap();
+        assert_eq!(stats.archive_bytes, exact);
+        assert_eq!(zip::ZipArchive::new(File::open(stats.path).unwrap()).unwrap().len(), 65535);
+        assert_eq!(tail(U32_MAX, 0, 1), 98);
+        assert_eq!(tail(0, U32_MAX, 1), 98);
+        std::fs::remove_dir_all(b).unwrap();
     }
 
     #[test]

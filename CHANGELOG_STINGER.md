@@ -279,3 +279,6 @@ on top.
   number of files and a chosen finished size (KB/MB/GB). Each archive opens on
   its own, folders are repeated where needed, nothing is overwritten and a
   cancelled run leaves only complete archives. A file that cannot fit is named.
+- SF-025-A: fixed exact AES limits, splitting trees containing only empty
+  directories, repeated selections and cancellation at the last progress
+  update. Limited ZIP runs now report scan errors and detected file changes.

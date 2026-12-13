@@ -1339,6 +1339,10 @@ fn is_reparse(m: &fs::Metadata) -> bool {
 }
 
 fn collect(sources: &[PathBuf], skip: &[PathBuf]) -> Result<Vec<Item>> {
+    collect_checked(sources, skip, None)
+}
+
+fn collect_checked(sources: &[PathBuf], skip: &[PathBuf], cancel: Option<&dyn Fn() -> bool>) -> Result<Vec<Item>> {
     let mut items = Vec::new();
     let mut used: HashSet<String> = HashSet::new();
     let skip_names: Vec<_> = skip.iter().filter_map(|p| p.file_name().map(|n| n.to_os_string())).collect();
@@ -1354,22 +1358,35 @@ fn collect(sources: &[PathBuf], skip: &[PathBuf]) -> Result<Vec<Item>> {
         fs::canonicalize(p).map(|c| skip_canon.iter().any(|s| s.as_os_str().eq_ignore_ascii_case(c.as_os_str()))).unwrap_or(false)
     };
 
-    fn walk(dir: &Path, prefix: &str, items: &mut Vec<Item>, is_skipped: &dyn Fn(&Path) -> bool) -> Result<()> {
+    fn walk(dir: &Path, prefix: &str, items: &mut Vec<Item>, is_skipped: &dyn Fn(&Path) -> bool, cancel: Option<&dyn Fn() -> bool>) -> Result<()> {
         let mut children: Vec<_> = fs::read_dir(dir)
             .with_context(|| format!("Klasör okunamadı: {}", dir.display()))?
-            .filter_map(|e| e.ok())
-            .collect();
+            .filter(|e| cancel.is_some() || e.is_ok())
+            .map(|e| {
+                if cancel.is_some_and(|c| c()) {
+                    return Err(Cancelled.into());
+                }
+                e.with_context(|| dir.display().to_string())
+            })
+            .collect::<Result<_>>()?;
         children.sort_by_key(|e| e.file_name());
         for c in children {
             let p = c.path();
-            let Ok(m) = fs::symlink_metadata(&p) else { continue };
+            if cancel.is_some_and(|c| c()) {
+                return Err(Cancelled.into());
+            }
+            let m = match fs::symlink_metadata(&p) {
+                Ok(m) => m,
+                Err(_) if cancel.is_none() => continue,
+                Err(e) => return Err(e).with_context(|| p.display().to_string()),
+            };
             if is_reparse(&m) || is_skipped(&p) {
                 continue;
             }
             let name = format!("{prefix}/{}", c.file_name().to_string_lossy());
             if m.is_dir() {
                 items.push(Item { path: p.clone(), name: name.clone(), is_dir: true, size: 0, mtime: m.modified().ok() });
-                walk(&p, &name, items, is_skipped)?;
+                walk(&p, &name, items, is_skipped, cancel)?;
             } else if m.is_file() {
                 items.push(Item { path: p, name, is_dir: false, size: m.len(), mtime: m.modified().ok() });
             }
@@ -1378,6 +1395,9 @@ fn collect(sources: &[PathBuf], skip: &[PathBuf]) -> Result<Vec<Item>> {
     }
 
     for src in sources {
+        if cancel.is_some_and(|c| c()) {
+            return Err(Cancelled.into());
+        }
         let m = fs::symlink_metadata(src).with_context(|| format!("Kaynak bulunamadı: {}", src.display()))?;
         if is_reparse(&m) || is_skipped(src) {
             continue;
@@ -1393,7 +1413,7 @@ fn collect(sources: &[PathBuf], skip: &[PathBuf]) -> Result<Vec<Item>> {
         }
         if m.is_dir() {
             items.push(Item { path: src.clone(), name: name.clone(), is_dir: true, size: 0, mtime: m.modified().ok() });
-            walk(src, &name, &mut items, &is_skipped)?;
+            walk(src, &name, &mut items, &is_skipped, cancel)?;
         } else if m.is_file() {
             items.push(Item { path: src.clone(), name, is_dir: false, size: m.len(), mtime: m.modified().ok() });
         }
@@ -1613,8 +1633,31 @@ pub fn compress_zip_parts(
     }
     // The walk happens before any part exists, so a part written into a folder being archived can
     // never end up inside a later archive of the same run.
-    let skip = [dest_archive.to_path_buf()];
-    let items = collect(sources, &skip)?;
+    // The unnumbered name is not an output. It may itself be a selected input.
+    // Resolve only selected roots, preserving selection order even for child-first selections.
+    let mut roots = Vec::new();
+    let mut selected = HashSet::new();
+    for path in sources {
+        if cancelled() {
+            return Err(Cancelled.into());
+        }
+        if is_reparse(&fs::symlink_metadata(path).with_context(|| path.display().to_string())?) {
+            continue;
+        }
+        let key = fs::canonicalize(path).with_context(|| path.display().to_string())?;
+        if selected.insert(key.clone()) {
+            roots.push((key, path));
+        }
+    }
+    let roots: Vec<_> = roots.into_iter()
+        .filter(|(key, _)| !key.ancestors().skip(1).any(|p| selected.contains(p)))
+        .map(|(_, path)| path.clone()).collect();
+    let items = collect_checked(&roots, &[], Some(cancelled))?;
+    for item in &items {
+        if item.name.len() + usize::from(item.is_dir) > u16::MAX as usize || item.path.to_str().is_none() {
+            bail!("Geçersiz kaynak yolu: {}", item.path.display());
+        }
+    }
     if items.is_empty() {
         bail!("Sıkıştırılacak öğe yok");
     }
@@ -1636,6 +1679,14 @@ pub fn compress_zip_parts(
             }
         }
     }
+}
+
+fn check_source(item: &Item, read: u64) -> Result<()> {
+    let m = fs::symlink_metadata(&item.path).with_context(|| item.path.display().to_string())?;
+    if read != item.size || !m.is_file() || is_reparse(&m) || m.len() != item.size || m.modified().ok() != item.mtime {
+        bail!("Kaynak değişti: {}", item.path.display());
+    }
+    Ok(())
 }
 
 /// A writer that knows how many bytes it has taken: the encrypted path checks a part's size while
@@ -1678,15 +1729,12 @@ impl Seek for CountingFile {
     }
 }
 
-/// Bytes an entry still adds after the writer was flushed: the final Deflate block and the AES
-/// authentication code (10 bytes). The data descriptor is not used (the file is seekable).
-const ENCRYPTED_ENTRY_TAIL: u64 = 32;
-
-/// Upper bound of one central directory record the `zip` crate writes: the fixed part, the name, the
-/// extended timestamp, the AES extra field (files) and a ZIP64 field for sizes and the offset. The
-/// real record is never longer, so a part closed under this bound never passes the limit.
-fn encrypted_central_bound(name: &str, is_dir: bool) -> u64 {
-    46 + name.len() as u64 + 9 + if is_dir { 0 } else { 11 } + 28
+/// zip_put uses DOS time, a trailing slash for folders and an AES extra for files.
+fn encrypted_central(item: &Item, offset: u64) -> u64 {
+    let sizes = item.size >= 0xFFFF_0000;
+    let large_offset = offset >= u32::MAX as u64;
+    46 + item.name.len() as u64 + if item.is_dir { 1 } else { 11 }
+        + 4 * u64::from(sizes || large_offset) + 16 * u64::from(sizes) + 8 * u64::from(large_offset)
 }
 
 /// One archive of an encrypted limited run (WinZip AES through the `zip` crate).
@@ -1698,24 +1746,28 @@ struct EncPart {
     files: usize,
     dirs: usize,
     bytes: u64,
-    /// Sum of [`encrypted_central_bound`] over the entries so far.
+    max: u64,
     cd: u64,
     names: std::collections::HashSet<String>,
 }
 
 impl Drop for EncPart {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.part);
+        drop(self.zw.take());
+        if !self.part.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.part);
+        }
     }
 }
 
 impl EncPart {
-    fn open(index: usize, part_name: &dyn Fn(usize) -> PathBuf) -> Result<EncPart> {
+    fn open(index: usize, part_name: &dyn Fn(usize) -> PathBuf, max: u64) -> Result<EncPart> {
         let (dest, part, file) = reserve_archive(&part_name(index), false)?;
         Ok(EncPart {
             dest,
             part,
             zw: Some(zip::ZipWriter::new(CountingFile { file, pos: std::cell::Cell::new(0) })),
+            max,
             entries: 0,
             files: 0,
             dirs: 0,
@@ -1730,16 +1782,20 @@ impl EncPart {
     /// the ZIP64 end records over 4 GiB as well as over 65534 entries, so both need the longer tail.
     fn fits(&self, pos: u64, extra_cd: u64, entries: usize, max: u64) -> bool {
         let cd = self.cd + extra_cd;
-        let tail = if entries >= 0xFFFF || pos >= 0xFFFF_FFFF || cd >= 0xFFFF_FFFF { 98 } else { 22 };
+        let tail = if entries > 0xFFFF || pos > 0xFFFF_FFFF || cd > 0xFFFF_FFFF { 98 } else { 22 };
         pos + cd + tail <= max
     }
 
     fn finish(mut self) -> Result<CompressStats> {
         let zw = self.zw.take().expect("part open");
         let writer = zw.finish().map_err(|e| anyhow::Error::new(e).context("Arşiv kapatılamadı"))?;
-        let archive_bytes = writer.pos();
+        let archive_bytes = writer.file.metadata()?.len();
+        if archive_bytes > self.max {
+            bail!("Arşiv sınırı aşıldı: {}", self.dest.display());
+        }
         drop(writer); // the file is closed before it is renamed
         publish_new(&self.part, &self.dest).with_context(|| format!("Arşiv kaydedilemedi: {}", self.dest.display()))?;
+        self.part.clear();
         Ok(CompressStats {
             path: self.dest.clone(),
             files: self.files as u64,
@@ -1757,8 +1813,9 @@ fn enc_put_ancestors(part: &mut EncPart, item: &Item, level: u32, password: &str
             continue;
         }
         let dir = Item { path: PathBuf::new(), name: name.clone(), is_dir: true, size: 0, mtime };
-        zip_put(part.zw.as_mut().expect("part open"), &dir, level, Some(password), ctx)?;
-        part.cd += encrypted_central_bound(&name, true);
+        let zw = part.zw.as_mut().expect("part open");
+        part.cd += encrypted_central(&dir, zw.get_ref().context("ZIP")?.pos());
+        zip_put(zw, &dir, level, Some(password), ctx)?;
         part.entries += 1;
         part.dirs += 1;
         part.names.insert(name);
@@ -1768,15 +1825,14 @@ fn enc_put_ancestors(part: &mut EncPart, item: &Item, level: u32, password: &str
 
 /// Closes the current encrypted archive and opens the next one, with the folders above `file`.
 fn enc_roll(part: &mut EncPart, parts: &mut Vec<CompressStats>, part_name: &dyn Fn(usize) -> PathBuf, file: &Item, level: u32, password: &str, ctx: &mut CompressCtx) -> Result<()> {
-    let next = EncPart::open(parts.len() + 1, part_name)?;
+    let next = EncPart::open(parts.len() + 1, part_name, part.max)?;
     let old = std::mem::replace(part, next);
     parts.push(old.finish()?);
     enc_put_ancestors(part, file, level, password, ctx)
 }
 
 /// [`compress_zip_parts`] with a password: the `zip` crate writes WinZip AES. The limit is checked
-/// after each entry from the bytes really written plus an upper bound of the central directory, so an
-/// encrypted archive is never larger than asked; it can end a few dozen bytes per entry smaller. One
+/// after each entry from the bytes really written and the central directory length. One
 /// entry per archive is compressed twice — the one that no longer fits.
 fn write_zip_encrypted_split(
     items: &[Item],
@@ -1788,7 +1844,7 @@ fn write_zip_encrypted_split(
 ) -> Result<Vec<CompressStats>> {
     let max = limits.max_bytes.unwrap_or(u64::MAX);
     let mut parts: Vec<CompressStats> = Vec::new();
-    let mut part = EncPart::open(0, part_name)?;
+    let mut part = EncPart::open(0, part_name, max)?;
     for item in items {
         if (ctx.cancelled)() {
             ctx.was_cancelled = true;
@@ -1798,13 +1854,27 @@ fn write_zip_encrypted_split(
         if !item.is_dir && limits.max_files.is_some_and(|m| part.files >= m) {
             enc_roll(&mut part, &mut parts, part_name, item, level, password, ctx)?;
         }
+        let mut retried = false;
         loop {
-            zip_put(part.zw.as_mut().expect("part open"), item, level, Some(password), ctx)?;
-            // The crate keeps the end of the entry (its last Deflate block, the AES code) in the
-            // compressor; flushing pushes those bytes to the file, so the position is the real one.
-            part.zw.as_mut().expect("part open").flush().map_err(|e| anyhow::Error::new(e).context("Arşiv yazılamadı"))?;
-            let pos = part.zw.as_ref().and_then(|z| z.get_ref()).map_or(0, CountingFile::pos) + ENCRYPTED_ENTRY_TAIL;
-            let bound = encrypted_central_bound(&item.name, item.is_dir);
+            let zw = part.zw.as_mut().expect("part open");
+            let start = zw.get_ref().context("ZIP")?.pos();
+            let before = ctx.done;
+            zip_put(zw, item, level, Some(password), ctx)?;
+            if !item.is_dir {
+                check_source(item, ctx.done - before)?;
+                if limits.max_bytes.is_some() {
+                    // zip 9 exposes no finish_file. Starting a scratch entry closes Deflate
+                    // and writes the AES tag; abort rewinds only that scratch header.
+                    zw.start_file("\0", zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored))?;
+                    zw.abort_file()?;
+                    zw.get_ref().context("ZIP")?.truncate()?;
+                }
+            }
+            if (ctx.cancelled)() {
+                return Err(Cancelled.into());
+            }
+            let pos = zw.get_ref().context("ZIP")?.pos();
+            let bound = encrypted_central(item, start);
             if part.fits(pos, bound, part.entries + 1, max) {
                 part.cd += bound;
                 part.entries += 1;
@@ -1825,13 +1895,18 @@ fn write_zip_encrypted_split(
                     w.truncate()?;
                 }
             }
-            if part.files == 0 {
+            if retried || (part.files == 0 && part.entries == item.name.matches('/').count()
+                && item.name.match_indices('/').all(|(i, _)| part.names.contains(&item.name[..i]))) {
                 bail!("{}", too_big_message(&item.name, item.size, max));
             }
             // it will be read (and compressed) a second time in the next archive
             ctx.done = ctx.done.saturating_sub(item.size);
+            retried = true;
             enc_roll(&mut part, &mut parts, part_name, item, level, password, ctx)?;
         }
+    }
+    if (ctx.cancelled)() {
+        return Err(Cancelled.into());
     }
     parts.push(part.finish()?);
     Ok(parts)
@@ -2734,6 +2809,215 @@ mod tests {
     }
 
     // ---------------------------------------------------------- SF-025: limited independent archives
+
+    #[test]
+    fn sf025_exact_aes_and_one_byte_short() {
+        let out = tmp("sf025-aes-edge");
+        let src = out.join("данные🦀.bin");
+        let opts = CompressOptions { password: Some("test".into()), ..Default::default() };
+        for level in [0, 5] {
+            for bytes in [vec![], noise(130000, 42)] {
+                fs::write(&src, &bytes).unwrap();
+                let run = |max_bytes| compress_zip_parts(std::slice::from_ref(&src), &out.join("aes.zip"), level, &opts,
+                    SplitLimits { max_files: Some(1), max_bytes }, &mut |_| {}, &|| false);
+                let exact = fs::metadata(&run(None).unwrap()[0].path).unwrap().len();
+                let part = run(Some(exact)).unwrap();
+                assert_eq!(fs::metadata(&part[0].path).unwrap().len(), exact);
+                assert!(run(Some(exact - 1)).unwrap_err().to_string().contains("данные"));
+                let back = tmp("sf025-aes-back");
+                extract_with(&part[0].path, &back, &Options { password: opts.password.clone(), ..Default::default() }, &mut |_| {}, &|| false).unwrap();
+                assert_eq!(fs::read(back.join(src.file_name().unwrap())).unwrap(), bytes);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "reads a 4 GiB synthetic file twice; run with --release"]
+    fn sf025_zip64_aes_exact_large_member() {
+        let out = tmp("sf025-aes64");
+        let src = out.join("zeros.bin");
+        let len = (1u64 << 32) + 1;
+        File::create_new(&src).unwrap().set_len(len).unwrap();
+        let opts = CompressOptions { password: Some("test".into()), ..Default::default() };
+        let run = |max_bytes| compress_zip_parts(std::slice::from_ref(&src), &out.join("aes.zip"), 5, &opts,
+            SplitLimits { max_files: Some(1), max_bytes }, &mut |_| {}, &|| false).unwrap().remove(0);
+        let exact = run(None).archive_bytes;
+        let part = run(Some(exact));
+        assert_eq!(part.archive_bytes, exact);
+        {
+            let mut reader = zip::ZipArchive::new(File::open(&part.path).unwrap()).unwrap();
+            let mut file = reader.by_index_decrypt(0, b"test").unwrap();
+            assert_eq!(file.size(), len);
+            let mut buf = vec![0u8; 1 << 20];
+            let mut total = 0u64;
+            loop {
+                let n = file.read(&mut buf).unwrap();
+                if n == 0 { break; }
+                assert!(buf[..n].iter().all(|&b| b == 0));
+                total += n as u64;
+            }
+            assert_eq!(total, len);
+        }
+        eprintln!("AES ZIP64: {len} -> {exact}");
+        fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
+    fn sf025_only_empty_directories_can_span_archives() {
+        let out = tmp("sf025-dirs");
+        let src = out.join("root");
+        for i in 0..15 {
+            fs::create_dir_all(src.join(format!("空{i}"))).unwrap();
+        }
+        for password in [None, Some("test".into())] {
+            let opts = CompressOptions { password, ..Default::default() };
+            let parts = compress_zip_parts(std::slice::from_ref(&src), &out.join("dirs.zip"), 1, &opts,
+                SplitLimits { max_files: None, max_bytes: Some(450) }, &mut |_| {}, &|| false).unwrap();
+            assert!(parts.len() > 1);
+            let mut leaves = HashSet::new();
+            for p in parts {
+                assert_eq!(p.files, 0);
+                assert!(fs::metadata(&p.path).unwrap().len() <= 450);
+                let entries = list(&p.path).unwrap();
+                assert!(entries.iter().any(|e| e.path == "root"));
+                for e in entries {
+                    if e.path != "root" {
+                        assert!(leaves.insert(e.path));
+                    }
+                }
+            }
+            assert_eq!(leaves.len(), 15);
+        }
+    }
+
+    #[test]
+    fn sf025_overlap_and_long_path() {
+        let out = tmp("sf025-overlap");
+        let src = out.join("root");
+        let deep = src.join("long-directory/".repeat(20));
+        fs::create_dir_all(&deep).unwrap();
+        let file = deep.join("данные.txt");
+        fs::write(&file, "✓").unwrap();
+        let parts = compress_zip_parts(&[file, src.clone(), src.clone()], &deep.join("out.zip"), 1, &Default::default(),
+            SplitLimits { max_files: Some(1), max_bytes: None }, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(assert_part_matches(&parts[0].path, &src, "sf025-long-back").len(), 1);
+    }
+
+    #[test]
+    fn sf025_stream_change_and_late_conflict_leave_no_temp() {
+        for password in [None, Some(String::from("test"))] {
+            for change in [false, true] {
+                let out = tmp("sf025-change");
+                let src = out.join("input");
+                let dest = out.join("run-1.zip");
+                fs::write(&src, noise(2 << 20, 7)).unwrap();
+                let mut triggered = false;
+                let result = compress_zip_parts(std::slice::from_ref(&src), &out.join("run.zip"), 0,
+                    &CompressOptions { password: password.clone(), ..Default::default() },
+                    SplitLimits { max_files: Some(1), max_bytes: Some(3 << 20) },
+                    &mut |_| {
+                        if !triggered {
+                            triggered = true;
+                            if change {
+                                File::options().append(true).open(&src).unwrap().write_all(b"!").unwrap();
+                            } else {
+                                fs::write(&dest, b"concurrent").unwrap();
+                            }
+                        }
+                    }, &|| false);
+                assert!(triggered && result.is_err());
+                if change {
+                    assert!(!dest.exists());
+                } else {
+                    assert_eq!(fs::read(&dest).unwrap(), b"concurrent");
+                }
+                assert!(!out.join("run-1.zip.part").exists());
+            }
+        }
+    }
+
+    #[test]
+    fn sf025_concurrent_reservations() {
+        let out = tmp("sf025-concurrent");
+        let src = out.join("input.zip");
+        fs::write(&src, b"selected").unwrap();
+        let run = || compress_zip_parts(std::slice::from_ref(&src), &src, 1, &Default::default(),
+            SplitLimits { max_files: Some(1), max_bytes: None }, &mut |_| {}, &|| false).unwrap().remove(0).path;
+        std::thread::scope(|s| {
+            let a = s.spawn(run);
+            let b = run();
+            let a = a.join().unwrap();
+            assert_ne!(a, b);
+            for p in [a, b] {
+                assert_eq!(list(&p).unwrap()[0].path, "input.zip");
+            }
+        });
+        assert_eq!(fs::read(src).unwrap(), b"selected");
+    }
+
+    #[test]
+    fn sf025_cancel_during_second_part_keeps_first_readable() {
+        let src = tmp("sf025-midstream").join("input");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("a"), b"keep").unwrap();
+        fs::write(src.join("b"), noise(3 << 20, 7)).unwrap();
+        for password in [None, Some(String::from("test"))] {
+            let out = tmp("sf025-stop");
+            let stop = std::cell::Cell::new(false);
+            let result = compress_zip_parts(std::slice::from_ref(&src), &out.join("run.zip"), 1,
+                &CompressOptions { password: password.clone(), ..Default::default() },
+                SplitLimits { max_files: Some(1), max_bytes: Some(4 << 20) },
+                &mut |p| {
+                    if p.current == "input/b" && p.done_bytes < p.total_bytes {
+                        assert!(out.join("run-1.zip").exists());
+                        stop.set(true);
+                    }
+                }, &|| stop.get());
+            assert!(stop.get() && result.unwrap_err().is::<Cancelled>());
+            assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+            let back = tmp("sf025-stop-back");
+            extract_with(&out.join("run-1.zip"), &back, &Options { password, ..Default::default() }, &mut |_| {}, &|| false).unwrap();
+            assert_eq!(fs::read(back.join("input/a")).unwrap(), b"keep");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn sf025_skips_junction_and_reports_locked_input() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let out = tmp("sf025-link");
+        let src = out.join("input");
+        fs::create_dir(&src).unwrap();
+        let file = src.join("locked.txt");
+        fs::write(&file, b"keep").unwrap();
+        let link = std::process::Command::new("cmd.exe").current_dir(&out)
+            .args(["/D", "/C", "mklink", "/J", "input\\loop", "input"]).output().unwrap();
+        assert!(link.status.success());
+        let run = || compress_zip_parts(std::slice::from_ref(&src), &out.join("run.zip"), 1, &Default::default(),
+            SplitLimits { max_files: Some(1), max_bytes: None }, &mut |_| {}, &|| false);
+        let lock = File::options().read(true).share_mode(0).open(&file).unwrap();
+        assert!(format!("{:#}", run().unwrap_err()).contains("locked.txt"));
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+        drop(lock);
+        let parts = run().unwrap();
+        assert_eq!((parts.len(), parts[0].files, parts[0].dirs), (1, 1, 1));
+        fs::remove_dir(src.join("loop")).unwrap();
+    }
+
+    #[test]
+    fn sf025_cancel_at_last_progress() {
+        let root = many_files("sf025-last", 1);
+        for password in [None, Some("test".into())] {
+            let out = tmp("sf025-last-out");
+            let stop = std::cell::Cell::new(false);
+            let result = compress_zip_parts(std::slice::from_ref(&root), &out.join("cancel.zip"), 1,
+                &CompressOptions { password, ..Default::default() }, SplitLimits { max_files: Some(1), max_bytes: None },
+                &mut |p| stop.set(p.done_bytes == p.total_bytes), &|| stop.get());
+            assert!(result.unwrap_err().is::<Cancelled>());
+            assert_eq!(fs::read_dir(out).unwrap().count(), 0);
+        }
+    }
 
     /// Extracts a part and checks every file in it against the source tree; returns its archive
     /// names (sorted) so a caller can prove every item went to exactly one archive.

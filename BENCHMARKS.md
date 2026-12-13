@@ -496,3 +496,35 @@ with no errors. One parallel rf-app run failed
 `transfer_view::tests::speeds_are_in_the_apps_own_sizes` (language-dependent
 unit word); it passed alone and on the repeated run, and that file is untouched
 by SF-025.
+
+### SF-025-A — Windows acceptance, 2026-12-13
+
+Working tree based on 00cbee56. `cargo build --locked --release -p rf-archive
+--example sf025_probe`, then `python scripts/sf025_probe.py` with TEMP/TMP
+under `%TEMP%\opencode\accept025-182557`. 24 logical CPUs. One run per
+fixture, fresh process each, compression level 5, max 1000 files, no password.
+Wall time includes enumeration and publication, excludes synthesis and
+independent Python zipfile/SHA-256 verification. All paths, hashes, counts and
+caps checked. Timings are not a comparison or a cold-cache throughput claim.
+
+| Input / cap | Parts / ZIP bytes | Wall s / process CPU s | Working set start / peak / end (bytes) | Read / write ops | Read / write bytes |
+|---|---:|---:|---:|---:|---:|
+| 10000 x 4096 random / 8 MiB | 10 / 42241280 | 0.719284 / 3.203125 | 5791744 / 22761472 / 10055680 | 20001 / 51 | 40960002 / 42241321 |
+| 3 x 96 MiB random / 160 MiB | 3 / 302082891 | 7.094513 / 7.000000 | 5169152 / 8069120 / 5611520 | 486 / 494 | 503316482 / 503471506 |
+| 4294967297 zeros / 64 MiB | 1 / 4174795 | 1.830624 / 1.828125 | 5169152 / 8069120 / 5611520 | 4099 / 7 | 4294967299 / 4174910 |
+
+`GetProcessTimes`, `K32GetProcessMemoryInfo` (peak since process start),
+`GetProcessIoCounters` deltas including pipe handshakes, not physical disk
+traffic. The second fixture reads about 480 MiB for 288 MiB input because
+two streamed files cross boundaries and are retried. Not a memory leak test.
+`cargo test --locked --release -p rf-archive --lib sf025_zip64_aes -- --ignored
+--nocapture`: 4294967297 zero bytes, exact cap 4174713 bytes, decrypted and
+verified all bytes, 5.20 s for the entire test including both writes. This
+exercises a ZIP64 member, not an output file larger than 4 GiB.
+
+`%TEMP%\opencode\accept025-182557`: before.log (4 failures), new.log (9
+focused passes), aes64.log, metrics.txt, app-release.log, pdf.log. Independent
+`%TEMP%\opencode\sf025-test-7216`: `run1-full.log` exit 101 (rf-archive
+99/0/3, rf-app 1345/0/17, rf-core 481/0/0, rf-win 2491/3/41, passed/failed/
+ignored); `run2-ignored.log` exit 0, 7.82 s, same 1/1/1/3/22 distribution.
+See STINGER_PROGRESS for isolated GUI observations and unrelated failures.

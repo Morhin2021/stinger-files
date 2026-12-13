@@ -355,3 +355,71 @@ parallel `cargo test -p rf-app --lib` ("44,0 МБ/sn": the unit word comes from
 the interface language) and passed alone and on the repeated full run. The test
 and `transfer_view.rs` are untouched by SF-025; its own comment records the
 race with the test that walks every language. Not fixed or skipped here.
+
+## SF-025-A — acceptance on 00cbee56 (2026-12-13, local only)
+
+Reviewed 6c2e2a21..00cbee56. The previous AES upper-bound and GUI statements
+above describe the old implementation, not acceptance. Four new tests failed
+before fixes and passed afterwards. See CUSTOMIZATIONS and BENCHMARKS for the
+changes, raw counters and independent tester results. Local architect and
+reviewer returned no text; review of this change was by the lead, not an
+independent sign-off. No installation or push. Pending: manual dialog, low
+disk space/mid-write device failure, long-running memory and network tests.
+Size/mtime checks are not snapshots and cannot detect all concurrent edits.
+Workers can finish reads already in flight; pause is cooperative. Directory-only
+parts are valid when a real directory tree needs them. A path whose required
+headers cannot fit is an error. Recompression at file boundaries remains.
+
+Unrelated issues, documented only:
+
+* `rf-win/src/default_fm.rs:360`: heal registers current_exe (rf_win-*.exe)
+  but is_enabled requires the substring rustyfiles. Same test binary copied
+  under the isolated scratch name rustyfiles-test.exe passed, unchanged.
+* `dock/island.rs:299`: DWM physical frame bounds 960/720/1266/966 vs
+  virtualized 640/480/844/644, 144 DPI. Same test passed with process-only
+  `__COMPAT_LAYER=HIGHDPIAWARE`. No display settings changed.
+* `look/pdf.rs:139`: raw WinRT PNG IHDR for requested widths 200/400/800
+  measured 280x140, 560x280, 1120x560 before the app decoder. DPI-aware
+  rerun still failed. The Windows renderer's 1.4 multiplier is observed;
+  its internal cause is not established. Do not equate this with the 1.5 DWM factor.
+* `transfer_view.rs:717`: Latin MB assertion vs Cyrillic МБ. `i18n.rs:224`
+  uses a thread-local UI language in tests but still writes process-wide
+  `rf-core/src/format.rs:87` UNITS. Mixed МБ/sn is consistent with that race;
+  no new failure in acceptance. `i18n_source.py --check` passes, full
+  `i18n_check.py` fails for 47 incomplete locales. No test relaxed.
+
+### Ручная приёмка GUI
+
+Проверенный Release EXE: SHA-256
+`0088A61D4FCB5D38AB9958E1D0DA5995DD4BB7A83EF2326FCEFEA06C76BB2B54`.
+Два запуска из отдельной копии. Окно `samples - rustyfiles` отвечало.
+UI Automation: 0 дочерних элементов. В первом логе `0x80070578` (invalid
+window handle); второй запуск без UIA завершился с кодом 0 без такой ошибки.
+Кнопки и поля вручную не проверены. Из нового PowerShell:
+
+```powershell
+$g = "$env:TEMP\opencode\accept025-182557\gui"
+$env:RUSTYFILES_CONFIG_DIR = "$g\manual-$([guid]::NewGuid())"
+New-Item -ItemType Directory $env:RUSTYFILES_CONFIG_DIR | Out-Null
+$env:RUSTYFILES_MULTI_INSTANCE = '1'
+& "$g\rustyfiles.exe" "$g\samples"
+```
+
+1. В тестовом окне выберите `tree`, контекстное меню архивации → «Создать
+   архив…», не быструю команду ZIP. Каждый раз задавайте новое имя.
+   Проверьте видимость кнопок, ввод, +/- и пресеты. По умолчанию ZIP,
+   независимых архивов 1, лимиты 0 и 0, MB. Оба нуля → один обычный ZIP.
+2. Файлов 3, размер 0 → четыре ZIP с 3/3/3/1 файлами. Распакуйте каждый
+   отдельно: десять файлов по 96 КиБ, вложенная папка `文件` и `empty`.
+3. Файлов 0, размер 200 KB → пять ZIP не больше 204800 байт. 1 MB и 1 GB
+   → по одному ZIP. 1 KB → ошибка с именем файла. Файлов 1 и 200 KB →
+   десять ZIP. Повторите с тестовым паролем, проверьте распаковку с ним.
+4. Введите -1, 1.5, 10000001 файлов или 1000001 размера: отказ. С активным
+   лимитом по очереди выберите 7z, деление на тома, число архивов 2 (для
+   последнего выделите две позиции): отказ без создания файлов. Обнулите
+   лимиты и отдельно проверьте прежние режимы.
+5. Выберите `large` (3 × 96 МиБ), максимальное сжатие, 1 файл, 160 MB.
+   Следите за прогрессом, поставьте на паузу, возобновите. После первой
+   части снова приостановите и отмените без возобновления. Проверьте, что
+   нет `.part`, все опубликованные ZIP читаются и исходники остались.
+   Повторите с тем же именем: предыдущий ZIP не должен измениться.

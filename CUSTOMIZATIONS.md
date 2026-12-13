@@ -837,3 +837,25 @@ Tests: `limited_archives_split_by_file_count`,
 `ctx_menu::limit_tests` for the dialog fields (including which combinations the
 dialog refuses). Each part is extracted again and compared with its sources by
 SHA-256. Measurements in BENCHMARKS.
+
+### SF-025-A — acceptance corrections on 00cbee56
+
+Four failing reproductions: AES rejected an exact cap, empty directory trees
+could not roll, overlapping roots produced duplicates, and cancellation at
+the last progress callback returned success. `rf-archive/src/lib.rs` now
+normalizes selected roots, does not exclude the unused unnumbered name,
+propagates walk errors and polls the pause/cancel callback during enumeration.
+`rf-app/src/status_center.rs` uses the pause-aware predicate even between
+progress updates. `rf-archive/src/zipwrite.rs` rolls directory-only parts,
+checks the actual length before publication, bounds pooled reads and wakes
+waiting workers under the dispatch lock. Shared pooled ZIP reads also reject
+detected size/mtime changes in non-limited mode; legacy routing is unchanged.
+
+For AES the old fixed allowance is gone. With zip 9.3.0 a disposable Stored
+entry closes the previous file and its authentication tag; abort and truncate
+remove the disposable header. Account for central records and the crate's
+ZIP64 thresholds, then check the finished file length before publication.
+Revalidate this behavior on any zip crate upgrade. Do not remove the former
+reservation name after a successful move: another process can reuse it.
+See `sf025_*` tests (including the manual Release AES case), BENCHMARKS and
+the manual UI checks in STINGER_PROGRESS.

@@ -1537,9 +1537,8 @@ pub fn compress_opts_split(cx: &mut App, sources: Vec<std::path::PathBuf>, dest:
 pub fn compress_zip_limited(cx: &mut App, sources: Vec<std::path::PathBuf>, dest: std::path::PathBuf, level: u32, opts: rf_archive::CompressOptions, limits: rf_archive::SplitLimits) {
     let title = format!("{} {} → {}", t!("Sıkıştırılıyor:"), named(&sources), short(&dest));
     start(cx, title, move |t| {
-        let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
-        match rf_archive::compress_zip_parts(&sources, &dest, level, &opts, limits, &mut prog, &|| cancel.load(Ordering::Relaxed)) {
+        match rf_archive::compress_zip_parts(&sources, &dest, level, &opts, limits, &mut prog, &|| archive_cancelled(&t)) {
             Ok(_) => Ok(true),
             Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(false),
             Err(e) => Err(e),
