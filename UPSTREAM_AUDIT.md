@@ -1,4 +1,35 @@
-# SF-023 — pinned comparison, first pass only
+# SF-023 - pinned comparison, first pass only
+
+## SF-023-B — extended inventory (2026-12-13)
+
+`python -B scripts/sf023_index.py --through-121 <absent-directory>` writes
+`UPSTREAM_AUDIT_121.jsonl` and per-span evidence outside the checkout.
+Same merge base, updated fork **52028977**. The first two upstream spans
+retain their original boundaries; all overlap flags use the updated fork.
+The release endpoint is the commit, not a required local tag.
+
+| Span | Commits | File rows | Added / removed | Text hunks | Binary rows | Overlap rows |
+|---|---:|---:|---:|---:|---:|---:|
+| base → fork 52028977 | 82 | 218 | 32161 / 2412 | 460 | 9 | — |
+| base → 1.2.0 7a0a0c8d | 658 | 517 | 88890 / 4066 | 3308 | 15 | 96 |
+| 1.2.0 → 344c7b88 | 94 | 192 | 11966 / 986 | 574 | 1 | 20 |
+| 344c7b88 → 1.2.1 b8cf0b58 | 16 | 132 | 3817 / 535 | 439 | 0 | 55 |
+| 1.2.1 → main 4ce9b34c | 51 | 76 | 2653 / 225 | 197 | 0 | 26 |
+
+Upstream only: 819 commits (194 merges), 917 file-span rows, 4518 text
+hunks, 16 binary rows, 607 distinct destination paths, 102 unique overlaps.
+Repeated changes count in each span. The direct base → main diff instead
+has 599 file rows, +106728 / -5235, 3067 text hunks and 16 binary rows.
+Across all five spans: 1135 rows, 4978 text hunks, 25 binary rows, no empty
+path histories. These counts do not represent semantic approval. Decisions
+below take precedence over the generated pending/defer triage defaults.
+
+Git 2.56.1.windows.1, SHA-256 of extended JSONL:
+`81147d0a3327f086f32719d85b41d0ed7c57907db46cd6b084844855ee7c55ba`.
+Evidence in `%TEMP%\opencode\sf023-final-143507-current`. No-flag mode
+still reproduces the checked-in 899-row index byte for byte.
+
+## Original frozen comparison
 
 No merge or rebase. GitHub latest checked 2026-12-12: v1.2.0. Upstream main
 advanced one commit past `8f605bc8`. Exact refs are constants in `scripts/sf023_index.py`.

@@ -273,3 +273,5 @@ on top.
   private commit and total working set for the isolated process.
 - SF-024-I: paused archive workers respond to Cancel without Resume. Skipping
   unselected regular files now checks cancellation between reads, including TAR.
+- SF-023-B: extended the local upstream inventory through 1.2.1 and the pinned
+  post-release main without merging upstream or changing the official updater.

@@ -317,3 +317,11 @@ Adapted #1951. Reproduced ignored pause and uninterruptible skipped reads,
 including TAR. After review, cancelled progress is suppressed; independent
 10-test selection passed. Next extend the frozen SF-023 inventory through
 1.2.1 and the pinned main. The debug EXE from d2066c24 predates this fix.
+
+## SF-023-B — mechanical inventory through 4ce9b34c
+
+Default index reproduced; independent extended index matched. Upstream:
+819 commits, 607 distinct destination paths, 102 overlap paths across four
+spans. See UPSTREAM_AUDIT for the direct vs cumulative counts. Semantic
+review remains open. Next SF-025: plan recursive independent archive batches
+without changing legacy count mode or weakening no-clobber publication.

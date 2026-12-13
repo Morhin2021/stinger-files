@@ -727,6 +727,13 @@ and extraction regressions in BENCHMARKS.
 `UPSTREAM_AUDIT.md` and `UPSTREAM_AUDIT.jsonl`: 899 parsed rows, no missing
 path histories, 579 upstream paths. Manual review remains open.
 
+### SF-023-B — extend comparison without replacing the frozen evidence
+
+`scripts/sf023_index.py --through-121`: add pinned 1.2.1 and post-release
+spans, recompute overlaps against 52028977. `UPSTREAM_AUDIT.md` records
+boundaries and limitations. Verified legacy hash, new hunk and binary digests,
+path histories and refusal to overwrite an existing destination (BENCHMARKS).
+
 ## SF-024-A — Shared TAR extraction budget
 
 `crates/rf-archive/src/lib.rs`: small TAR members bypassed `max_bytes` in the

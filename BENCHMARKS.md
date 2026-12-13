@@ -455,3 +455,12 @@ After review, independent `sf024i_verify_1801245928\log.txt`: 10 passed,
 0 failed (2 rf-app, 7 rf-archive, 1 rf-win, no rf-core match). Includes
 TAR/GZip/Zstd, selection, budget, cancellation cleanup and progress barriers.
 No live UI, two-window operation or external compressor exercised.
+
+## SF-023-B — mechanical index validation
+
+Default mode regenerated SHA-256 `d2bf8fbef946e7b2dcd37210c22152ccb4e0b262978fe4992e6bd28aaa1c26f2`
+matching the checked-in JSONL. Extended runs matched the digest in UPSTREAM_AUDIT.
+Independent run `%TEMP%\opencode\sf023b-val-20261213-143626-fd9a9a`:
+1135 rows, hunk/character hashes, 25 binary rows and overlap flags verified.
+Pre-existing destination rejected with exit 2; 31 output digests unchanged.
+Word diff content and semantic review not validated by these checks.
