@@ -326,3 +326,19 @@ results 76.1, **cloning results 104.4**, retained undo alone 33.8, released 3.8.
 Counted 100000 named progress callbacks; no GUI queue modeled. Real undo/redo
 history, view reloads, icon lifetimes and allocator retention in a long-lived
 process are not covered. The reported 16.4 GB is not reproduced.
+
+## SF-022-B — 100000 mock-bin paths, same probe, 2026-12-13
+
+|Case / suffix|Peak commit MiB|Private retained / settled MiB|Operation s|
+|---|---:|---|---:|
+|baseline z45hby5a|104.4|33.8 / 3.8|33.184|
+|move results icdabc5u|76.3|41.0 / 3.6|35.801|
+|move and reserve exact bin paths uhvrjlbg|70.3|35.8 / 4.0|35.792|
+
+Last run peak WS 81252352 bytes, commit 73682944, 227 handles, 7 threads,
+GDI/USER 0/1, CPU 44.125 s including setup, no GPU instance. All 100000
+pairs retained in order; Vec capacity 131072, zero unused path bytes. Reduced
+transient peak, **not** an improvement in retained memory or elapsed time.
+One run per variant, no application-level RAM or speed claim. Also independently
+verified 10000 nested (`hat7qppf`, 0.277 s) and 17 targeted safe tests across
+rf-app/rf-win/rf-core. No full rf-win rerun: some tests query the real bin.

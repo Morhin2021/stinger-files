@@ -241,3 +241,11 @@ selection/undo copies and progress backlog next. No real recycle tests allowed.
 Upstream fetched v1.2.1 b8cf0b581fc3df214bc77757a590cfe22c87eea3 and main
 4ce9b34cca0663e59a63786a9f06a951eee132a1. HyperDownload main a9b7bdf97d6aea809c76fab4ae881c01d6ba6b1d;
 latest release still 0.2.1. No merge or install.
+
+## SF-022-B — reduced transient copies
+
+17 safe tests passed. 100k mock bin peak commit 104.4 → 70.3 MiB; retained
+history 33.8 → 35.8 MiB; no long-term leak conclusion. No shell notifications
+or GPUI in this probe. 100k callbacks are produced by the real record loop.
+Next: bound queued progress without losing control messages, audit current
+upstream and investigate real view snapshots. Do not query the user's bin.

@@ -98,10 +98,13 @@ fn measure() -> anyhow::Result<()> {
     println!("operation_ms {}", begin.elapsed().as_millis());
     stage("completed");
     anyhow::ensure!(fs::read_dir(&src)?.next().is_none());
-    let undo = tracker.results.lock().unwrap().clone();
+    let undo = tracker.take_finished_results();
     if mode == "bin" {
         anyhow::ensure!(undo.len() == n && fs::read_dir(&bin)?.count() == 2 * n);
-        stage("undo_copy");
+        println!("undo_capacity {} path_slack_bytes {}", undo.capacity(), undo.iter().map(|(a, b)| {
+            a.capacity() - a.as_os_str().len() + b.capacity() - b.as_os_str().len()
+        }).sum::<usize>());
+        stage("undo_take");
     }
     drop((tracker, touched, paths, watch));
     stage("retained");

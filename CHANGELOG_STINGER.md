@@ -253,3 +253,5 @@ on top.
 - SF-028: added a synthetic HDROP and SHA-256 transfer integrity check.
 - SF-022-A: measured deletion of up to 700000 synthetic files and isolated
   recycle bookkeeping without using the Windows Recycle Bin.
+- SF-022-B: avoid copying entire selections for operation cards and duplicating
+  completed path pairs when recording undo.

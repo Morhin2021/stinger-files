@@ -640,6 +640,14 @@ the reported 16.4 GB was not reproduced.
 measurements, including nested and sparse cases. See BENCHMARKS. Never run
 all ignored tests: the pre-existing round_trip test uses the real Recycle Bin.
 
+### SF-022-B — transfer completed results once
+
+`rf-app/src/status_center.rs` keeps the first 20 display names plus count, not
+a full selection clone. `rf-win/src/fileops.rs` moves completed transfer/delete
+pairs into undo without a second path copy. Organizer batches are untouched.
+`fastrecycle.rs` reserves the exact bin path length. Tests: card_names_keep,
+finished_results_keep, replay, and `sf022_delete_probe.rs` as in BENCHMARKS.
+
 ## SF-023 — upstream audit checkpoint
 
 `scripts/sf023_index.py` generates the file/hunk inventory without changing refs.

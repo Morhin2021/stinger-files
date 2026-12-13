@@ -194,8 +194,13 @@ fn recycle_one(p: &Path, original: &str, size: u64, deleted: u64, bin: &Path, se
     let is_dir = std::fs::symlink_metadata(p).ok()?.is_dir();
     for _ in 0..20 {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        let (r, i) = bin_names(p, &six_of(*seed >> 16));
-        let (r, i) = (bin.join(r), bin.join(i));
+        let (name, i) = bin_names(p, &six_of(*seed >> 16));
+        // SF-022: the $R path lives in undo history. Starting with bin.join
+        // can double the directory's capacity for every short name appended.
+        let mut r = PathBuf::with_capacity(bin.as_os_str().len() + 1 + name.len());
+        r.push(bin);
+        r.push(name);
+        let i = bin.join(i);
         if r.exists() || i.exists() {
             continue;
         }

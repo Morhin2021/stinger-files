@@ -1076,7 +1076,7 @@ fn transfer_inner(
     let open_dest = dest.clone();
     let mark = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
     let marker = mark.clone();
-    let listed = sources.clone();
+    let listed = card_names(&sources);
     let id = start_with_id(cx, title, move |t| {
         // (the name index waits while this runs: SF-008)
         let _busy = rf_win::activity::begin();
@@ -1094,7 +1094,7 @@ fn transfer_inner(
         } else {
             fileops::transfer_tracked(kind, &sources, &dest, t.clone())
         };
-        let pairs = t.results.lock().unwrap().clone();
+        let pairs = t.take_finished_results();
         // what now sits directly in the destination: the new item, or the folder a merge went into
         let mut tops: Vec<std::path::PathBuf> = Vec::new();
         for (_, dst) in &pairs {
@@ -1117,7 +1117,7 @@ fn transfer_inner(
         r
     }, Some(on_done));
     set_extras(cx, id, Some(words), Some(open_dest), record.then_some(mark));
-    set_names(cx, id, &listed);
+    set_card_names(cx, id, listed);
 }
 
 /// What an operation's worker found the operation may change, for the panes to be read again when it is over (see [`reread_after`]).
@@ -1174,14 +1174,23 @@ pub fn set_extras(cx: &mut App, id: u64, words: Option<String>, open_dest: Optio
 
 /// Gives operation `id` the names of the items it works on (its card's tooltip lists them when there are several).
 pub fn set_names(cx: &mut App, id: u64, paths: &[std::path::PathBuf]) {
-    if paths.len() < 2 {
+    set_card_names(cx, id, card_names(paths));
+}
+
+// Keep only the tooltip's prefix while moving the whole selection to the worker.
+fn card_names(paths: &[std::path::PathBuf]) -> (usize, Vec<String>) {
+    let names = paths.iter().take(NAMES_SHOWN).map(|p| rf_core::history::display_name(p)).collect();
+    (paths.len(), names)
+}
+
+fn set_card_names(cx: &mut App, id: u64, (total, names): (usize, Vec<String>)) {
+    if total < 2 {
         return;
     }
-    let names: Vec<String> = paths.iter().take(NAMES_SHOWN).map(|p| rf_core::history::display_name(p)).collect();
     let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return };
     entity.update(cx, |ops, _| {
         if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id) {
-            op.names_total = paths.len();
+            op.names_total = total;
             op.names = names;
         }
     });
@@ -1655,7 +1664,7 @@ pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, 
     let fast_bin = cx.global::<crate::settings::Settings>().fast_recycle;
     let mark = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
     let marker = mark.clone();
-    let listed = paths.clone();
+    let listed = card_names(&paths);
     let (reread, noted) = reread_after();
     let on_done: OnDone = Box::new(move |_, cx: &mut App| {
         reread(cx);
@@ -1680,8 +1689,11 @@ pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, 
         } else {
             fileops::delete_tracked(&paths, permanent, t.clone())
         };
-        let pairs = t.results.lock().unwrap().clone();
-        if record && !permanent && !pairs.is_empty() {
+        if record && !permanent {
+            let pairs = t.take_finished_results();
+            if pairs.is_empty() {
+                return r;
+            }
             *marker.lock().unwrap() = pairs.first().map(|(_, bin)| bin.clone());
             crate::undo::push(crate::undo::UndoOp::Recycled { pairs });
         }
@@ -1690,7 +1702,7 @@ pub fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, 
     if record && !permanent {
         set_extras(cx, id, None, None, Some(mark));
     }
-    set_names(cx, id, &listed);
+    set_card_names(cx, id, listed);
 }
 
 /// Title-bar button (top right, like Files): idle icon, a progress bar under it while work
@@ -2071,6 +2083,17 @@ fn fmt_duration_with(secs: f32, (sec, min, hour): (&str, &str, &str)) -> String 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn card_names_keep_the_count_but_only_copy_the_visible_prefix() {
+        let paths: Vec<_> = (0..1000).map(|i| std::path::PathBuf::from(format!("sample-{i}"))).collect();
+        let (total, names) = super::card_names(&paths);
+        assert_eq!(total, paths.len());
+        assert_eq!(names.len(), super::NAMES_SHOWN);
+        assert_eq!(names[0], "sample-0");
+        assert_eq!(names.last().unwrap(), &format!("sample-{}", super::NAMES_SHOWN - 1));
+        assert_eq!(super::card_names(&[]), (0, Vec::new()));
+    }
+
     #[test]
     fn replay_restores_a_parent_removed_by_a_merging_move() {
         use super::{Arc, AtomicBool, Tracker, Transfer, prepare_move_replay};

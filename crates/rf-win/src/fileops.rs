@@ -405,6 +405,13 @@ pub enum Held {
 }
 
 impl Tracker {
+    /// SF-022: transfer the completed job's pairs to its sole undo consumer
+    /// without duplicating both paths per file. Never drain an active job or a
+    /// shared tracker used for several organizer batches.
+    pub fn take_finished_results(&self) -> Vec<(PathBuf, PathBuf)> {
+        std::mem::take(&mut *self.results.lock().unwrap())
+    }
+
     pub fn set_verify(&self, v: crate::fastcopy::Verify) {
         self.verify.store(v as u8, Ordering::Relaxed);
     }
@@ -557,6 +564,18 @@ pub fn delete_tracked(paths: &[PathBuf], permanent: bool, tracker: Arc<Tracker>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finished_results_keep_the_original_allocation_and_order() {
+        let t = Tracker::new(Box::new(|_, _, _| {}), Default::default());
+        let expected = vec![(PathBuf::from("a"), PathBuf::from("b")), (PathBuf::from("資料"), PathBuf::from("c"))];
+        *t.results.lock().unwrap() = expected.clone();
+        let address = t.results.lock().unwrap().as_ptr();
+        let results = t.take_finished_results();
+        assert_eq!(results.as_ptr(), address);
+        assert_eq!(results, expected);
+        assert!(t.take_finished_results().is_empty());
+    }
 
     #[test]
     fn unique() {
