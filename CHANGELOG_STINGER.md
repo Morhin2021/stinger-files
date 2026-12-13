@@ -267,3 +267,5 @@ on top.
   name during restoration. Access failures are not counted as missing files.
 - SF-024-H: undo after a repeated deletion uses the new recycle paths. A
   partial restore or shell conflict does not authorize repeating that deletion.
+- SF-022-E: added manual measurements for listing snapshots and undo history.
+  The reported 16.4 GB was not reproduced in these isolated scenarios.

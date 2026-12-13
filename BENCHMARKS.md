@@ -400,3 +400,29 @@ Independent isolated run: 7 rf-app, 2 rf-win passed; no rf-core match.
 Four synthetic history tests cover fresh paths, unrelated redo, cancellation,
 missing/conflicting entries, invalidation, dropped work and capacity. No real
 thread launch failure, GUI, live bin or shell conflict dialog exercised.
+
+## SF-022-E — listing snapshots and history (debug, private commit)
+
+Run each filter alone in a fresh process with isolated TEMP/TMP and profile:
+`cargo test --offline --locked -p rf-app --lib FILTER -- --ignored --exact --nocapture --test-threads=1`.
+Use `folder_view::tile_tests::listing_snapshot_private_commit` or
+`undo::tests::recycle_history_private_commit`. Never run unfiltered ignored
+tests. Each independent run passed one test. Deltas from process baseline
+in bytes, not additive and not sampled peaks:
+
+| Synthetic state | Local | Independent |
+|---|---:|---:|
+| 700k entries + computed view | 101507072 | 101502976 |
+| + selected indices and names | 124628992 | 124624896 |
+| + one cloned entry vector, shared names | 180740096 | 180736000 |
+| View data dropped / idle 2 s | 37515264 / 389120 | 37511168 / 389120 |
+| Local history, 100k pairs | 19480576 | 19476480 |
+| 200k | 38887424 | 38879232 |
+| 300k | 58368000 | 58359808 |
+| 400k, before and after moving one batch to redo | 77770752 | 77762560 |
+| History dropped / idle 2 s | 64942080 / 667648 | 64933888 / 659456 |
+
+Logs under `%TEMP%\opencode`: `sf022e-135247\measure.log`,
+`sf022e-probe1-view\probe1.log`, `sf022e-probe2-history\probe2.log`.
+No live rendering, shell, actual files or global history. Idle samples do not
+identify the allocator's behavior or rule out a leak in the application.

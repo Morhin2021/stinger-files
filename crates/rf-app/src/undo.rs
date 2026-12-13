@@ -178,6 +178,35 @@ mod tests {
         UndoOp::Recycled { pairs: vec![("source".into(), bin.into())] }
     }
 
+    // Never use the live history or real bin. Run alone in a fresh test process.
+    #[test]
+    #[ignore = "manual SF-022-E private commit measurement"]
+    fn recycle_history_private_commit() {
+        let private = || rf_win::bench::process_memory(std::process::id()).unwrap().1;
+        let base = private();
+        let sample = |stage: &str| println!("SF022_HISTORY {stage} delta={}", i128::from(private()) - i128::from(base));
+        let mut history = super::History::new();
+        for batch in 0..4 {
+            let pairs = (0..100_000).map(|i| {
+                let source = format!(r"C:\fixture\folder-{batch}\sample-{i:06}.txt");
+                let bin = format!(r"C:\fixture\mock-bin-{batch}\$R{i:06}.txt");
+                (PathBuf::from(source), PathBuf::from(bin))
+            }).collect();
+            history.push(UndoOp::Recycled { pairs });
+            sample(&format!("batches_{}", batch + 1));
+        }
+        let (UndoOp::Recycled { pairs }, ticket) = history.take(false).unwrap() else { panic!() };
+        assert_eq!(pairs.len(), 100_000);
+        history.restored(&ticket, pairs, &rf_win::recycle::Restored { done: 100_000, ..Default::default() });
+        drop(ticket);
+        assert_eq!((history.undo.len(), history.redo.len()), (3, 1));
+        sample("three_undo_one_redo");
+        drop(history);
+        sample("released");
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        sample("idle_2s");
+    }
+
     #[test]
     fn recycle_replay_waits_for_fresh_results_and_preserves_other_redos() {
         let mut h = super::History::new();

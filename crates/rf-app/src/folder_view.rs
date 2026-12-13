@@ -8019,6 +8019,34 @@ mod tile_tests {
         assert_eq!(GroupBy::from_index(200), GroupBy::None);
     }
 
+    // Measure the listing separately from the renderer, filesystem and undo history.
+    #[test]
+    #[ignore = "manual SF-022-E private commit measurement"]
+    fn listing_snapshot_private_commit() {
+        use super::{GroupBy, compute_view};
+        use rf_core::{Entry, EntryKind};
+        use std::collections::HashSet;
+        const N: usize = 700_000;
+        let private = || rf_win::bench::process_memory(std::process::id()).unwrap().1;
+        let base = private();
+        let sample = |stage: &str| println!("SF022_VIEW {stage} delta={}", i128::from(private()) - i128::from(base));
+        let entries: Vec<_> = (0..N).map(|i| Entry::new(&format!("sample-{i:06}.txt"), EntryKind::File, 0, 0, 0, 0)).collect();
+        let view = compute_view(&entries, &Default::default(), Default::default(), GroupBy::None, None);
+        assert_eq!(view.visible.len(), N);
+        sample("listed");
+        let selected: HashSet<_> = view.visible.iter().copied().collect();
+        let names: HashSet<_> = selected.iter().map(|&i| entries[i as usize].name.clone()).collect();
+        assert_eq!(names.len(), N);
+        sample("selected_and_names");
+        let snapshot = entries.clone();
+        assert!(std::sync::Arc::ptr_eq(&entries[0].name, &snapshot[0].name));
+        sample("one_entry_snapshot");
+        drop((snapshot, names, selected, entries, view));
+        sample("released");
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        sample("idle_2s");
+    }
+
     /// Filtering the cached sort order gives exactly what sorting the filtered entries gives.
     #[test]
     fn filtering_the_sorted_order_matches_a_full_sort() {

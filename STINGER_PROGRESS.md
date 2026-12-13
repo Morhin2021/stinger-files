@@ -292,3 +292,12 @@ Partial or shell restores deliberately have no redo for that batch. A panic
 after mutation cannot safely reconstruct progress. Path-based records still
 cannot detect external file replacement. No real shell test. Resume SF-022
 retention measurements and SF-023 audit next.
+
+## SF-022-E — isolated retention measurements
+
+Independent exact filters verified the two manual probes. 700k entries with
+selection and one snapshot: 172.4 MiB above baseline. Separate 400k-pair
+history: 74.2 MiB. Both below 1 MiB delta two seconds after dropping the test
+data. Neither reproduces 16.4 GB. Next identify the exact process, operation
+and memory counter in the report before a live isolated window run. Continue
+SF-023 separately; no installation, publication or real bin access.

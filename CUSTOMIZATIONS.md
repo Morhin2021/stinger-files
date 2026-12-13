@@ -699,6 +699,13 @@ unstarted work, and allow redo only after a complete direct restore. Keep an
 untouched cancelled suffix for another undo unless superseded by a new action.
 Tests: `recycle_replay_*`, card ownership and mock restore (BENCHMARKS).
 
+### SF-022-E — isolate listing and undo retention
+
+Manual debug probes in `crates/rf-app/src/{folder_view,undo}.rs` measure
+listing, selection, one entry snapshot and local recycle history separately.
+Synthetic inputs only. See BENCHMARKS for exact filters and limits. No change
+to runtime history limits or view behavior.
+
 ## SF-023 — upstream audit checkpoint
 
 `scripts/sf023_index.py` generates the file/hunk inventory without changing refs.
