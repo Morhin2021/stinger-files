@@ -733,8 +733,8 @@ pub fn pins_after(pins: &[std::path::PathBuf], from: &std::path::Path, to: Optio
 /// Applies [`pins_after`] to the user's own pin list (the default pins, when the user never changed them, are the known folders and
 /// stay as they are).
 pub fn pins_follow(cx: &mut App, from: &std::path::Path, to: Option<&std::path::Path>) {
-    let Some(list) = cx.global::<crate::settings::Settings>().pinned.clone() else { return };
-    if let Some(next) = pins_after(&list, from, to) {
+    let Some(list) = cx.global::<crate::settings::Settings>().pinned.as_deref() else { return };
+    if let Some(next) = pins_after(list, from, to) {
         crate::settings::update(cx, move |s| s.pinned = Some(next));
     }
 }

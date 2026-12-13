@@ -674,6 +674,14 @@ retaining the latest nonzero total/count pair and latest supplied name.
 Ask, InUse and Done are never merged. Tests cover concurrent producers,
 wake delivery, reply order, shutdown and private commit (BENCHMARKS).
 
+### SF-022-D — hand off a confirmed selection once
+
+`crates/rf-app/src/ops.rs`: the reusable confirmation button cloned the full
+selection per press. Move it out once for ordinary deletes, without changing
+archive, FTP or shell prompts. `places.rs`: borrow the pin list instead of
+cloning it for every path. Tests: confirmed_delete_moves, pins_follow_tests
+and related progress/undo filters (BENCHMARKS).
+
 ## SF-023 — upstream audit checkpoint
 
 `scripts/sf023_index.py` generates the file/hunk inventory without changing refs.

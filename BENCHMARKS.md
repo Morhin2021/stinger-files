@@ -377,3 +377,11 @@ Set `SF022_QUEUE=old` or `new` for `cargo test --offline --locked -p rf-app
 5 targeted tests (4 rf-app, 1 rf-win, no rf-core match), including 4 concurrent
 producers and the wake-before-drain interval. No real GUI, disk deletion or
 bin activity. This measures only queue retention, not the reported 16.4 GB.
+
+## SF-022-D — selection ownership
+
+Independent isolated run: 5 rf-app and 1 rf-win passed, no rf-core match.
+`%TEMP%\opencode\sf022d-verify-20261213-133407\test.log`. The helper returned
+the original 10,000-path vector allocation once, then None. Pin tests exercise
+`pins_after`, not the live settings update. No GUI double-click, real deletion
+or memory measurement in this stage.

@@ -261,3 +261,5 @@ on top.
   resume offsets and incomplete hashes before publishing received files.
 - SF-022-C: while a window is busy, file operations keep the latest progress
   instead of queuing every file name. Conflict and retry questions stay in order.
+- SF-022-D: confirming a normal deletion now passes the original selection
+  once and no longer copies the list of pinned folders for each selected path.

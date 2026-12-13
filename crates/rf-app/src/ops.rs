@@ -274,6 +274,13 @@ fn bg(name: &'static str, f: impl FnOnce() -> anyhow::Result<bool> + Send + 'sta
         .ok();
 }
 
+// Prompt buttons are reusable Fn callbacks, but a confirmed delete must dispatch
+// the original selection only once, even if another press arrives before close.
+fn pending_delete(paths: Vec<PathBuf>) -> impl Fn() -> Option<Vec<PathBuf>> {
+    let paths = std::cell::Cell::new(Some(paths));
+    move || paths.take()
+}
+
 impl FolderView {
     pub fn current_dir(&self) -> Option<PathBuf> {
         if let rf_core::Location::Library { file, .. } = self.location() {
@@ -782,13 +789,16 @@ impl FolderView {
         } else {
             (t!("Geri dönüşüm kutusuna taşınsın mı?"), format!("{what} {}", t!("geri dönüşüm kutusuna taşınacak.")))
         };
+        let take_paths = pending_delete(paths);
         crate::prompt::show(
             title,
             Some(msg),
             None,
             vec![
                 crate::prompt::Button::new(t!("Sil"), if permanent { crate::prompt::Kind::Danger } else { crate::prompt::Kind::Primary }, move |_, _, cx| {
-                    crate::status_center::delete(cx, paths.clone(), permanent);
+                    if let Some(paths) = take_paths() {
+                        crate::status_center::delete(cx, paths, permanent);
+                    }
                     Ok(())
                 }),
                 crate::prompt::Button::cancel(),
@@ -1590,6 +1600,18 @@ impl FolderView {
 mod tests {
     // not `super::*`: gpui's `test` macro would shadow the built-in one
     use super::{Flattened, fileops, flatten, reflatten, unflatten};
+
+    #[test]
+    fn confirmed_delete_moves_the_selection_only_once() {
+        let paths: Vec<_> = (0..10_000).map(|i| std::path::PathBuf::from(format!("sample-{i}"))).collect();
+        let original = paths.as_ptr();
+        let take = super::pending_delete(paths);
+        let selected = take().unwrap();
+        assert_eq!(selected.as_ptr(), original);
+        assert_eq!(selected.len(), 10_000);
+        assert_eq!(selected[9999], std::path::Path::new("sample-9999"));
+        assert!(take().is_none());
+    }
 
     /// Issue 862: the keys whose cursor says "link" make shortcuts; Ctrl alone still copies and Shift alone moves.
     #[test]

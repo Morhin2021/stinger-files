@@ -271,3 +271,9 @@ disconnected unanswered replies on shutdown. Independent review and 5 targeted
 tests passed. Three isolated pairs at 700k named updates: ~65.3 MiB vs 4 KiB
 private commit growth with no consumer. Next inspect selection/view snapshots
 and retained operation history. No reproduction of 16.4 GB yet.
+
+## SF-022-D — confirmed selection and pins
+
+Move the selection once and borrow unchanged pins. Independent review and six
+filtered tests passed. No real window test. Next quantify retained undo history
+and view snapshots without touching the user's bin or discarding undo records.
