@@ -288,3 +288,8 @@ on top.
 - SF-025-B: removed the Select submenu, not selection shortcuts. Text Utils
   Pack, Sublime Text and the native WinRAR submenu now default to the first
   level when supplied by Windows.
+- SF-025-C: the file menu no longer rebuilds itself when shell extensions
+  arrive. It opens with the rows the last menu of that file type showed, and a
+  menu that grows resizes in place instead of flashing an empty frame.
+- SF-025-C: removed our own "Send to" row and its Settings switch. Windows'
+  own "Send to" stays under "Show more options".

@@ -67,9 +67,9 @@ const PREPARE_AFTER: std::time::Duration = std::time::Duration::from_millis(350)
 /// How long a prepared menu is used for a right click; older, it is built again.
 const PREPARED_FOR: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// What the shell's worker gives for a menu: the classic menu (session, items), the user's own programs for "Open with", the SendTo
-/// folder's entries, Windows 11's packaged commands.
-type MenuFirst = (Result<(u64, Vec<ShellItem>), String>, Vec<OwnProgram>, Vec<SendTarget>, Vec<Packaged>);
+/// What the shell's worker gives for a menu: the classic menu (session, items), the user's own programs for "Open with",
+/// Windows 11's packaged commands.
+type MenuFirst = (Result<(u64, Vec<ShellItem>), String>, Vec<OwnProgram>, Vec<Packaged>);
 /// The submenus the worker left for later, filled right after: (`ShellItem::deferred`, items).
 type MenuLater = Result<Vec<(u8, Vec<ShellItem>)>, String>;
 
@@ -87,8 +87,8 @@ pub(crate) struct PreparedMenu {
 }
 
 /// Builds a menu's shell parts on the shell's worker: the classic menu (its self-filling submenus left for a second step that
-/// follows at once), "Open with"'s own programs, "Send to", Windows 11's packaged commands.
-fn start_menu_job(target: ShellTarget, own: Vec<String>, send_to: bool, pkg_items: Vec<PathBuf>, background: bool) -> MenuJob {
+/// follows at once), "Open with"'s own programs, Windows 11's packaged commands.
+fn start_menu_job(target: ShellTarget, own: Vec<String>, pkg_items: Vec<PathBuf>, background: bool) -> MenuJob {
     let (tx, first) = oneshot::channel();
     // The submenus the shell fills only when they open ("Open with", "Cast to device") are left out of the first answer and filled
     // right after it: filling "Open with" took 70–210 ms, and nothing of Windows' showed until it was done.
@@ -102,12 +102,11 @@ fn start_menu_job(target: ShellTarget, own: Vec<String>, send_to: bool, pkg_item
                 (program, icon)
             })
             .collect();
-        let targets: Vec<SendTarget> = if send_to { send_to_targets() } else { Vec::new() };
         // (the empty area's menu fills "New" at once: its submenu is how "New" is told)
         let built = if background { rf_win::ctxmenu::build(owner, &target, false) } else { rf_win::ctxmenu::build_deferring(owner, &target) };
         let built = built.map_err(|e| format!("{e:#}"));
         let later = built.as_ref().ok().filter(|(_, items)| items.iter().any(|i| i.deferred.is_some())).map(|(s, _)| *s);
-        let _ = tx.send((built, own, targets, packaged));
+        let _ = tx.send((built, own, packaged));
         let _ = tx_later.send(match later {
             Some(session) => rf_win::ctxmenu::fill_deferred(session).map_err(|e| format!("{e:#}")),
             None => Ok(Vec::new()),
@@ -167,16 +166,21 @@ impl FolderView {
         // for a moment and go (issue 368); it is added when something comes after all. (Not with the shell's items in the menu
         // itself: there is no row to hold back.) It is taken out before the menu's window is made: taken out after, the window
         // opened with its height and then shrank.
-        let more_key = more_kind(background, &items);
+        // SF-025-C: the pinned rows are drawn from the last answer for this *kind* of item (its extension, or the
+        // folder's background), not for this exact file, so a second menu of a type opens at its final height.
+        let kind = crate::shell_exts::kind_of(background, &items);
+        let more_key = kind.clone();
         let inline_more = !cx.global::<crate::settings::Settings>().menu.shell_submenu;
         let hold = (!inline_more && more_was_empty(&more_key)).then_some("more");
         let sig = has_pinned_exts(cx).then(|| crate::shell_exts::pinned_signature(
-            &dir, &items, &cx.global::<crate::settings::Settings>().menu.shell_exts,
+            &kind, &cx.global::<crate::settings::Settings>().menu.shell_exts,
         )).flatten();
-        let preview = sig.and_then(crate::shell_exts::pinned_meta).unwrap_or_default().into_iter().map(|row| {
+        // `None` (a kind not seen yet): the placeholder row stays until the shell answers. `Some` (even empty): the
+        // menu opens at its final height, with no row to replace.
+        let preview = sig.and_then(crate::shell_exts::pinned_meta).map(|rows| rows.into_iter().map(|row| {
             let icon = row.icon.as_ref().map(|i| fluent_menu::shell_menu_icon(i, cx)).unwrap_or(MenuIcon::None);
             Item::action(row.label, icon, |_, _| {}).enabled(false)
-        }).collect();
+        }).collect());
         let menu_view = fluent_menu::show_file_context(menu, window.mouse_position(), hold, preview, window, cx);
 
         // Shell items in the background: QueryContextMenu can take a second with slow extensions.
@@ -184,27 +188,23 @@ impl FolderView {
         // The user's own programs for the first selected file's type (Settings > File types): the first rows of "Open with". Their
         // icons are read on the worker, with the shell's items: never on the UI thread.
         let own: Vec<String> = if background { Vec::new() } else { items.first().map(|f| rf_win::openrules::programs_for(f)).unwrap_or_default() };
-        // "Send to" (issue 117): its entries and their icons are read on the worker too, only when the menu has the row
-        let send_to = !background && send_to_fits(&items, cx);
-        let drives = if send_to { self.send_to_drives(cx) } else { Vec::new() };
-        let send_items = items.clone();
         // the packaged apps' commands of Windows 11's new menu (issue 107), read on the worker with their icons
         let pkg_items = if background { vec![dir.clone()] } else { items.clone() };
         // a menu prepared while the pointer rested on these same items is used as it is (Settings › "Prepare the menu ahead"); any
         // other prepared one is dropped
         let job = match self.prepared_menu.take() {
             Some(p) if !background && p.key == items && p.at.elapsed() < PREPARED_FOR => p.job,
-            _ => start_menu_job(target, own, send_to, pkg_items, background),
+            _ => start_menu_job(target, own, pkg_items, background),
         };
         let MenuJob { first: rx, later: rx_later } = job;
         // The first reply can discover and pin extensions. Cache under the resulting
         // preferences, not the snapshot taken before the shell query.
-        let cache_target = (items.len() <= 512).then_some((dir, items));
+        let cache_target = Some(kind);
         let menu_weak = menu_view.downgrade();
         cx.spawn(async move |_, cx| {
-            let (result, own, targets, packaged) = shell_answer(cx, SHELL_WAIT, rx)
+            let (result, own, packaged) = shell_answer(cx, SHELL_WAIT, rx)
                 .await
-                .unwrap_or_else(|| (Err("the shell menu did not answer in time (SF-013)".into()), Vec::new(), Vec::new(), Vec::new()));
+                .unwrap_or_else(|| (Err("the shell menu did not answer in time (SF-013)".into()), Vec::new(), Vec::new()));
             let session = result.as_ref().ok().map(|(s, _)| *s);
             let (open_with_later, own_later) = cx.update(|cx| {
                 // "Open with" left for later: its row waits for it, and the user's own programs with it
@@ -214,8 +214,7 @@ impl FolderView {
                         if let Some(ix) = shell.iter().position(|it| it.deferred.is_some() && it.verb.eq_ignore_ascii_case("openas")) {
                             open_with_later = shell.remove(ix).deferred;
                         }
-                        let ours: Vec<String> = if send_to { targets.iter().map(|(t, _)| t.name.clone()).collect() } else { Vec::new() };
-                        split_shell_items(&me, session, shell, background, &ours, cache_target.as_ref(), cx)
+                        split_shell_items(&me, session, shell, background, cache_target.as_ref(), cx)
                     }
                     Err(e) => {
                         log::warn!("shell menu: {e}");
@@ -245,9 +244,6 @@ impl FolderView {
                             m.set_pending("openwith", open_with, cx);
                         }
                         m.set_pending("new", new, cx);
-                        if send_to {
-                            m.set_pending("sendto", send_to_items(targets, drives, send_items), cx);
-                        }
                         // Settings: shell extensions listed in the menu itself, not in a submenu
                         if inline {
                             m.inline_pending("more", cx);
@@ -328,8 +324,7 @@ impl FolderView {
             return;
         }
         let own = items.first().map(|f| rf_win::openrules::programs_for(f)).unwrap_or_default();
-        let send_to = send_to_fits(&items, cx);
-        let job = start_menu_job(ShellTarget::Items(items.clone()), own, send_to, items.clone(), false);
+        let job = start_menu_job(ShellTarget::Items(items.clone()), own, items.clone(), false);
         self.prepared_menu = Some(PreparedMenu { key: items, at: std::time::Instant::now(), job });
     }
 
@@ -465,10 +460,7 @@ impl FolderView {
                 .hint(crate::keymap_editor::menu_keys("Ctrl+V", cx)),
             );
         }
-        // Explorer's "Send to" in the first menu (issue 117): its entries come with the shell's items (see `show_context_menu`)
-        if send_to_fits(items, cx) {
-            v.push(Item::Sub { hint: None, mnemonic: None, label: t!("Gönder").into(), icon: icon(L::Send), items: Sub::Pending { key: "sendto", fallback: None }, click: None });
-        }
+        // SF-025-C: our own "Send to" row is gone (Windows' own, in "Show more options", stays).
         if self.is_search() && items.len() == 1 {
             let p = items[0].clone();
             v.push(Item::action(t!("Dosya konumunu aç"), icon(L::FolderOpen), act(me, move |v, _, cx| {
@@ -1073,7 +1065,7 @@ impl FolderView {
                 cx.spawn(async move |_, cx| {
                     let Some(Some((session, shell))) = shell_answer(cx, SHELL_WAIT, rx).await else { return };
                     let _ = cx.update(|cx| {
-                        if let (_, _, Pending::Ready(items), _) = split_shell_items(&me, session, shell, true, &[], None, cx) {
+                        if let (_, _, Pending::Ready(items), _) = split_shell_items(&me, session, shell, true, None, cx) {
                             if let Some(m) = weak.upgrade() {
                                 m.update(cx, |m, cx| m.set_root((*items).clone(), cx));
                             }
@@ -1777,19 +1769,6 @@ pub(crate) fn open_terminal_admin(d: PathBuf) {
     });
 }
 
-/// The kind of thing a menu is for, as far as "Show more options" goes: the folder's background, or an item by its extension (the
-/// shell's commands for an item depend on its type; a folder and a file without one are one kind here, as the disk is not asked on
-/// the interface's thread). Pure.
-fn more_kind(background: bool, items: &[PathBuf]) -> String {
-    if background {
-        return "<background>".into();
-    }
-    match items {
-        [one] => one.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_else(|| "<none>".into()),
-        _ => "<several>".into(),
-    }
-}
-
 static MORE_EMPTY: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<String, bool>>> =
     std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
 
@@ -2067,74 +2046,6 @@ mod twin_tests {
     }
 }
 
-/// An entry of the SendTo folder with its icon (read on the shell's worker thread).
-type SendTarget = (rf_win::sendto::Target, Option<rf_win::thumbs::Bgra>);
-
-/// The SendTo folder's entries with their icons, kept from one right click to the next: reading them took about 100 ms on every
-/// click. Read again when the folder's modification time changes (an entry added, removed or renamed). Call on the shell's worker
-/// thread.
-fn send_to_targets() -> Vec<SendTarget> {
-    type Cache = Option<(std::time::SystemTime, Vec<SendTarget>)>;
-    static CACHE: std::sync::Mutex<Cache> = std::sync::Mutex::new(None);
-    let stamp = rf_win::sendto::folder().and_then(|f| std::fs::metadata(f).ok()).and_then(|m| m.modified().ok());
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let (Some(stamp), Some((kept, targets))) = (stamp, cache.as_ref())
-        && stamp == *kept
-    {
-        return targets.clone();
-    }
-    let targets: Vec<SendTarget> = rf_win::sendto::targets()
-        .into_iter()
-        .map(|t| {
-            let icon = rf_win::thumbs::get_image(&t.path, 32, rf_win::thumbs::Kind::Icon).ok();
-            (t, icon)
-        })
-        .collect();
-    *cache = stamp.map(|s| (s, targets.clone()));
-    targets
-}
-
-/// The menu has "Send to" for these items: the setting is on and they are files of one folder on disk (not members of an archive, not
-/// on an FTP server: a drop needs the shell's own items of real files).
-fn send_to_fits(items: &[PathBuf], cx: &App) -> bool {
-    let Some(parent) = items.first().and_then(|p| p.parent()) else { return false };
-    cx.global::<crate::settings::Settings>().menu.send_to
-        && !rf_win::ftp::is_ftp(parent)
-        && items.iter().all(|p| p.parent() == Some(parent) && !(crate::archive_view::split(p).is_some() && !p.exists()))
-}
-
-/// The "Send to" submenu: the SendTo folder's entries, then the removable and network drives, as Explorer's menu has them. A click
-/// drops the items on the entry (a copy or a link, never a move), on the shell's worker thread.
-fn send_to_items(targets: Vec<SendTarget>, drives: Vec<(PathBuf, String, L)>, items: Vec<PathBuf>) -> Pending {
-    let send = |target: PathBuf, items: Vec<PathBuf>| {
-        move |_: &mut Window, _: &mut App| {
-            let (target, items) = (target.clone(), items.clone());
-            rf_win::sta::run(move |owner| {
-                if let Err(e) = rf_win::sendto::send(owner, &target, &items) {
-                    log::warn!("send to {}: {e:#}", target.display());
-                }
-            });
-        }
-    };
-    let mut out: Vec<Item> = targets
-        .into_iter()
-        .map(|(t, picture)| {
-            let picture = picture.as_ref().and_then(crate::image_cache::to_render_image).map(MenuIcon::Image).unwrap_or_else(|| icon(L::Send));
-            Item::action(t.name, picture, send(t.path, items.clone()))
-        })
-        .collect();
-    if !drives.is_empty() {
-        if !out.is_empty() {
-            out.push(Item::Separator);
-        }
-        out.extend(drives.into_iter().map(|(root, name, l)| Item::action(name, icon(l), send(root, items.clone()))));
-    }
-    if out.is_empty() {
-        out.push(Item::action(t!("Boş"), icon(L::Send), |_, _| {}).enabled(false));
-    }
-    Pending::Ready(Rc::new(out))
-}
-
 /// "Open with", with the user's own programs for the file's type first (in their order), then what Windows offers. Without a list
 /// for the type the submenu is Windows' alone. The programs are there also when the shell's part failed.
 fn with_own_programs(me: &Me, own: Vec<OwnProgram>, rest: Pending) -> Pending {
@@ -2160,41 +2071,7 @@ fn with_own_programs(me: &Me, own: Vec<OwnProgram>, rest: Pending) -> Pending {
 
 /// Turns the shell menu into our three lazy lists: "Show more options" (what is left after
 /// hiding our own commands), "Open with" and "New".
-/// Whether `it` is the shell's own "Send to" submenu: its entries are the SendTo folder's, `ours` (the menu's own "Send to" lists
-/// them already; issue 273: it was there twice). Told by the entries, as the submenu has no verb and its name is Windows' language.
-fn is_shells_send_to(it: &ShellItem, ours: &[String]) -> bool {
-    if ours.is_empty() || it.children.is_empty() || !it.verb.is_empty() {
-        return false;
-    }
-    let plain = |s: &str| s.replace('&', "").trim().to_lowercase();
-    let names: Vec<String> = ours.iter().map(|n| plain(n)).collect();
-    let hits = it.children.iter().filter(|c| !c.separator && names.contains(&plain(&c.label))).count();
-    hits >= 2.min(names.len()) && hits * 2 >= names.len().min(it.children.iter().filter(|c| !c.separator).count())
-}
-
-#[cfg(test)]
-mod send_to_tests {
-    use super::{ShellItem, is_shells_send_to};
-
-    fn item(label: &str, verb: &str, children: Vec<ShellItem>) -> ShellItem {
-        ShellItem { id: 0, label: label.into(), hint: None, mnemonic: None, verb: verb.into(), icon: None, enabled: true, separator: false, children, deferred: None }
-    }
-
-    #[test]
-    fn the_shells_send_to_is_told_by_its_entries_whatever_its_language() {
-        let ours = vec!["Mail recipient".to_string(), "Desktop (create shortcut)".to_string(), "Documents".to_string()];
-        let kids = |names: &[&str]| names.iter().map(|n| item(n, "", vec![])).collect::<Vec<_>>();
-        let send_to = item("Wy&ślij do", "", kids(&["&Mail recipient", "Desktop (create shortcut)", "Documents", "USB (E:)"]));
-        assert!(is_shells_send_to(&send_to, &ours));
-        let other = item("Bandizip", "", kids(&["Extract here", "Documents"]));
-        assert!(!is_shells_send_to(&other, &ours), "one name in common is not enough");
-        assert!(!is_shells_send_to(&send_to, &[]), "no menu of our own: the shell's stays");
-        let verb = item("Something", "openas", kids(&["Mail recipient", "Documents"]));
-        assert!(!is_shells_send_to(&verb, &ours));
-    }
-}
-
-fn split_shell_items(me: &Me, session: u64, shell: Vec<ShellItem>, background: bool, send_to_names: &[String], cache_target: Option<&(PathBuf, Vec<PathBuf>)>, cx: &mut App) -> (Pending, Pending, Pending, Pending) {
+fn split_shell_items(me: &Me, session: u64, shell: Vec<ShellItem>, background: bool, cache_target: Option<&String>, cx: &mut App) -> (Pending, Pending, Pending, Pending) {
     let is_hidden = |it: &ShellItem| !it.verb.is_empty() && HIDDEN_VERBS.contains(&it.verb.to_ascii_lowercase().as_str());
     let has_child_verb = |it: &ShellItem, verb: &str| it.children.iter().any(|c| c.verb.eq_ignore_ascii_case(verb));
 
@@ -2214,7 +2091,7 @@ fn split_shell_items(me: &Me, session: u64, shell: Vec<ShellItem>, background: b
             // a single "Open with…" entry: say what it does
             open_with = Some(vec![ShellItem { label: t!("Başka bir uygulama seç").into(), ..it.clone() }]);
         }
-        if is_hidden(&it) || is_shells_send_to(&it, send_to_names) {
+        if is_hidden(&it) {
             continue;
         }
         more_src.push(it);
@@ -2228,7 +2105,7 @@ fn split_shell_items(me: &Me, session: u64, shell: Vec<ShellItem>, background: b
     // COM session lives. The cache remembers only how the pinned rows looked (label, icon), so the
     // next menu can draw them before the shell answers; see `shell_exts::store_pinned_meta`.
     let (pinned_src, more_src) = crate::shell_exts::pinned_and_rest(more_src, &more_prefs);
-    if let Some(sig) = cache_target.and_then(|(dir, items)| crate::shell_exts::pinned_signature(dir, items, &more_prefs)) {
+    if let Some(sig) = cache_target.and_then(|kind| crate::shell_exts::pinned_signature(kind, &more_prefs)) {
         crate::shell_exts::store_pinned_meta(&pinned_src, sig);
     }
     let pinned = Pending::Ready(Rc::new(to_items(me, session, &tidy(pinned_src), cx)));

@@ -497,8 +497,6 @@ pub struct MenuPrefs {
     pub select: bool,
     pub shelf: bool,
     pub terminal: bool,
-    /// Explorer's "Send to" (the SendTo folder's entries and the drives) in the first menu. Issue 117.
-    pub send_to: bool,
     /// "Yazdır" in the first menu for files Windows can print (issue 1125: "a print shop"). Off by default: it is otherwise under
     /// "Show more options", and most people print from the program.
     pub print: bool,
@@ -569,7 +567,6 @@ impl Default for MenuPrefs {
             select: true,
             shelf: true,
             terminal: true,
-            send_to: true,
             print: false,
             shell_submenu: true,
             prefer_classic_commands: false,

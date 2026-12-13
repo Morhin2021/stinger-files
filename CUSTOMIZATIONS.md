@@ -880,3 +880,37 @@ preferences. Tests: `prompt::archive_tests`, `ctx_menu::limit_tests`,
 `archive_tools_keep_session_ids_order_and_user_choices`, `native_winrar_keeps_children_and_hidden_tools_stay_hidden`,
 `archive_tools_live_shell`, existing SF-019 cache and popup tests, Russian
 translation checks. See BENCHMARKS for diagnostics and coverage limits.
+
+### SF-025-C — the file menu holds still while shell extensions arrive
+
+Cause, measured with a temporary probe on 36–38 menu opens (debug build): the
+pinned-row preview (SF-019/SF-021) was keyed by the exact selection, so every
+new file was a cache miss. The menu opened with the placeholder row, and when
+the shell answered `swap_pinned` changed the row count, `root_gen` went up and
+`sync_popups` closed and reopened the popup window: one unpainted (grey) frame,
+a new geometry and a lost hover. 19–22 of those per run.
+
+`shell_exts.rs`: the preview is now kept per **kind** of item (the extension,
+or the folder's background) instead of per selection — up to 8 kinds, 512 KiB.
+Two .txt files get the same pinned extensions, so the second menu of a type
+opens at its final height, in any window. An empty answer is stored too: the
+kind is then known to have no pinned row, and `fluent_menu::apply_preview`
+takes the placeholder row out before the window is made. Only labels and icon
+pixels are kept, never a command or an `id` (unchanged SF-019 rule); a wrong
+preview can only be a row that the fresh answer replaces.
+
+`fluent_menu.rs`: a level whose rows changed height keeps its window and is
+resized in place; it is rebuilt only when its place on the screen moves (a menu
+flipped up near the bottom edge). No second cache and no extra shell query:
+the query is still made once per menu, on the shell's worker.
+
+`ctx_menu.rs`, `settings.rs`, `settings_view.rs`, `folder_view.rs`: our own
+"Send to" row, its Settings switch and the code behind it (SendTo folder
+cache, drive list, shell dedup) are gone. Windows' own "Send to" stays in
+"Show more options", so the system feature is untouched. Pinned WinRAR, Text
+Utils Pack and Sublime Text rows are unchanged.
+
+Tests: `shell_exts::preview_is_bounded_and_never_carries_a_shell_command`
+(kind key, empty answer, bound), `fluent_menu::a_known_preview_fills_the_placeholder_or_takes_it_away`,
+`fresh_pinned_rows_keep_the_popup_only_at_the_same_height`, `archive_tools_live_shell`.
+See BENCHMARKS for the probe numbers and what was not measured.

@@ -296,18 +296,18 @@ fn host(cx: &App) -> Option<HostState> {
 
 /// Opens `menu` at `pos` (window coordinates), replacing any open menu.
 pub fn show(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
-    show_ex(menu, pos, None, false, false, None, vec![], window, cx)
+    show_ex(menu, pos, None, false, false, None, None, window, cx)
 }
 
 /// Opens a file-list context menu with Explorer-style icons when its theme is enabled.
 pub fn show_context(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
     let explorer_context = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
-    show_ex(menu, pos, None, explorer_context, false, None, vec![], window, cx)
+    show_ex(menu, pos, None, explorer_context, false, None, None, window, cx)
 }
 
 /// [`show_context`] with the lazy submenu `hold` held back from the start (see [`MenuView::hold_back`]): taken out before the menu's
 /// window is made, so the window does not open with the row's height and then shrink (issue 368).
-pub fn show_file_context(menu: Menu, pos: Point<Pixels>, hold: Option<&'static str>, preview: Vec<Item>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
+pub fn show_file_context(menu: Menu, pos: Point<Pixels>, hold: Option<&'static str>, preview: Option<Vec<Item>>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
     let explorer_context = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
     show_ex(menu, pos, None, explorer_context, false, hold, preview, window, cx)
 }
@@ -315,12 +315,12 @@ pub fn show_file_context(menu: Menu, pos: Point<Pixels>, hold: Option<&'static s
 /// Opens a file-list context menu with the original app icons.
 pub fn show_context_original_icons(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
     let explorer_context = cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
-    show_ex(menu, pos, None, explorer_context, true, None, vec![], window, cx)
+    show_ex(menu, pos, None, explorer_context, true, None, None, window, cx)
 }
 
 /// Desktop menus match the Dock's glass in Automatic mode, even when their own window has no glass.
 pub fn show_on_glass(menu: Menu, pos: Point<Pixels>, window: &mut Window, cx: &mut App) -> Entity<MenuView> {
-    show_ex(menu, pos, Some(crate::settings::glass_available()), false, false, None, vec![], window, cx)
+    show_ex(menu, pos, Some(crate::settings::glass_available()), false, false, None, None, window, cx)
 }
 
 fn show_ex(
@@ -330,7 +330,7 @@ fn show_ex(
     explorer_context: bool,
     original_icons: bool,
     hold: Option<&'static str>,
-    preview: Vec<Item>,
+    preview: Option<Vec<Item>>,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<MenuView> {
@@ -369,14 +369,10 @@ fn show_ex(
     if !cx.global::<crate::settings::Settings>().menu_side_buttons {
         view.update(cx, |m, _| m.root = Rc::new(expand_sides((*m.root).clone())));
     }
-    // Locate the placeholder only after holding rows and expanding side buttons.
-    if !preview.is_empty() {
-        view.update(cx, |m, _| {
-            if let Some(i) = m.root.iter().position(|it| matches!(it, Item::Sub { items: Sub::Pending { key: "pinned", .. }, .. })) {
-                m.pinned_block = Some(i..i + preview.len());
-                Rc::make_mut(&mut m.root).splice(i..=i, preview);
-            }
-        });
+    // Locate the placeholder only after holding rows and expanding side buttons. SF-025-C: `Some` is a kind whose
+    // pinned rows are known (an empty list: the kind has none, and the row goes before the window is made).
+    if let Some(preview) = preview {
+        view.update(cx, |m, _| apply_preview(&mut m.root, &mut m.pinned_block, preview));
     }
 
     // Acrylic popups (Windows 11); RF_INWINDOW_MENU=1 or a failure falls back to drawing the
@@ -649,8 +645,21 @@ fn sync_popups(view: &Entity<MenuView>, cx: &mut App) -> bool {
         crate::settings::ThemePref::Dark | crate::settings::ThemePref::Black => true,
         crate::settings::ThemePref::System => dark,
     };
-    let keep = have.iter().zip(&wanted).take_while(|(h, w)| h.1 == **w).count();
-    let mut wins: Vec<(AnyWindowHandle, LevelKey)> = have[..keep].to_vec();
+    // SF-025-C: a level whose rows changed height keeps its window: it is resized in place instead of being closed and
+    // made again, which showed one unpainted (grey) frame and took the focus with it. Only a level whose place on the
+    // screen moved (a menu flipped up near the bottom edge) is rebuilt, as its window cannot be moved once made.
+    let mut keep = 0;
+    while keep < have.len() && keep < wanted.len() {
+        let (old, new) = (have[keep].1.bounds, wanted[keep].bounds);
+        if have[keep].1.path != wanted[keep].path || old.origin != new.origin {
+            break;
+        }
+        if old.size != new.size && have[keep].0.update(cx, |_, window, _| window.resize(new.size)).is_err() {
+            break;
+        }
+        keep += 1;
+    }
+    let mut wins: Vec<(AnyWindowHandle, LevelKey)> = have[..keep].iter().zip(&wanted[..keep]).map(|(h, w)| (h.0, w.clone())).collect();
     // open the new ones first (so focus moves to a menu window, never to nothing), then drop
     // the stale ones
     for (lv, key) in wanted.iter().enumerate().skip(keep) {
@@ -948,6 +957,21 @@ fn swap_pinned(root: &mut Rc<Vec<Item>>, block: std::ops::Range<usize>, rows: &[
         open.clear();
         *hl = None;
     }
+}
+
+/// Puts a known preview where the pinned placeholder row is (SF-019, SF-025-C). Rows replace that row. None at all take
+/// the row and its line out and leave no block: a kind that has no pinned extension opens at its final height, and the
+/// shell's answer, if it disagrees, is placed before "Show more options" like any other late row.
+fn apply_preview(root: &mut Rc<Vec<Item>>, block: &mut Option<std::ops::Range<usize>>, preview: Vec<Item>) {
+    let Some(i) = root.iter().position(|it| matches!(it, Item::Sub { items: Sub::Pending { key: "pinned", .. }, .. })) else { return };
+    if preview.is_empty() {
+        *block = None;
+        Rc::make_mut(root).remove(i);
+        *root = Rc::new(without_stray_separators((**root).clone()));
+        return;
+    }
+    *block = Some(i..i + preview.len());
+    Rc::make_mut(root).splice(i..=i, preview);
 }
 
 fn level_height(items: &[Item], quick: bool, m: &Metrics) -> f32 {
@@ -1870,6 +1894,39 @@ fn mnemonic_match(items: &[Item], current_hl: Option<usize>, ch: char) -> Mnemon
 #[cfg(test)]
 mod tests {
     use super::{AfterClose, Capsule, Item, MenuIcon, MnemonicMatch, after_close, capsule_target, level_height, mnemonic_candidates, mnemonic_match, should_reactivate_menu_owner, without_stray_separators};
+
+    #[test]
+    fn a_known_preview_fills_the_placeholder_or_takes_it_away() {
+        let row = || Item::action("A", MenuIcon::None, |_, _| {});
+        let placeholder = || Item::Sub {
+            hint: None,
+            mnemonic: None,
+            label: "Shell extensions".into(),
+            icon: MenuIcon::None,
+            items: super::Sub::Pending { key: "pinned", fallback: None },
+            click: None,
+        };
+        // rows known: the row is replaced by them, and the line after it stays
+        let mut root = std::rc::Rc::new(vec![row(), placeholder(), Item::Separator, row()]);
+        let mut block = None;
+        super::apply_preview(&mut root, &mut block, vec![row(), row()]);
+        assert_eq!(root.len(), 5);
+        assert_eq!(block, Some(1..3));
+        assert!(matches!(root[3], Item::Separator));
+        // none known: the row goes (its line stays, it separates the rows above from "Show more options")
+        let mut root = std::rc::Rc::new(vec![row(), placeholder(), Item::Separator, row()]);
+        let mut block = None;
+        super::apply_preview(&mut root, &mut block, vec![]);
+        assert_eq!(root.len(), 3);
+        assert_eq!(block, None, "no block: the late answer is placed before \"Show more options\"");
+        assert!(matches!(root[1], Item::Separator), "one line, not two");
+        // a line that would sit next to another one is dropped
+        let mut root = std::rc::Rc::new(vec![row(), Item::Separator, placeholder(), Item::Separator, row()]);
+        let mut block = None;
+        super::apply_preview(&mut root, &mut block, vec![]);
+        assert_eq!(root.len(), 3);
+        assert!(matches!(root[1], Item::Separator));
+    }
 
     #[test]
     fn fresh_pinned_rows_keep_the_popup_only_at_the_same_height() {

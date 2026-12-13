@@ -27,25 +27,38 @@ pub struct PinnedMeta {
     pub icon: Option<ShellIcon>,
 }
 
-// One presentation only. Hash paths rather than retaining a potentially huge selection.
-static PINNED_META: Mutex<Option<(u64, Vec<PinnedMeta>)>> = Mutex::new(None);
+/// SF-025-C: what kind of thing a menu is for, as far as the pinned rows go: the folder's background, or an
+/// item by its extension. Two files of one type get the same pinned extensions, so the preview is keyed by
+/// this rather than by the exact selection: a menu of a type already seen opens at its final height.
+pub fn kind_of(background: bool, items: &[std::path::PathBuf]) -> String {
+    if background {
+        return "<background>".into();
+    }
+    match items {
+        [one] => one.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_else(|| "<none>".into()),
+        _ => "<several>".into(),
+    }
+}
 
-pub fn pinned_signature(dir: &std::path::Path, items: &[std::path::PathBuf], prefs: &[ShellExtPref]) -> Option<u64> {
+// SF-025-C: one preview per kind (the last few kinds only), so that a menu of a type already opened draws its
+// pinned rows at once, whichever file of that type it is for and whichever window opened it. Small: a label and
+// a 32px icon per row.
+const MAX_KINDS: usize = 8;
+const MAX_BYTES: usize = 512 * 1024;
+
+static PINNED_META: Mutex<Vec<(u64, Vec<PinnedMeta>, usize)>> = Mutex::new(Vec::new());
+
+/// The cache key of a kind under the current preferences. Cheap: a kind is a short string, and the preferences
+/// are small (they are bounded here anyway).
+pub fn pinned_signature(kind: &str, prefs: &[ShellExtPref]) -> Option<u64> {
     use std::hash::{Hash, Hasher};
-    // The menu opens on the UI thread. Prefer a cold menu to sampling a selection
-    // (two different selections may have identical prefixes) or hashing 356k paths.
-    if items.len() > 512 || prefs.len() > 1024 {
+    if prefs.len() > 1024 {
         return None;
     }
     let mut budget = 256 * 1024usize;
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    budget = budget.checked_sub(dir.as_os_str().len())?;
-    dir.as_os_str().hash(&mut h);
-    items.len().hash(&mut h);
-    for path in items {
-        budget = budget.checked_sub(path.as_os_str().len())?;
-        path.as_os_str().hash(&mut h);
-    }
+    budget = budget.checked_sub(kind.len())?;
+    kind.hash(&mut h);
     for p in prefs {
         budget = budget.checked_sub(p.key.len())?.checked_sub(p.label.len())?.checked_sub(p.group.len())?;
         (&p.key, &p.label, p.hidden, p.pinned, &p.group).hash(&mut h);
@@ -53,23 +66,32 @@ pub fn pinned_signature(dir: &std::path::Path, items: &[std::path::PathBuf], pre
     Some(h.finish())
 }
 
-// Only after pinned_and_rest: grouped verbs have no key of their own. Never cache
-// a partial layout. Bound retained label + BGRA bytes separately from row count.
+// Only after pinned_and_rest: grouped verbs have no key of their own. Never cache a partial layout. Bound
+// retained label + BGRA bytes separately from row count. An empty answer is kept: it says the kind is known to
+// have no pinned rows, which lets the menu open without a placeholder to replace.
 pub fn store_pinned_meta(items: &[ShellItem], sig: u64) {
-    let mut budget = 512 * 1024usize;
-    let meta = (!items.is_empty() && items.len() <= 32).then(|| {
+    let mut cache = PINNED_META.lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|(saved, _, _)| *saved != sig);
+    let mut budget = MAX_BYTES;
+    let meta = (items.len() <= 32).then(|| {
         items.iter().map(|it| {
             budget = budget.checked_sub(it.label.len())?.checked_sub(it.icon.as_ref().map_or(0, |i| i.bgra.len()))?;
             Some(PinnedMeta { label: it.label.clone(), icon: it.icon.clone() })
         }).collect::<Option<Vec<_>>>()
     }).flatten();
-    *PINNED_META.lock().unwrap_or_else(|e| e.into_inner()) = meta.map(|rows| (sig, rows));
+    let Some(rows) = meta else { return };
+    let used = MAX_BYTES - budget;
+    cache.push((sig, rows, used));
+    while cache.len() > MAX_KINDS || cache.iter().map(|e| e.2).sum::<usize>() > MAX_BYTES && cache.len() > 1 {
+        cache.remove(0);
+    }
 }
 
+/// The rows to draw for this kind before the shell answers: `Some` (possibly empty) when the kind is known,
+/// `None` when this menu must wait for the shell's first answer.
 pub fn pinned_meta(sig: u64) -> Option<Vec<PinnedMeta>> {
     let cache = PINNED_META.lock().unwrap_or_else(|e| e.into_inner());
-    let (saved, rows) = cache.as_ref()?;
-    (*saved == sig).then(|| rows.clone())
+    cache.iter().find(|(saved, _, _)| *saved == sig).map(|(_, rows, _)| rows.clone())
 }
 
 /// The key an extension keeps in the settings: its lowercase verb, or `label:<normalized label>`
@@ -527,7 +549,7 @@ mod tests {
                 for it in &rest {
                     assert!(super::tool(&it.label, &it.verb).is_none(), "still in More: {}", it.label);
                 }
-                let sig = super::pinned_signature(&root, std::slice::from_ref(&path), &p).unwrap();
+                let sig = super::pinned_signature(&super::kind_of(false, std::slice::from_ref(&path)), &p).unwrap();
                 super::store_pinned_meta(&pins, sig);
                 let preview: Vec<_> = super::pinned_meta(sig).unwrap_or_default().into_iter().map(|row| row.label).collect();
                 assert_eq!(preview, names);
@@ -542,16 +564,19 @@ mod tests {
 
     #[test]
     fn preview_is_bounded_and_never_carries_a_shell_command() {
-        use super::{PinnedMeta, pinned_meta, pinned_signature, store_pinned_meta};
+        use super::{PinnedMeta, kind_of, pinned_meta, pinned_signature, store_pinned_meta};
         let mut p = prefs(&[("a", false, true, "")]);
         let dir = std::path::Path::new(r"C:\資料");
-        let paths = [dir.join("a.txt")];
-        let sig = pinned_signature(dir, &paths, &p).unwrap();
-        assert_ne!(Some(sig), pinned_signature(dir, &[], &p));
-        assert_ne!(Some(sig), pinned_signature(dir, &[dir.join("b.txt")], &p));
-        assert!(pinned_signature(dir, &vec![dir.join("a.txt"); 513], &p).is_none());
+        // SF-025-C: keyed by the kind of item, not by the file: another .txt opens at the same height.
+        let txt = kind_of(false, &[dir.join("a.txt")]);
+        let sig = pinned_signature(&txt, &p).unwrap();
+        assert_eq!(Some(sig), pinned_signature(&kind_of(false, &[dir.join("b.txt")]), &p));
+        assert_ne!(Some(sig), pinned_signature(&kind_of(false, &[dir.join("a.zip")]), &p));
+        assert_ne!(Some(sig), pinned_signature(&kind_of(true, &[]), &p));
+        assert_ne!(Some(sig), pinned_signature(&kind_of(false, &[dir.join("a"), dir.join("b.txt")]), &p));
         p[0].group = "Tools".into();
-        assert_ne!(Some(sig), pinned_signature(dir, &paths, &p));
+        assert_ne!(Some(sig), pinned_signature(&txt, &p));
+        p[0].group.clear();
         let mut row = item("A", "a");
         row.id = 42;
         row.deferred = Some(3);
@@ -567,8 +592,18 @@ mod tests {
         assert!(pinned_meta(sig).is_none());
         store_pinned_meta(&[item("B", "b")], sig);
         assert_eq!(pinned_meta(sig).unwrap()[0].label, "B");
+        // an empty answer is knowledge too: the kind has no pinned row, so the menu needs no placeholder
         store_pinned_meta(&[], sig);
-        assert!(pinned_meta(sig).is_none());
+        assert!(pinned_meta(sig).is_some_and(|rows| rows.is_empty()));
+        // a second kind keeps the first; past the bound the oldest goes
+        let other = pinned_signature(&kind_of(false, &[dir.join("a.zip")]), &p).unwrap();
+        store_pinned_meta(&[item("Z", "z")], other);
+        assert_eq!(pinned_meta(other).unwrap()[0].label, "Z");
+        assert!(pinned_meta(sig).is_some());
+        for n in 0..super::MAX_KINDS {
+            store_pinned_meta(&[item("N", "n")], pinned_signature(&format!(".sf025c{n}"), &p).unwrap());
+        }
+        assert!(pinned_meta(other).is_none(), "the oldest kinds make room for the new ones");
     }
 
     #[test]

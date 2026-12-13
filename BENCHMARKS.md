@@ -558,3 +558,46 @@ folder, preview labels matched and stable. No commands invoked. No live
 two-window flicker measurement. `03`/`04` RU and catalog passed. Full locale
 audit: 3215 problems in 47 locales before, 4401 in 46 after; RU complete,
 26 new source IDs untranslated in each of 46 other locales.
+
+### SF-025-C — context menu under a delayed shell answer
+
+Windows 11, system scale 150%. Temporary probe (removed before the clean
+builds, no mouse or keyboard automation): it selected a file in a synthetic
+folder, opened the menu, closed it and moved on every 450 ms — 36–38 opens per
+run over TXT, ZIP, EXE, a folder, the background and a two-item selection.
+Debug build, so absolute times are not the release's.
+
+`%TEMP%\opencode\sf025c-215315`, `before`/`before2` = b0e18cf1, `after` = this
+change, same probe:
+
+| | opens | popup recreated mid-menu | in-place resizes | open p50 | p95 |
+|---|---:|---:|---:|---:|---:|
+| before (b0e18cf1) | 38 | 22 | 0 | 243 ms | 255 ms |
+| before, second run | 36 | 19 | 0 | 167 ms | 186 ms |
+| after (SF-025-C) | 35 | **0** | 2 | 170 ms | 180 ms |
+| after, final tree | 36 | **0** | 2 | — | — |
+
+"Open" is the synchronous part of `show_context_menu` (our rows, the cached
+preview, the popup window), measured in the probe; it did not change. What
+changed is that no level window is closed and reopened while a menu is open:
+the two resizes are the first menu of two kinds in that run (345→377 px and
+313→377 px), i.e. a cold kind still grows once, in place. Every later menu of
+a kind opened at its final height (33 of the 35). No grey frame, focus
+and hover kept; a menu flipped up near the bottom edge is still rebuilt, as a
+made window cannot be moved.
+
+Locked regression, `%TEMP%\opencode\sf025c-test-222611\full.log` exit 101:
+rf-app 1349/0/18, rf-archive 99/0/3, rf-core 481/0/0, rf-win 2491/3/41 — the
+same three pre-existing failures (default_fm, dock/island at 150%, look/pdf
+1.4×). `archive_tools_live_shell --ignored` exit 0: TXT and ZIP give WinRAR,
+Text Utils Pack, Open with Sublime Text three times each, a folder gives
+WinRAR. Not measured: two windows in one process (no automation for Ctrl+N),
+pixel comparison, a real mouse, and the release binary's menu (release build
+smoke only started and closed it).
+
+Final tree, locked regression `%TEMP%\opencode\sf025c-final-224831\full.log`
+exit 101: rf-app 1349/0/18, rf-archive 99/0/3, rf-core 481/0/0, rf-win
+2491/3/41, the same three failures. Release build
+`%TEMP%\opencode\sf025c-rel-225159\rustyfiles.exe`, SHA-256
+`D16F52A681EC70CCB96A0E0DC2C6B04B9EF15033F9C41E7374808F536A147EAD`:
+isolated main window responded and exited 0, log without ERROR or panic.
