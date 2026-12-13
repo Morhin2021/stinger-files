@@ -601,3 +601,22 @@ exit 101: rf-app 1349/0/18, rf-archive 99/0/3, rf-core 481/0/0, rf-win
 `%TEMP%\opencode\sf025c-rel-225159\rustyfiles.exe`, SHA-256
 `D16F52A681EC70CCB96A0E0DC2C6B04B9EF15033F9C41E7374808F536A147EAD`:
 isolated main window responded and exited 0, log without ERROR or panic.
+
+### SF-025-D — menu material default, 2026-12-13
+
+No performance change. The visual difference was the material, not the
+renderer: `liquid::metrics` gives 34 px rows, 8/6 px padding, a 29 px hover
+capsule and a 10 px separator inset in the liquid look, and 32 px rows, 4/4 px
+padding with the plain hover fill in the classic one. A fresh profile now
+defaults to `MicaAlt` (classic); the owner's installed profile already had
+`micaalt`, while the isolated SF-025-C build had `automatic`. Verified by the
+settings tests and `cargo check --locked -p rf-app --all-targets`; not verified
+by a pixel screenshot (the SF-025-C probe did not create menu windows while a
+second instance was running). Full locked regression
+`%TEMP%\opencode\sf025d-final-232337\full.log` exit 101: rf-app 1349/0/18,
+rf-archive 99/0/3, rf-core 481/0/0, rf-win 2491/3/41 — the same three
+pre-existing failures (`default_fm`, `dock/island` at 150%, `look/pdf` 1.4x).
+Release build `%TEMP%\opencode\sf025d-rel-232529\rustyfiles.exe`, SHA-256
+`128078BAFF9F4EB27CE36CA7BF59EDE4DF993CA859AB73CA789F9533145CAA80`: a fresh
+profile wrote `menu_material = "micaalt"`; the isolated main window responded
+and exited 0, log without ERROR or panic.

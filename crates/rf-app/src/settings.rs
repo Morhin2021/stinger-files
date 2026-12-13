@@ -239,14 +239,18 @@ pub enum BackdropPref {
 }
 
 /// The material for the app's popup menus. Colors come from the theme.
+///
+/// SF-025-D: a fresh profile opens the classic menu (Mica Alt, the look of Rusty Files before the fork) instead of
+/// Automatic, which turns the menu into HyperGlass whenever the window behind it has glass: that look has its own
+/// padding, row height and hover capsule. Automatic is still a choice in Settings, and a saved choice is kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum MenuMaterial {
-    #[default]
     #[serde(alias = "auto")]
     Automatic,
     Mica,
     Solid,
+    #[default]
     MicaAlt,
     Acrylic,
     Glass,
@@ -284,6 +288,9 @@ impl MenuMaterial {
             Self::Automatic => (false, Blurred),
             Self::Mica if materials => (false, MicaBackdrop),
             Self::MicaAlt if materials => (false, MicaAltBackdrop),
+            // SF-025-D: the default material keeps the legacy Acrylic popup on systems without Mica (Windows 10)
+            // instead of turning the menu opaque, so the classic look survives there too.
+            Self::MicaAlt => (false, Blurred),
             Self::Acrylic if materials => (false, Blurred),
             Self::Glass if glass => (true, Transparent),
             _ => (false, Opaque),
@@ -2517,9 +2524,9 @@ mod lenient_tests {
     use super::{DEFAULT_EXPLORER_SIDEBAR_WIDTH, DEFAULT_SIDEBAR_WIDTH, Settings};
 
     #[test]
-    fn popup_material_defaults_to_automatic_and_parses_saved_choices() {
+    fn popup_material_defaults_to_mica_alt_and_parses_saved_choices() {
         use super::MenuMaterial;
-        assert_eq!(Settings::parse_lenient("").unwrap().menu_material, MenuMaterial::Automatic);
+        assert_eq!(Settings::parse_lenient("").unwrap().menu_material, MenuMaterial::MicaAlt);
         for (stored, expected) in [
             ("auto", MenuMaterial::Automatic),
             ("automatic", MenuMaterial::Automatic),
@@ -2535,8 +2542,8 @@ mod lenient_tests {
 
     #[test]
     fn popup_material_automatic_preserves_host_and_explorer_appearance() {
-        use super::MenuMaterial::{Automatic, Glass, Mica, Solid};
-        use super::WindowBackgroundAppearance::{Blurred, MicaBackdrop, Opaque, Transparent};
+        use super::MenuMaterial::{Automatic, Glass, Mica, MicaAlt, Solid};
+        use super::WindowBackgroundAppearance::{Blurred, MicaAltBackdrop, MicaBackdrop, Opaque, Transparent};
 
         assert_eq!(Automatic.resolve(false, false, true, true), (false, Blurred));
         assert_eq!(Automatic.resolve(true, false, true, true), (true, Transparent));
@@ -2545,6 +2552,8 @@ mod lenient_tests {
         assert_eq!(Automatic.resolve(false, false, false, true), (false, Blurred));
         assert_eq!(Mica.resolve(true, true, true, true), (false, MicaBackdrop));
         assert_eq!(Mica.resolve(true, true, false, true), (false, Opaque));
+        assert_eq!(MicaAlt.resolve(true, false, true, true), (false, MicaAltBackdrop));
+        assert_eq!(MicaAlt.resolve(true, false, false, true), (false, Blurred), "the default keeps Acrylic on Windows 10");
         assert_eq!(Solid.resolve(true, false, true, true), (false, Opaque));
         assert_eq!(Glass.resolve(false, true, true, true), (true, Transparent));
         assert_eq!(Glass.resolve(false, true, false, true), (true, Transparent));

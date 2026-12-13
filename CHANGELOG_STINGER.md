@@ -293,3 +293,7 @@ on top.
   menu that grows resizes in place instead of flashing an empty frame.
 - SF-025-C: removed our own "Send to" row and its Settings switch. Windows'
   own "Send to" stays under "Show more options".
+- SF-025-D: a fresh profile uses Mica Alt for popups again, the classic menu
+  look (padding, row height, hover, submenu) instead of HyperGlass. A saved
+  Menu material choice is kept; on Windows 10 the default falls back to
+  Acrylic instead of an opaque popup.

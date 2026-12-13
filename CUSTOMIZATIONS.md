@@ -914,3 +914,25 @@ Tests: `shell_exts::preview_is_bounded_and_never_carries_a_shell_command`
 (kind key, empty answer, bound), `fluent_menu::a_known_preview_fills_the_placeholder_or_takes_it_away`,
 `fresh_pinned_rows_keep_the_popup_only_at_the_same_height`, `archive_tools_live_shell`.
 See BENCHMARKS for the probe numbers and what was not measured.
+
+### SF-025-D — the classic menu look is the default again
+
+Cause: the SF-025-C acceptance build was run with a fresh profile, whose
+`menu_material` was `automatic`. On a window with HyperGlass that resolves to
+the liquid look: 34 px rows, 8/6 px padding, a rounded hover capsule and its own
+backdrop. The installed profile (and the original Rusty Files look the owner
+preferred) uses `micaalt`: 32 px rows, 4/4 px padding, the plain hover fill and
+the Mica Alt backdrop. The renderer itself was unchanged from upstream v1.1.3;
+only the material differed.
+
+`settings.rs`: `MenuMaterial`'s default is `MicaAlt`, so a new profile opens the
+classic menu. A saved choice, including `automatic`, is kept; Automatic remains
+in Settings. On systems without Mica (Windows 10) the default falls back to the
+legacy Acrylic (`Blurred`) instead of an opaque popup, so the classic look
+survives there too.
+
+Files: `crates/rf-app/src/settings.rs`. Tests:
+`settings::lenient_tests::popup_material_defaults_to_mica_alt_and_parses_saved_choices`,
+`popup_material_automatic_preserves_host_and_explorer_appearance` (Mica Alt and
+its Windows 10 fallback). No change to the renderer, the SF-025-C cache/resize
+path, the pinned rows, the archive dialog or the Send to removal.
