@@ -254,3 +254,12 @@ upstream and investigate real view snapshots. Do not query the user's bin.
 
 Adapted 50919ba1 and 94e266c5 from the fetched main after 1.2.1. Independent
 50-test run passed. Next review upstream transfer integrity and new audit spans.
+
+## SF-024-F — Nearby transfer integrity
+
+Checked offer totals, concurrent stream claims, resume bounds, lengths and
+hashes. Review follow-up: default absent offsets to zero and move destination
+probes to a blocking worker. Independent validation: 11 unit + 8 loopback
+passed, including resuming a partial file and retrying damaged content.
+No live device test. Next: SF-022 progress queue and view retention; the
+16.4 GB report remains unexplained. SF-023 semantic audit still incomplete.

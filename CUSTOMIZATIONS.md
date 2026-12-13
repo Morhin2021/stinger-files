@@ -656,6 +656,16 @@ offsets and excess palette TIFF strips. Keep SVG file references inaccessible
 and bound output pixels in both preview and package icons. Tests: PSD header,
 DIB palette, inline vs local SVG, extreme canvas, existing decoder/cache suites.
 
+### SF-024-F — verify incoming Nearby streams before publication
+
+`crates/rf-nearby/src/{transfer,proto}.rs`: previously a duplicate stream
+could write the same partial file twice and absent hashes could compare equal.
+Check totals, claim each file once before opening it, enforce resume and length
+bounds and require the complete hash list. Share offer metadata, stop progress
+on early returns and probe resume paths off runtime workers. Missing offsets
+mean restart at zero. Tests: concurrent claims, overflow, JSON headers, link
+paths and local loopback including damaged partial recovery (BENCHMARKS).
+
 ## SF-023 — upstream audit checkpoint
 
 `scripts/sf023_index.py` generates the file/hunk inventory without changing refs.

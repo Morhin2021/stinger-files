@@ -66,3 +66,8 @@ cross-file conflicts, already implemented work, security and performance review.
   axes for both thumbnail and package commands. No new dependency. External
   images in SVG no longer appear; embedded data remains supported. Not proof
   that any of these decoders caused the reported mass deletion memory growth.
+* **SF-024-F / data integrity / adapted**: Nearby portions of `f0f1ed9a`,
+  `a42cee4b`, `6a7c9cc2`. Share per-file bounds, check totals and hashes,
+  fold link paths once per offer and reject link parents. Claim each index
+  before writing rather than only checking after the tasks finish. No named
+  pipe or PEB changes in this stage. Unix filesystem checks not run on Windows.

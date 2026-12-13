@@ -68,6 +68,7 @@ pub struct Answer {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileHeader {
     pub index: u32,
+    #[serde(default)]
     pub offset: u64,
 }
 
@@ -155,6 +156,14 @@ pub fn local_name(part: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_header_without_resume_starts_at_zero() {
+        let header: FileHeader = serde_json::from_str(r#"{"index":3}"#).unwrap();
+        assert_eq!(header, FileHeader { index: 3, offset: 0 });
+        assert!(serde_json::from_str::<FileHeader>(r#"{"index":3,"offset":-1}"#).is_err());
+        assert!(serde_json::from_str::<FileHeader>(r#"{"offset":0}"#).is_err());
+    }
 
     #[test]
     fn paths_that_could_leave_the_folder_are_refused() {

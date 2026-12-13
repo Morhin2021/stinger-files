@@ -350,3 +350,13 @@ rf-app/rf-win/rf-core. No full rf-win rerun: some tests query the real bin.
 `%TEMP%\opencode\sf024e-verify-20261213-130446\test.log`. Initial invocation
 with misplaced filters failed at argument parsing; separate suites succeeded.
 `parse_icon` matched zero and is not counted. No GUI or speed claim.
+
+## SF-024-F — Nearby integrity
+
+Initial compile failed (moved `resume`); corrected ownership and counted actual
+received bytes for speed estimates. Final independent `cargo test --offline
+--locked --no-fail-fast -p rf-nearby --lib --test loopback -- --test-threads=1`:
+11 unit and 8 loopback passed, 0 failed or ignored, exit 0. Loopback 16.09 s,
+discovery disabled, temporary state and inbox. Log:
+`%TEMP%\opencode\sf-024f-verify-20261213-132106\cargo-test.log`.
+No physical devices, cancellation, mixed-version peers or GUI tested.

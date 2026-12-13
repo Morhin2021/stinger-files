@@ -257,3 +257,5 @@ on top.
   completed path pairs when recording undo.
 - SF-024-E: bounded preview allocations for PSD, EPS, DIB and SVG and stopped
   SVG thumbnails from loading files named inside the drawing.
+- SF-024-F: Nearby rejects duplicate streams, incorrect lengths, invalid
+  resume offsets and incomplete hashes before publishing received files.

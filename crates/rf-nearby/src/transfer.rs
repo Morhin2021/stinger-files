@@ -116,8 +116,8 @@ async fn send_inner(inner: &Arc<Inner>, tid: u64, addrs: &[SocketAddr], peer_id:
     if !answer.accept {
         bail!("{}", answer.reason.unwrap_or_else(|| "the device declined".into()));
     }
-    let total: u64 = items.iter().map(|i| i.size).sum();
-    let resumed = answer.resume.iter().sum::<u64>().min(total);
+    let total = offered_total(&items).context("transfer size overflow")?;
+    let resumed = items.iter().zip(&answer.resume).map(|(i, &n)| i.size.min(n)).sum();
     let done = Arc::new(AtomicU64::new(resumed));
     let ticker = progress_ticker(inner.clone(), tid, done.clone(), total);
     let started = std::time::Instant::now();
@@ -141,7 +141,7 @@ async fn send_inner(inner: &Arc<Inner>, tid: u64, addrs: &[SocketAddr], peer_id:
             hashes[i] = h;
         }
     }
-    ticker.store(true, Ordering::Relaxed);
+    drop(ticker);
     proto::write_frame(&mut ctl_send, &Done { hashes }).await?;
     // (the other side checks every file before it answers: give it time for a big transfer)
     let outcome: Outcome = tokio::time::timeout(Duration::from_secs(600), proto::read_frame(&mut ctl_recv)).await.map_err(|_| anyhow!("the device did not confirm"))??;
@@ -155,7 +155,6 @@ async fn send_inner(inner: &Arc<Inner>, tid: u64, addrs: &[SocketAddr], peer_id:
     if outcome.ok { Ok(()) } else { Err(anyhow!("{}", outcome.error.unwrap_or_else(|| "the device could not keep the files".into()))) }
 }
 
-/// Sends one file from `offset` on a stream of its own; returns its BLAKE3 (of the whole file).
 /// Sends one file from `offset` on a stream of its own; returns its BLAKE3 (of the whole file). The file is read and hashed on a thread
 /// of its own in big blocks, a few ahead of the network: reading it through the runtime a megabyte at a time cost a fifth of the speed.
 async fn send_file(conn: &quinn::Connection, index: u32, path: &Path, offset: u64, done: &AtomicU64) -> anyhow::Result<String> {
@@ -216,8 +215,16 @@ fn read_full(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize>
     Ok(n)
 }
 
-/// Reports `done / total` to the listener at most ten times a second while the transfer runs; stops once the flag it returns is set.
-fn progress_ticker(inner: Arc<Inner>, tid: u64, done: Arc<AtomicU64>, total: u64) -> Arc<AtomicBool> {
+// Failed and cancelled transfers also have to release the listener.
+struct Ticker(Arc<AtomicBool>);
+
+impl Drop for Ticker {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+fn progress_ticker(inner: Arc<Inner>, tid: u64, done: Arc<AtomicU64>, total: u64) -> Ticker {
     let stop = Arc::new(AtomicBool::new(false));
     let s = stop.clone();
     tokio::spawn(async move {
@@ -231,7 +238,7 @@ fn progress_ticker(inner: Arc<Inner>, tid: u64, done: Arc<AtomicU64>, total: u64
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     });
-    stop
+    Ticker(stop)
 }
 
 fn result_of(inner: &Inner, tid: u64, r: anyhow::Result<Vec<String>>) -> TransferResult {
@@ -287,6 +294,26 @@ impl std::fmt::Display for Declined {
 }
 impl std::error::Error for Declined {}
 
+fn offered_total(items: &[Item]) -> Option<u64> {
+    items.iter().try_fold(0u64, |sum, item| sum.checked_add(item.size))
+}
+
+// One immutable offer shared by all streams. Claim an index before opening its
+// staging file: detecting a duplicate after both writers finish is too late.
+struct Incoming {
+    size: u64,
+    resume: u64,
+    claimed: AtomicBool,
+}
+
+impl Incoming {
+    fn claim(&self, offset: u64) -> anyhow::Result<()> {
+        anyhow::ensure!(offset <= self.resume && offset <= self.size, "invalid resume offset");
+        anyhow::ensure!(!self.claimed.swap(true, Ordering::Relaxed), "duplicate file stream");
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn receive(
     inner: &Arc<Inner>,
@@ -303,6 +330,10 @@ async fn receive(
         proto::write_frame(ctl_send, &decline("a file name is not allowed")).await?;
         return Err(Declined.into());
     }
+    let Some(total) = offered_total(&items) else {
+        proto::write_frame(ctl_send, &decline("the sizes do not add up")).await?;
+        return Err(Declined.into());
+    };
     let trusted = inner.trusts(fp);
     if inner.visibility() == Visibility::Trusted && !trusted {
         proto::write_frame(ctl_send, &decline("the device only takes files from its trusted devices")).await?;
@@ -326,7 +357,7 @@ async fn receive(
             trusted,
             names,
             file_count: items.iter().filter(|i| i.is_file()).count() as u64,
-            total_bytes: items.iter().map(|i| i.size).sum(),
+            total_bytes: total,
         };
         inner.listener.receiving(offer);
         Some(PathBuf::from(&inner.cfg.inbox))
@@ -340,7 +371,7 @@ async fn receive(
             trusted,
             names,
             file_count: items.iter().filter(|i| i.is_file()).count() as u64,
-            total_bytes: items.iter().map(|i| i.size).sum(),
+            total_bytes: total,
         };
         if !inner.begin_asking(&hello.id) {
             proto::write_frame(ctl_send, &decline("the device is busy with other offers")).await?;
@@ -356,32 +387,40 @@ async fn receive(
         return Err(Declined.into());
     };
     tokio::fs::create_dir_all(&dest).await.with_context(|| format!("cannot make {}", dest.display()))?;
-    let targets = targets(&dest, &items);
-    // everything is written at its staging path and takes its real name only once the whole transfer checks out
-    let stages: Vec<PathBuf> = targets.iter().map(|t| staging(&dest, t)).collect();
-    let resume: Vec<u64> = items
-        .iter()
-        .zip(&stages)
-        .map(|(i, s)| if !i.is_file() { 0 } else { std::fs::metadata(s).map(|m| m.len()).ok().filter(|&l| l <= i.size).unwrap_or(0) })
-        .collect();
-    proto::write_frame(ctl_send, &Answer { accept: true, reason: None, resume: resume.clone() }).await?;
+    // Both name selection and resume probes can wait on a remote destination.
+    let (items, dest, targets, stages, resume) = tokio::task::spawn_blocking(move || {
+        let targets = targets(&dest, &items);
+        let stages: Vec<PathBuf> = targets.iter().map(|t| staging(&dest, t)).collect();
+        let resume: Vec<u64> = items
+            .iter()
+            .zip(&stages)
+            .map(|(i, s)| if !i.is_file() { 0 } else { std::fs::metadata(s).map(|m| m.len()).ok().filter(|&l| l <= i.size).unwrap_or(0) })
+            .collect();
+        (items, dest, targets, stages, resume)
+    }).await?;
+    let answer = Answer { accept: true, reason: None, resume };
+    proto::write_frame(ctl_send, &answer).await?;
     let started = std::time::Instant::now();
 
-    let total: u64 = items.iter().map(|i| i.size).sum();
-    let done = Arc::new(AtomicU64::new(resume.iter().sum()));
+    let resumed = answer.resume.iter().sum();
+    let done = Arc::new(AtomicU64::new(resumed));
     let ticker = progress_ticker(inner.clone(), tid, done.clone(), total);
     let files = items.iter().filter(|i| i.is_file()).count();
     let stages = Arc::new(stages);
+    let incoming: Arc<Vec<_>> = Arc::new(items.iter().zip(answer.resume).map(|(item, resume)| {
+        item.is_file().then(|| Incoming { size: item.size, resume, claimed: AtomicBool::new(false) })
+    }).collect());
     let mut tasks = Vec::new();
     for _ in 0..files {
         let mut stream = conn.accept_uni().await?;
-        let (stages, done) = (stages.clone(), done.clone());
-        let sizes: Vec<u64> = items.iter().map(|i| i.size).collect();
+        let (stages, done, incoming) = (stages.clone(), done.clone(), incoming.clone());
         tasks.push(tokio::spawn(async move {
             let header: FileHeader = proto::read_frame(&mut stream).await?;
             let index = header.index as usize;
             let stage = stages.get(index).ok_or_else(|| anyhow!("no item {index}"))?;
-            anyhow::ensure!(header.offset <= sizes[index], "offset past the end");
+            let file = incoming[index].as_ref().context("unexpected stream for a non-file")?;
+            file.claim(header.offset)?;
+            done.fetch_sub(file.resume - header.offset, Ordering::Relaxed);
             if let Some(dir) = stage.parent() {
                 tokio::fs::create_dir_all(dir).await?;
             }
@@ -418,9 +457,9 @@ async fn receive(
             });
             let mut written = offset;
             while let Some(chunk) = stream.read_chunk(CHUNK, true).await? {
-                written += chunk.bytes.len() as u64;
-                anyhow::ensure!(written <= sizes[index], "more bytes than offered");
                 let n = chunk.bytes.len() as u64;
+                anyhow::ensure!(n <= file.size - written, "more bytes than offered");
+                written += n;
                 if tx.send(chunk.bytes.to_vec()).await.is_err() {
                     // (the writer stopped: its error is the one that counts)
                     break;
@@ -429,16 +468,20 @@ async fn receive(
             }
             drop(tx);
             let hash = writer.await??;
-            anyhow::Ok((index, hash))
+            anyhow::ensure!(written == file.size, "fewer bytes than offered");
+            anyhow::Ok((index, hash, written - offset))
         }));
     }
     let mut got_hashes = std::collections::HashMap::new();
+    let mut moved = 0u64;
     for t in tasks {
-        let (index, hash) = t.await??;
-        got_hashes.insert(index, hash);
+        let (index, hash, bytes) = t.await??;
+        anyhow::ensure!(got_hashes.insert(index, hash).is_none(), "duplicate file index {index}");
+        moved += bytes;
     }
-    ticker.store(true, Ordering::Relaxed);
+    drop(ticker);
     let Done { hashes } = proto::read_frame(ctl_recv).await?;
+    anyhow::ensure!(hashes.len() == items.len(), "hash count mismatch");
     // every file is checked; a damaged one is thrown away, so the next attempt sends it again instead of going on from its end
     let mut failure = None;
     for (index, item) in items.iter().enumerate() {
@@ -450,8 +493,11 @@ async fn receive(
         if !item.is_file() {
             continue;
         }
-        let want = hashes.get(index).cloned().unwrap_or_default();
-        let got = got_hashes.get(&index).cloned().unwrap_or_default();
+        let want = &hashes[index];
+        let Some(got) = got_hashes.get(&index) else {
+            failure = Some(format!("{} missing", item.path));
+            continue;
+        };
         if got != want {
             let _ = tokio::fs::remove_file(stage).await;
             failure = Some(format!("{} arrived damaged", item.path));
@@ -462,7 +508,7 @@ async fn receive(
     // links last: none exists while files are written, so no file can be written through one
     let mut tops: Vec<String> = Vec::new();
     if failure.is_none() {
-        let links: std::collections::HashSet<&str> = items.iter().filter(|i| i.link.is_some()).map(|i| i.path.as_str()).collect();
+        let links = items.iter().filter(|i| i.link.is_some()).map(|i| i.path.to_lowercase()).collect();
         for (index, item) in items.iter().enumerate() {
             if let Some(to) = &item.link {
                 make_link(&stages[index], to, &item.path, &links);
@@ -490,7 +536,6 @@ async fn receive(
     }
     let outcome = Outcome { ok: failure.is_none(), error: failure.clone() };
     proto::write_frame(ctl_send, &outcome).await?;
-    let moved = total.saturating_sub(resume.iter().sum());
     if failure.is_none() && moved >= SPEED_FROM_TRANSFER_MIN {
         inner.note_speed(&hello.id, rate(moved, started.elapsed().as_micros() as u64), EstimateSource::Transfer, rtt_ms(conn));
     }
@@ -570,13 +615,18 @@ fn keep_attributes(target: &Path, item: &Item) {
 
 /// Makes a received symbolic link, when its target stays inside the item it came with (a bundle's own links do); one that points
 /// elsewhere, or absolutely, is left out. On Windows links are left out (making one needs a privilege most users don't have).
-fn make_link(target: &Path, to: &str, rel: &str, links: &std::collections::HashSet<&str>) {
+fn make_link(target: &Path, to: &str, rel: &str, links: &std::collections::HashSet<String>) {
     if !link_stays_inside_of(rel, to, links) {
         log::warn!("nearby: the link {rel} -> {to} points outside what was sent; left out");
         return;
     }
     #[cfg(unix)]
     {
+        let folders = rel.split('/').count().saturating_sub(1);
+        if target.ancestors().skip(1).take(folders).any(|d| std::fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_symlink())) {
+            log::warn!("nearby: link parent is another link; left out");
+            return;
+        }
         if let Some(dir) = target.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -598,13 +648,17 @@ pub fn link_stays_inside(rel: &str, to: &str) -> bool {
 /// [`link_stays_inside`], with the paths of the transfer's other links (`links`): a target that goes THROUGH one of them is refused.
 /// The check is on the text, and a link on the way can lead anywhere, so `a/link/../..` was let through although it resolved outside
 /// (a private security report; macOS only, links are not made on Windows).
-pub fn link_stays_inside_of(rel: &str, to: &str, links: &std::collections::HashSet<&str>) -> bool {
+fn link_stays_inside_of(rel: &str, to: &str, links: &std::collections::HashSet<String>) -> bool {
     if to.is_empty() || to.starts_with('/') || to.contains([':', '\\']) {
         return false;
     }
     let mut at: Vec<&str> = rel.split('/').collect();
     at.pop();
     if at.is_empty() {
+        return false;
+    }
+    let is_link = |path: &str| links.contains(&path.to_lowercase());
+    if (1..=at.len()).any(|n| is_link(&at[..n].join("/"))) {
         return false;
     }
     let parts: Vec<&str> = to.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
@@ -619,7 +673,7 @@ pub fn link_stays_inside_of(rel: &str, to: &str, links: &std::collections::HashS
             p => {
                 at.push(p);
                 // (a link on the way, not the last part: what lies after it is not where the text says)
-                if i + 1 < parts.len() && links.contains(at.join("/").as_str()) {
+                if i + 1 < parts.len() && is_link(&at.join("/")) {
                     return false;
                 }
             }
@@ -903,6 +957,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn offer_sizes_and_stream_claims_are_checked_before_writing() {
+        let mut items = vec![Item { size: u64::MAX, ..Default::default() }, Item::default()];
+        assert_eq!(offered_total(&items), Some(u64::MAX));
+        items[1].size = 1;
+        assert_eq!(offered_total(&items), None);
+        let entry = Incoming { size: 12, resume: 5, claimed: AtomicBool::new(false) };
+        assert!(entry.claim(6).is_err());
+        std::thread::scope(|s| {
+            let a = s.spawn(|| entry.claim(5));
+            let b = s.spawn(|| entry.claim(0));
+            assert_ne!(a.join().unwrap().is_ok(), b.join().unwrap().is_ok());
+        });
+        assert!(entry.claim(0).is_err());
+    }
+
+    #[test]
     fn taken_names_get_a_number_and_folders_keep_their_inside() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), b"x").unwrap();
@@ -948,8 +1018,10 @@ mod tests {
         assert!(!link_stays_inside("App.app/x", "/etc/passwd"));
         assert!(!link_stays_inside("App.app/x", "C:/Windows"));
         // a private security report: through another link of the same transfer, then up
-        let links: std::collections::HashSet<&str> = ["App.app/a/l"].into_iter().collect();
+        let links = ["App.app/a/l".to_lowercase()].into_iter().collect();
         assert!(!link_stays_inside_of("App.app/x", "a/l/../../y", &links), "through the link a/l");
+        assert!(!link_stays_inside_of("App.app/x", "a/L/../../y", &links));
+        assert!(!link_stays_inside_of("App.app/A/L/x", "child", &links));
         assert!(link_stays_inside_of("App.app/x", "a/l", &links), "a link to the link itself is fine");
         assert!(link_stays_inside_of("App.app/x", "a/m/../y", &links), "another folder on the way is fine");
     }
