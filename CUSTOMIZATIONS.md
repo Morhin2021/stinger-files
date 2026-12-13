@@ -682,6 +682,14 @@ archive, FTP or shell prompts. `places.rs`: borrow the pin list instead of
 cloning it for every path. Tests: confirmed_delete_moves, pins_follow_tests
 and related progress/undo filters (BENCHMARKS).
 
+### SF-024-G — non-replacing direct restore
+
+`crates/rf-win/src/recycle.rs`: a preflight check followed by replacing
+rename could overwrite a new occupant. Use `fileops::rename_no_replace`,
+distinguish missing sources from other failures and preserve the bin record
+on conflict. `items_are_put_back_without_the_shell` uses isolated fake
+records without shell notifications. No change to shell conflict resolution.
+
 ## SF-023 — upstream audit checkpoint
 
 `scripts/sf023_index.py` generates the file/hunk inventory without changing refs.

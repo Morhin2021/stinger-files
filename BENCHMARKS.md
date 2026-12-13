@@ -385,3 +385,10 @@ Independent isolated run: 5 rf-app and 1 rf-win passed, no rf-core match.
 the original 10,000-path vector allocation once, then None. Pin tests exercise
 `pins_after`, not the live settings update. No GUI double-click, real deletion
 or memory measurement in this stage.
+
+## SF-024-G — isolated restore
+
+Independent run: 1 rf-app and 2 rf-win passed, no rf-core match.
+`%TEMP%\opencode\sf024g-run\test-run.log`. Checked occupied destination,
+preserved mock data and info, missing source, parent recreation, blocked
+parent and early cancellation. No live bin, notification or shell fallback.

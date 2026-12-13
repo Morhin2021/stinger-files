@@ -200,7 +200,7 @@ pub struct Restored {
     pub done: usize,
     /// No longer in the bin (emptied, restored, or deleted for good meanwhile).
     pub gone: usize,
-    /// Their old place is taken: left in the bin for the shell's restore, which asks what to do (original, item in the bin).
+    /// Name conflicts and other direct restore failures left for the shell (original, item in the bin).
     pub taken: Vec<(std::path::PathBuf, std::path::PathBuf)>,
 }
 
@@ -211,23 +211,38 @@ pub struct Restored {
 /// Issue 571: the undo of a delete ran the shell's verb, which never came back when the items were no longer in the bin (it waited on
 /// something nobody saw), and Cancel could not reach into it; the Status Center showed the restore running for ever.
 pub fn restore_moved(pairs: &[(std::path::PathBuf, std::path::PathBuf)], cancel: &dyn Fn() -> bool) -> Restored {
+    let out = restore_files(pairs, cancel);
+    if out.done > 0 {
+        // (the bin may be empty now: its icon and views are told, as after a fast recycle)
+        crate::fastrecycle::notify_bin();
+    }
+    out
+}
+
+fn restore_files(pairs: &[(std::path::PathBuf, std::path::PathBuf)], cancel: &dyn Fn() -> bool) -> Restored {
     let mut out = Restored::default();
     for (orig, bin) in pairs {
         if cancel() {
             break;
         }
-        if std::fs::symlink_metadata(bin).is_err() {
-            out.gone += 1;
+        if let Err(e) = std::fs::symlink_metadata(bin) {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                out.gone += 1;
+            } else {
+                log::warn!("restore metadata {}: {e}", bin.display());
+                out.taken.push((orig.clone(), bin.clone()));
+            }
             continue;
         }
-        if std::fs::symlink_metadata(orig).is_ok() {
+        if let Some(dir) = orig.parent()
+            && let Err(e) = std::fs::create_dir_all(dir)
+        {
+            log::warn!("restore parent {}: {e}", dir.display());
             out.taken.push((orig.clone(), bin.clone()));
             continue;
         }
-        if let Some(dir) = orig.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        match std::fs::rename(bin, orig) {
+        // Checking the name first cannot protect a file created just before the move.
+        match crate::fileops::rename_no_replace(bin, orig) {
             Ok(()) => {
                 out.done += 1;
                 if let Some(info) = info_record_of(bin) {
@@ -236,14 +251,12 @@ pub fn restore_moved(pairs: &[(std::path::PathBuf, std::path::PathBuf)], cancel:
             }
             // (another volume, a lock: the shell's restore may still manage it)
             Err(e) => {
-                log::warn!("restore {}: {e}", orig.display());
+                if e.kind() != std::io::ErrorKind::AlreadyExists {
+                    log::warn!("restore {}: {e}", orig.display());
+                }
                 out.taken.push((orig.clone(), bin.clone()));
             }
         }
-    }
-    if out.done > 0 {
-        // (the bin may be empty now: its icon and views are told, as after a fast recycle)
-        crate::fastrecycle::notify_bin();
     }
     out
 }
@@ -470,14 +483,16 @@ mod tests {
 
     #[test]
     fn items_are_put_back_without_the_shell_and_missing_ones_are_counted() {
-        let root = std::env::temp_dir().join(format!("rf-restore-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("rf-restore-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
         let bin = root.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         // one in the bin with its record, one gone, one whose old place is taken, one into a folder that is gone too
         std::fs::write(bin.join("$RA1.txt"), b"a").unwrap();
         std::fs::write(bin.join("$IA1.txt"), b"info").unwrap();
         std::fs::write(bin.join("$RC3.txt"), b"c").unwrap();
+        std::fs::write(bin.join("$IC3.txt"), b"info c").unwrap();
         std::fs::create_dir_all(root.join("here")).unwrap();
         std::fs::write(root.join("here").join("c.txt"), b"new c").unwrap();
         std::fs::write(bin.join("$RD4.txt"), b"d").unwrap();
@@ -487,18 +502,26 @@ mod tests {
             (root.join("here").join("c.txt"), bin.join("$RC3.txt")),
             (root.join("gone").join("d.txt"), bin.join("$RD4.txt")),
         ];
-        let r = restore_moved(&pairs, &|| false);
+        let r = restore_files(&pairs, &|| false);
         assert_eq!((r.done, r.gone), (2, 1));
         assert_eq!(r.taken, vec![(root.join("here").join("c.txt"), bin.join("$RC3.txt"))]);
         assert_eq!(std::fs::read(root.join("here").join("a.txt")).unwrap(), b"a");
         assert!(!bin.join("$IA1.txt").exists(), "the record goes with it");
         assert_eq!(std::fs::read(root.join("gone").join("d.txt")).unwrap(), b"d", "its folder is made again");
         assert_eq!(std::fs::read(root.join("here").join("c.txt")).unwrap(), b"new c", "a taken place is left alone");
+        assert_eq!(std::fs::read(bin.join("$RC3.txt")).unwrap(), b"c");
+        assert_eq!(std::fs::read(bin.join("$IC3.txt")).unwrap(), b"info c");
         // cancelled before the first item: nothing moves
         std::fs::write(bin.join("$RE5.txt"), b"e").unwrap();
-        let r = restore_moved(&[(root.join("here").join("e.txt"), bin.join("$RE5.txt"))], &|| true);
+        let r = restore_files(&[(root.join("here").join("e.txt"), bin.join("$RE5.txt"))], &|| true);
         assert_eq!(r, Restored::default());
-        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(std::fs::read(bin.join("$RE5.txt")).unwrap(), b"e");
+        let blocked = (root.join("here/c.txt/child"), bin.join("$RE5.txt"));
+        let r = restore_files(std::slice::from_ref(&blocked), &|| false);
+        assert_eq!(r, Restored { taken: vec![blocked], ..Restored::default() });
+        assert_eq!(std::fs::read(bin.join("$RE5.txt")).unwrap(), b"e");
+        assert_eq!(std::fs::read(root.join("here/c.txt")).unwrap(), b"new c");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -277,3 +277,9 @@ and retained operation history. No reproduction of 16.4 GB yet.
 Move the selection once and borrow unchanged pins. Independent review and six
 filtered tests passed. No real window test. Next quantify retained undo history
 and view snapshots without touching the user's bin or discarding undo records.
+
+## SF-024-G — prevent a direct restore overwriting a new occupant
+
+Switched to non-replacing rename. Three targeted tests passed independently.
+Next: SF-024-H, avoid stale recycle names after redo and keep unrelated redo
+entries. Direct no-clobber alone does not establish source identity.

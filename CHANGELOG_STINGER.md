@@ -263,3 +263,5 @@ on top.
   instead of queuing every file name. Conflict and retry questions stay in order.
 - SF-022-D: confirming a normal deletion now passes the original selection
   once and no longer copies the list of pinned folders for each selected path.
+- SF-024-G: direct restore no longer replaces a file created at the original
+  name during restoration. Access failures are not counted as missing files.
