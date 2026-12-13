@@ -231,3 +231,13 @@ network and IPC changes), sustained SF-022 profiling and SF-025 recursive planni
 Current split uses top-level selection count in status_center.rs, assigns
 remainder to last archive, and ignores the actual published name in compress_many.
 SD-002/003 not implemented; SD-004 provider design only. SF-029 not built.
+
+## 2026-12-13 SF-022-A — resumed at 151c9444
+
+Seven successful engine cases in BENCHMARKS. 700k flat peak commit 377.2 MiB,
+settled private 5.7 MiB. No proof of the reported 16.4 GB cause. Mock bin 100k
+shows a 28.3 MiB transient increase while copying results. Inspect duplicate
+selection/undo copies and progress backlog next. No real recycle tests allowed.
+Upstream fetched v1.2.1 b8cf0b581fc3df214bc77757a590cfe22c87eea3 and main
+4ce9b34cca0663e59a63786a9f06a951eee132a1. HyperDownload main a9b7bdf97d6aea809c76fab4ae881c01d6ba6b1d;
+latest release still 0.2.1. No merge or install.

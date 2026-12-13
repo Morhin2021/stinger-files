@@ -257,6 +257,10 @@ fn notify_gone(p: &Path, is_dir: bool) {
 }
 
 #[cfg(test)]
+#[path = "sf022_delete_probe.rs"]
+mod delete_probe;
+
+#[cfg(test)]
 mod tests {
     /// Reddit, 2026-11-30: after the icon update the bin's state in the registry (which the desktop icon and "Empty Recycle Bin"
     /// follow) is what Windows' own count says: full when it holds something, empty when not.

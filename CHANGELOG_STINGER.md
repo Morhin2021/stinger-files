@@ -251,3 +251,5 @@ on top.
 - SF-026: documented the side-by-side identity and profile migration plan.
 - SF-027: listed optional Windows features, dependencies and measurement needs.
 - SF-028: added a synthetic HDROP and SHA-256 transfer integrity check.
+- SF-022-A: measured deletion of up to 700000 synthetic files and isolated
+  recycle bookkeeping without using the Windows Recycle Bin.

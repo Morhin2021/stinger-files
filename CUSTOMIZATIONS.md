@@ -633,6 +633,13 @@ Tests: `preview_is_bounded_and_never_carries_a_shell_command` and
 See BENCHMARKS for 0 and 100000 TXT cases. No forced eviction or product tuning:
 the reported 16.4 GB was not reproduced.
 
+### SF-022-A — deletion probe
+
+`crates/rf-win/src/fastrecycle.rs`, `sf022_delete_probe.rs` and
+`scripts/sf022_delete.py`: opt-in sampled deletion and private mock recycle
+measurements, including nested and sparse cases. See BENCHMARKS. Never run
+all ignored tests: the pre-existing round_trip test uses the real Recycle Bin.
+
 ## SF-023 — upstream audit checkpoint
 
 `scripts/sf023_index.py` generates the file/hunk inventory without changing refs.

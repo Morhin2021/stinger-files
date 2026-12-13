@@ -297,3 +297,32 @@ live example (`memory.csv`, 260 samples). OS peak WS 341131264 bytes, peak
 commit 344080384 bytes, last sampled private 9494528 bytes. These are **not**
 the GPUI process. CIDA is skipped above 4096 by `clipboard.rs:69,102`.
 Retained synthetic fixtures and logs; no broad deletion.
+
+## SF-022 — deletion baseline, 2026-12-13
+
+`python -B scripts/sf022_delete.py COUNT MODE`, isolated debug rf-win test process,
+real nonrecursive watcher, Touched map, tracker and four delete workers. Manifest
+of relative paths and logical lengths, raw `metrics.csv` + stage timestamps under
+`%TEMP%\opencode\sf022-delete-<suffix>`. Each row is a separate process. CPU is
+cumulative seconds including setup. MiB, peak WS/commit from OS high-water marks;
+private at completed and ~2 s after releasing collections. No GPU instance reported
+(not measured as zero). GDI 0, USER peak 1. No forced working-set changes.
+
+|Suffix|Mode / files|Operation s|Peak WS / commit|Private completed / settled|CPU s|Peak handles / threads|Watch batches|
+|---|---|---:|---|---|---:|---|---:|
+|mjifk56z|flat 10000|0.614|21.0 / 9.3|7.3 / 4.3|1.88|233 / 11|1|
+|uedd65f4|sparse 10000|0.602|19.9 / 9.3|7.2 / 4.1|2.20|227 / 11|1|
+|b9buyvjd|flat 100000|9.461|63.8 / 55.8|40.4 / 4.5|24.58|227 / 11|8|
+|6s7u10p4|300 directories × 1000|12.684|79.3 / 76.7|4.6 / 4.6|49.94|228 / 11|1|
+|fcoxuw2a|flat 700000|69.778|359.0 / 377.2|268.8 / 5.7|184.80|229 / 8|53|
+|txydqt4n|mock bin 10000|3.357|24.8 / 14.4|11.4 / 4.8|3.89|227 / 7|5|
+|z45hby5a|mock bin 100000|33.184|110.9 / 104.4|76.1 / 3.8|41.78|227 / 7|45|
+
+Sparse = 100 GB decimal logical only (FSCTL_SET_SPARSE), not physical IO.
+`bin` uses internal recycle_one with a private mock directory; no real Recycle
+Bin query, shell notification, UI, COM fallback or shell restore. Generated
+records retained for inspection. 100k: selection 25.1 MiB, Touched 40.0,
+results 76.1, **cloning results 104.4**, retained undo alone 33.8, released 3.8.
+Counted 100000 named progress callbacks; no GUI queue modeled. Real undo/redo
+history, view reloads, icon lifetimes and allocator retention in a long-lived
+process are not covered. The reported 16.4 GB is not reproduced.
