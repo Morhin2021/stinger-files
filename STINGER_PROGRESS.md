@@ -310,3 +310,10 @@ folder and 100k-file windows exited normally. Max sampled private WS 31.5
 and 58.2 MiB respectively. Debug build at d2066c24 (hash in BENCHMARKS).
 No cause established. Next investigate repeated work within one process
 without input automation; continue selective upstream audit.
+
+## SF-024-I — archive pause/cancel
+
+Adapted #1951. Reproduced ignored pause and uninterruptible skipped reads,
+including TAR. After review, cancelled progress is suppressed; independent
+10-test selection passed. Next extend the frozen SF-023 inventory through
+1.2.1 and the pinned main. The debug EXE from d2066c24 predates this fix.

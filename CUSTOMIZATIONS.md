@@ -713,6 +713,14 @@ specific child PID, leaves unavailable samples blank, redirects TEMP/TMP
 and reports the PID if graceful close times out. Verified on a child process
 and two isolated app launches (BENCHMARKS); no runtime app change.
 
+### SF-024-I — pause and cancel selective extraction
+
+`rf-app/src/{status_center,archive_view}.rs` and `rf-archive/src/lib.rs`:
+archive workers ignored pause and unselected members could be drained without
+polling. Adapt upstream #1951, including open/copy selections and TAR skips.
+Tests: `archive_pause_holds`, `skipped_member_checks_cancel`, `tar_checks_cancel`
+and extraction regressions in BENCHMARKS.
+
 ## SF-023 — upstream audit checkpoint
 
 `scripts/sf023_index.py` generates the file/hunk inventory without changing refs.

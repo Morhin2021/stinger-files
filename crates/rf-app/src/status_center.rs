@@ -1344,9 +1344,21 @@ pub fn archive_progress_pub(t: &Tracker) -> impl FnMut(rf_archive::Progress) + '
     archive_progress(t)
 }
 
+// Archive workers also poll between skipped chunks, which emit no progress
+// (#1951). Cancel must release a paused worker without requiring Resume.
+pub(crate) fn archive_cancelled(t: &Tracker) -> bool {
+    while t.paused.load(Ordering::Relaxed) && !t.cancel.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    t.cancel.load(Ordering::Relaxed)
+}
+
 /// Archive progress (bytes) → tracker units (permille, fits u32).
 fn archive_progress(t: &Tracker) -> impl FnMut(rf_archive::Progress) + '_ {
     move |p: rf_archive::Progress| {
+        if archive_cancelled(t) {
+            return;
+        }
         let total = p.total_bytes.max(1);
         let done = (p.done_bytes.min(total) * 1000 / total) as u32;
         // the bytes too, for a speed in MB/s
@@ -1473,9 +1485,8 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
             ExtractTo::Smart => smart(&parent),
             ExtractTo::SmartInto(d) => smart(d),
         };
-        let cancel = t.cancel.clone();
         let mut prog = archive_progress(&t);
-        match rf_archive::extract_with(&archive, &dest, &opts, &mut prog, &|| cancel.load(Ordering::Relaxed)) {
+        match rf_archive::extract_with(&archive, &dest, &opts, &mut prog, &|| archive_cancelled(&t)) {
             Ok(_) => {
                 *made2.lock() = result;
                 Ok(true)
@@ -2158,6 +2169,33 @@ fn fmt_duration_with(secs: f32, (sec, min, hour): (&str, &str, &str)) -> String 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn archive_pause_holds_progress_until_resume_or_cancel() {
+        use super::{Arc, AtomicBool, Duration, Ordering, Tracker, archive_progress};
+        for cancel in [true, false] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let tracker = Tracker::new(Box::new(move |_, _, _| { let _ = tx.send(()); }), Arc::new(AtomicBool::new(false)));
+            tracker.paused.store(true, Ordering::Relaxed);
+            let flag = if cancel { tracker.cancel.clone() } else { tracker.paused.clone() };
+            let (ready, started) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                ready.send(()).unwrap();
+                archive_progress(&tracker)(rf_archive::Progress { done_bytes: 1, total_bytes: 2, current: "entry".into() });
+            });
+            started.recv_timeout(Duration::from_secs(3)).unwrap();
+            let held = rx.recv_timeout(Duration::from_millis(120));
+            flag.store(cancel, Ordering::Relaxed);
+            assert_eq!(held, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+            let result = rx.recv_timeout(Duration::from_secs(3));
+            if cancel {
+                assert_eq!(result, Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+            } else {
+                result.unwrap();
+            }
+            worker.join().unwrap();
+        }
+    }
+
     // Run each mode alone in a fresh test process so allocator reuse cannot hide the backlog.
     #[test]
     #[ignore = "manual SF-022-C private commit measurement"]

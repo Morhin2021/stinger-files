@@ -484,9 +484,8 @@ pub fn open_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
     }
     let title = format!("{} {}", t!("Arşivden açılıyor:"), names(&paths));
     crate::status_center::start(cx, title, move |t| {
-        let cancel = t.cancel.clone();
         let mut prog = crate::status_center::archive_progress_pub(&t);
-        let real = match extract_items(&paths, &|| cancel.load(std::sync::atomic::Ordering::Relaxed), &mut prog) {
+        let real = match extract_items(&paths, &|| crate::status_center::archive_cancelled(&t), &mut prog) {
             Ok(r) => r,
             Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => return Ok(false),
             Err(e) => return Err(e),
@@ -515,9 +514,8 @@ pub fn copy_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
     let title = format!("{} {}", t!("Arşivden kopyalanıyor:"), names(&paths));
     crate::status_center::start(cx, title, move |t| {
         let seq = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or(0);
-        let cancel = t.cancel.clone();
         let mut prog = crate::status_center::archive_progress_pub(&t);
-        let real = match extract_items(&paths, &|| cancel.load(std::sync::atomic::Ordering::Relaxed), &mut prog) {
+        let real = match extract_items(&paths, &|| crate::status_center::archive_cancelled(&t), &mut prog) {
             Ok(r) => r,
             Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => return Ok(false),
             Err(e) => return Err(e),

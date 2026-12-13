@@ -902,12 +902,24 @@ impl<'a> Extractor<'a> {
         Ok(())
     }
 
+    // Solid readers need the skipped bytes, but one unbounded copy
+    // kept Cancel waiting for the entire member (#1951).
+    fn skip_member(&mut self, display: &str, r: &mut dyn Read) -> Result<()> {
+        loop {
+            self.check_cancel()?;
+            match r.read(&mut self.buf) {
+                Ok(0) => return Ok(()),
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(anyhow::Error::new(e).context(format!("Arşiv girdisi okunamadı: {display}"))),
+            }
+        }
+    }
+
     fn file(&mut self, rel: &Path, display: &str, r: &mut dyn Read, mtime: Option<SystemTime>) -> Result<()> {
         self.check_cancel()?;
         if !self.only.wants(rel) {
-            // read past it: some readers (solid 7z) expect each member to be consumed
-            io::copy(r, &mut io::sink()).with_context(|| format!("Arşiv girdisi okunamadı: {display}"))?;
-            return Ok(());
+            return self.skip_member(display, r);
         }
         let wanted = extraction_target(self.dest, rel, false)?;
         if let Some(parent) = wanted.parent() {
@@ -1215,7 +1227,8 @@ fn extract_tar(
             } else if t.is_file() || t.is_contiguous() {
                 let Some(rel) = sanitize(&name)? else { continue };
                 if !ex.only.wants(&rel) {
-                    // not selected: the tar reader skips its data
+                    // Advancing the TAR iterator would drain the whole member without polling.
+                    ex.skip_member(&name, &mut e)?;
                     continue;
                 }
                 let size = e.size();
@@ -1882,6 +1895,22 @@ fn write_tar_gz(items: &[Item], file: File, level: u32, ctx: &mut CompressCtx) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn skipped_member_checks_cancel_between_chunks() {
+        let checks = Cell::new(0);
+        let cancel = || {
+            checks.set(checks.get() + 1);
+            checks.get() >= 3
+        };
+        let mut reader = io::repeat(0).take(4 * CHUNK as u64);
+        let mut progress = |_| {};
+        let mut ex = Extractor::new(Path::new("unused"), 0, None, &mut progress, &cancel)
+            .only(Only::new(&["selected".into()]));
+        let error = ex.file(Path::new("skip"), "skip", &mut reader, None).unwrap_err();
+        assert!(error.is::<Cancelled>());
+        assert_eq!(reader.limit(), 3 * CHUNK as u64);
+    }
+
     fn ent(path: &str, is_dir: bool) -> ArchiveEntry {
         ArchiveEntry { path: path.into(), size: 1, packed: 0, is_dir, modified_ms: 0, encrypted: false }
     }
@@ -2091,6 +2120,30 @@ mod tests {
             let _ = fs::remove_dir_all(&out);
             let _ = fs::remove_dir_all(&root);
         }
+    }
+
+    #[test]
+    fn tar_checks_cancel_while_skipping_an_unselected_member() {
+        let out = tmp("tar-skip-cancel");
+        let arch = out.join("skip.tar");
+        let mut tb = tar::Builder::new(File::create(&arch).unwrap());
+        let mut h = tar::Header::new_gnu();
+        let size = 4 * CHUNK as u64;
+        h.set_size(size);
+        h.set_mode(0o644);
+        tb.append_data(&mut h, "skip.bin", io::repeat(0).take(size)).unwrap();
+        tb.finish().unwrap();
+        drop(tb);
+        let dest = out.join("selected");
+        let opts = Options { only: vec!["other.bin".into()], ..Default::default() };
+        let checks = Cell::new(0);
+        let result = extract_with(&arch, &dest, &opts, &mut |_| {}, &|| {
+            checks.set(checks.get() + 1);
+            checks.get() >= 3
+        });
+        assert!(!dest.join("skip.bin").exists());
+        fs::remove_dir_all(out).unwrap();
+        assert!(result.unwrap_err().is::<Cancelled>());
     }
 
     #[test]

@@ -271,3 +271,5 @@ on top.
   The reported 16.4 GB was not reproduced in these isolated scenarios.
 - SF-022-F: diagnostic CSV now distinguishes resident private memory from
   private commit and total working set for the isolated process.
+- SF-024-I: paused archive workers respond to Cancel without Resume. Skipping
+  unselected regular files now checks cancellation between reads, including TAR.

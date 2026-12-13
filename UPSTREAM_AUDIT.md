@@ -71,3 +71,8 @@ cross-file conflicts, already implemented work, security and performance review.
   fold link paths once per offer and reject link parents. Claim each index
   before writing rather than only checking after the tasks finish. No named
   pipe or PEB changes in this stage. Unix filesystem checks not run on Windows.
+* **SF-024-I / cancellation / adapted**: `fafe394d` and test follow-up
+  `af5ebabd` (#1951). Poll the worker's pause/cancel state at progress and
+  extraction callbacks. Also cover selection in archive_view and explicitly
+  drain unselected regular TAR members in chunks, retaining SF-024-A limits.
+  Does not interrupt a blocking read or suspend an external process.

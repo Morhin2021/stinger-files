@@ -444,3 +444,14 @@ PROCESS_QUERY_INFORMATION alone returned private WS for a separate child
 and both app PIDs. No extra VM_READ permission needed on this machine.
 Sample maxima can miss transient peaks. Folder open only, not deletion,
 navigation, preview or a reproduction of the reported workload.
+
+## SF-024-I — pause, resume and cancel
+
+Initial test build hit E0716 (temporary callback); bound it locally. Before
+the fix, both pause and skipped-reader tests failed, and the separate TAR
+case returned success without polling. Logs under `%TEMP%\opencode`:
+`sf024i-before-142512\before.log`, `sf024i-tar-143044\tar.log`.
+After review, independent `sf024i_verify_1801245928\log.txt`: 10 passed,
+0 failed (2 rf-app, 7 rf-archive, 1 rf-win, no rf-core match). Includes
+TAR/GZip/Zstd, selection, budget, cancellation cleanup and progress barriers.
+No live UI, two-window operation or external compressor exercised.
