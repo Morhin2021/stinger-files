@@ -303,3 +303,6 @@ on top.
   and DirectLook and use `install-stinger.ps1 -MigrateProfile` if you want to
   copy trusted legacy settings. No existing profile is merged or deleted.
   Windows defaults and pinned shortcuts are not silently migrated.
+- SF-026 transition checks: verify previous program files and owned shortcuts
+  before migration. Rollback restores the shortcut's original taskbar identity.
+  Refuse locked files and damaged backups rather than silently proceeding.

@@ -649,3 +649,32 @@ Standalone shortcut reproduction `%TEMP%\opencode\sf026-link-test.log`:
 `System.AppUserModel.ID = Stinger.Files`, same target, arguments and description.
 Foreign target unchanged byte-for-byte, missing link rejected (`0x80070002`).
 These were scratch links only; not a test of installation or system pins.
+
+### SF-026 — transition rehearsal, 2026-12-14
+
+Debug sandbox: clean install, migration with separate synthetic roaming/local
+roots, existing-profile conflict, updated guard fixture, blocked rollback while
+DLL held, rollback, removal preserving user data. Separate legacy rehearsal:
+SF-025-D isolated EXE SHA-256 `128078BAFF9F4EB27CE36CA7BF59EDE4DF993CA859AB73CA789F9533145CAA80`,
+synthetic manifest and Start shortcut. A modified backup manifest was refused.
+Retargeting alone left `Stinger.Files` on a legacy shortcut. After correction,
+original shortcut and legacy EXE matched byte-for-byte. Two intermediate
+failures (exclusive access, then replacement of the unchanged EXE) led to
+write-access preflight and skipping identical files. Both scenarios passed
+afterwards. No real HKCU uninstall entry, associations or user profile tested.
+
+Restart test: two CLI folders persisted and reopened without arguments.
+The test checked language, theme, hidden files, DirectLook, restore session,
+Mica Alt, keybindings, pins, background mode and menu.shell_submenu after each
+exit. Both debug processes exited 0; one `0x80070578` invalid window handle
+message at shutdown, not attributed to migration. The tester's initial full
+run did not reach tests: `sf026-final-regression.log:137`, Windows error 1455
+mapping the windows rlib. Retry uses one build job; no system changes.
+
+Final `cargo test --locked -j 1 --no-fail-fast` (same seven packages,
+`--test-threads=1`), `%TEMP%\opencode\sf026-final-j1.log`: **4770 passed,
+3 failed, 62 ignored**. App 1351/0/18, archive 99/0/3, core 481, dialog 15,
+elevate 6, shellguard 289 + 37, Win 2492/3/41. Both migration tests and the
+shortcut regression passed. Nonzero exit only for rf-win: default_fm:372
+`is_enabled`, island:299 (960,720,1266,966 vs 640,480,844,644), pdf:139
+(560x280 vs 400x200). No exclusions added or assertions relaxed.

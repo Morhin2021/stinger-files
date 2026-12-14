@@ -21,8 +21,10 @@ $root = Split-Path $PSScriptRoot -Parent
 $dest = Join-Path $env:LOCALAPPDATA "Programs\Stinger Files"
 $arp = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Stinger.Files"
 if ($Sandbox) {
-    if ($MigrateProfile) { throw "Sandbox never imports real profiles." }
-    $dest = Join-Path $env:TEMP "opencode\sf026-$Sandbox\Stinger Files"
+    $dest = Join-Path ([IO.Path]::GetTempPath()) "opencode\sf026-$Sandbox\Stinger Files"
+    if ($MigrateProfile -and ($env:RUSTYFILES_CONFIG_DIR -ne (Split-Path $dest -Parent) -or $env:RUSTYFILES_MULTI_INSTANCE -ne "1")) {
+        throw "Sandbox import requires an isolated test root."
+    }
 }
 $backupRoot = Join-Path $dest "backups"
 $manifest = Join-Path $dest "install-stinger.json"
@@ -36,19 +38,55 @@ if ($Sandbox) {
     $startMenu = Join-Path $dest "Start.lnk"
     $desktopLnk = Join-Path $dest "Desktop.lnk"
 }
+$links = @{"Start.lnk" = $startMenu; "Desktop.lnk" = $desktopLnk}
+if (!$Sandbox -and (Test-Path $arp) -and (Get-ItemProperty $arp).InstallLocation -ne $dest) {
+    throw "Another installation owns Stinger.Files."
+}
 if (Test-Path $manifest) {
     $previous = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
     if ($previous.fork -ne "Stinger Files") { throw "Unknown installation." }
-} elseif ($Uninstall -or $Rollback -or (Test-Path $exe) -or (Test-Path $legacy)) {
-    throw "No Stinger Files installation manifest."
+} else {
+    if ($Uninstall -or $Rollback) { throw "No Stinger Files installation manifest." }
+    foreach ($n in ($names + "rustyfiles.exe" + "install-stinger.ps1")) {
+        if (Test-Path -LiteralPath (Join-Path $dest $n)) { throw "Unmanaged installation: $dest" }
+    }
 }
 
 function Require-Closed {
     foreach ($p in (Get-Process stingerfiles,rustyfiles,directlook,rustyfiles-shellguard -ErrorAction SilentlyContinue)) {
-        if ($MigrateProfile -or ($p.Path -and (Split-Path $p.Path -Parent) -eq $dest)) {
+        if (($MigrateProfile -and !$Sandbox) -or ($p.Path -and (Split-Path $p.Path -Parent) -eq $dest)) {
             throw "Close $($p.ProcessName) before continuing."
         }
     }
+    # A host may still hold the dialog DLL. Fail before changing any program, link or profile.
+    foreach ($n in ($names + "rustyfiles.exe" + "install-stinger.json" + "install-stinger.ps1")) {
+        $file = Join-Path $dest $n
+        if (Test-Path -LiteralPath $file) {
+            # Test whether writes are denied, not whether any reader (e.g. icon lookup) exists.
+            for ($attempt = 0; ; $attempt++) {
+                try {
+                    $handle = [IO.File]::Open($file, 'Open', 'Write', 'ReadWrite, Delete')
+                    $handle.Dispose()
+                    break
+                } catch {
+                    $cause = $_.Exception.GetBaseException()
+                    if ($attempt -ge 3 -or ($cause.HResult -band 65535) -ne 32) {
+                        throw "File unavailable: $file. $($cause.Message)"
+                    }
+                    Start-Sleep -Milliseconds 200
+                }
+            }
+        }
+    }
+}
+
+function Copy-Verified($sourcePath, $targetPath) {
+    $hash = (Get-FileHash -LiteralPath $sourcePath -Algorithm SHA256).Hash
+    Copy-Item -LiteralPath $sourcePath -Destination $targetPath -Force
+    if ((Get-FileHash -LiteralPath $targetPath -Algorithm SHA256).Hash -ne $hash) {
+        throw "Copy verification failed: $targetPath"
+    }
+    return $hash
 }
 
 $shell = New-Object -ComObject WScript.Shell
@@ -110,19 +148,56 @@ if ($Uninstall) {
 
 if ($Rollback) {
     if (-not (Test-Path $backupRoot)) { throw "Nothing to roll back: $backupRoot does not exist." }
-    $latest = Get-ChildItem $backupRoot -Directory | Sort-Object Name | Select-Object -Last 1
+    $latest = Get-ChildItem $backupRoot -Directory -Filter '20*' | Sort-Object Name | Select-Object -Last 1
     if (-not $latest) { throw "No backups in $backupRoot." }
     Require-Closed
-    foreach ($n in ($names + "rustyfiles.exe")) {
-        $file = Join-Path $latest.FullName $n
-        if (Test-Path $file) { Copy-Item $file $dest -Force }
-    }
-    Copy-Item (Join-Path $backupRoot "install-stinger.$($latest.Name).json") $manifest -Force
+    $oldManifest = Join-Path $backupRoot "install-stinger.$($latest.Name).json"
+    if ((Get-Content -LiteralPath $oldManifest -Raw | ConvertFrom-Json).fork -ne "Stinger Files") { throw "Invalid backup manifest." }
     $target = if (Test-Path (Join-Path $latest.FullName $names[0])) { $exe } else { $legacy }
-    Set-Links $target
-    if (!$Sandbox) {
+    if (!(Test-Path (Join-Path $latest.FullName (Split-Path $target -Leaf)))) { throw "No executable in backup." }
+    $checks = Join-Path $latest.FullName "SHA256.json"
+    if ($latest.Name -match '^\d{8}-\d{6}-\d{7}$' -and !(Test-Path -LiteralPath $checks)) { throw "Missing backup checksums." }
+    if (Test-Path -LiteralPath $checks) {
+        $hashes = Get-Content -LiteralPath $checks -Raw | ConvertFrom-Json
+        foreach ($n in ($names + "rustyfiles.exe" + "install-stinger.json" + "install-stinger.ps1" + @($links.Keys))) {
+            $file = if ($n -eq "install-stinger.json") { $oldManifest } else { Join-Path $latest.FullName $n }
+            if ($hashes.$n -or (Test-Path -LiteralPath $file)) {
+                if (!$hashes.$n -or !(Test-Path -LiteralPath $file) -or (Get-FileHash -LiteralPath $file).Hash -ne $hashes.$n) { throw "Invalid backup: $n" }
+            }
+        }
+    }
+    foreach ($n in @("rustyfiles_dialog.dll", "directlook.exe", "rustyfiles-shellguard.exe", "rustyfiles.exe", "stingerfiles.exe")) {
+        $file = Join-Path $latest.FullName $n
+        if (Test-Path $file) { $null = Copy-Verified $file (Join-Path $dest $n) }
+    }
+    $null = Copy-Verified $oldManifest $manifest
+    $oldScript = Join-Path $latest.FullName "install-stinger.ps1"
+    if (Test-Path $oldScript) { $null = Copy-Verified $oldScript $script }
+    if ($hashes.linksCaptured) {
+        # Re-targeting an existing link retains the *new* taskbar ID. Restore the original bytes instead.
+        foreach ($n in $links.Keys) {
+            $path = $links[$n]
+            if ((Test-Path -LiteralPath $path) -and $shell.CreateShortcut($path).TargetPath -notin @($legacy, $exe)) { continue }
+            if ($hashes.$n) {
+                $null = Copy-Verified (Join-Path $latest.FullName $n) $path
+            } elseif ((Test-Path -LiteralPath $path) -and (Get-FileHash -LiteralPath $path).Hash -eq $previous.files.$n) {
+                Move-Item -LiteralPath $path -Destination (Join-Path $backupRoot "retired-$([Guid]::NewGuid())-$n")
+            }
+        }
+    } else { Set-Links $target }
+    if (!$Sandbox -and $hashes.arpCreated -and (Test-Path $arp)) {
+        Remove-Item -LiteralPath $arp
+    } elseif (!$Sandbox -and (Test-Path $arp)) {
         Set-ItemProperty $arp DisplayIcon $target
         Set-ItemProperty $arp DisplayVersion (Get-Content $manifest -Raw | ConvertFrom-Json).version
+    }
+    # Keep any files introduced by this upgrade out of the restored legacy installation.
+    foreach ($n in ($names + "install-stinger.ps1")) {
+        $path = Join-Path $dest $n
+        if ($previous.files.$n -and !(Test-Path -LiteralPath (Join-Path $latest.FullName $n)) -and
+            (Test-Path -LiteralPath $path) -and (Get-FileHash -LiteralPath $path).Hash -eq $previous.files.$n) {
+            Move-Item -LiteralPath $path -Destination (Join-Path $backupRoot "retired-$([Guid]::NewGuid())-$n")
+        }
     }
     Write-Host "Rolled back to $($latest.Name)."
     return
@@ -146,44 +221,85 @@ foreach ($n in $names) {
 }
 
 Require-Closed
+New-Item -ItemType Directory $dest -Force | Out-Null
+
+# Publish a complete verified rollback slot before either profile or program changes.
+if ((Test-Path $exe) -or (Test-Path $legacy)) {
+    $stamp = Get-Date -Format "yyyyMMdd-HHmmss-fffffff"
+    $slot = Join-Path $backupRoot $stamp
+    $stage = Join-Path $backupRoot "pending-$stamp"
+    New-Item -ItemType Directory $stage | Out-Null
+    $hashes = @{linksCaptured = $true; arpCreated = (!$Sandbox -and !(Test-Path $arp))}
+    foreach ($n in $links.Keys) {
+        $path = $links[$n]
+        if ((Test-Path -LiteralPath $path) -and $shell.CreateShortcut($path).TargetPath -in @($legacy, $exe)) {
+            $hashes[$n] = Copy-Verified $path (Join-Path $stage $n)
+        }
+    }
+    foreach ($n in ($names + "rustyfiles.exe" + "install-stinger.ps1")) {
+        $p = Join-Path $dest $n
+        if (Test-Path -LiteralPath $p) { $hashes[$n] = Copy-Verified $p (Join-Path $stage $n) }
+    }
+    $hashes["install-stinger.json"] = Copy-Verified $manifest (Join-Path $backupRoot "install-stinger.$stamp.json")
+    $hashes | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $stage "SHA256.json") -Encoding UTF8
+    [IO.Directory]::Move($stage, $slot)
+    Write-Host "Previous copy verified in $slot"
+}
+$pending = Join-Path $dest "pending-$([Guid]::NewGuid())"
+New-Item -ItemType Directory $pending | Out-Null
+$files = @{}
+foreach ($n in $names) {
+    $files[$n] = Copy-Verified (Join-Path $from $n) (Join-Path $pending $n)
+}
+$files["install-stinger.ps1"] = Copy-Verified $PSCommandPath (Join-Path $pending "install-stinger.ps1")
 if ($MigrateProfile) {
     $saved = $env:STINGER_IMPORT_CONFIRMED
     try {
-        $env:STINGER_IMPORT_CONFIRMED = "1"
-        $import = Start-Process (Join-Path $from $names[0]) -ArgumentList "--stinger-import-profile" -PassThru -Wait
+        $env:STINGER_IMPORT_CONFIRMED = if ($Sandbox) { "sandbox" } else { "1" }
+        $import = Start-Process (Join-Path $pending $names[0]) -ArgumentList "--stinger-import-profile" -PassThru -Wait
         if ($import.ExitCode -eq 3) { Write-Warning "Existing Stinger profile kept; nothing imported." }
         elseif ($import.ExitCode -ne 0) { throw "Profile import failed ($($import.ExitCode)). Original retained." }
     } finally { $env:STINGER_IMPORT_CONFIRMED = $saved }
 }
-New-Item -ItemType Directory $dest -Force | Out-Null
 
-# Keep the copy that is there now, before anything is written.
-if ((Test-Path $exe) -or (Test-Path $legacy)) {
-    $stamp = Get-Date -Format "yyyyMMdd-HHmmss-fffffff"
-    $slot = Join-Path $backupRoot $stamp
-    New-Item -ItemType Directory $slot -Force | Out-Null
-    foreach ($n in ($names + "rustyfiles.exe")) {
-        $p = Join-Path $dest $n
-        if (Test-Path $p) { Copy-Item $p $slot -Force }
+# Publish same-volume files only after successful validation. Replace the main exe last.
+$published = @()
+try {
+    foreach ($n in @("rustyfiles_dialog.dll", "directlook.exe", "rustyfiles-shellguard.exe", "install-stinger.ps1", "stingerfiles.exe")) {
+        $file = Join-Path $pending $n
+        $installed = Join-Path $dest $n
+        if (Test-Path -LiteralPath $installed) {
+            if ($hashes[$n] -eq $files[$n]) {
+                Remove-Item -LiteralPath $file
+                continue
+            }
+            [IO.File]::Replace($file, $installed, (Join-Path $pending "$n.previous"))
+        } else {
+            [IO.File]::Move($file, $installed)
+        }
+        $published = @($n) + $published
     }
-    if (Test-Path $manifest) { Copy-Item $manifest (Join-Path $backupRoot "install-stinger.$stamp.json") -Force }
-    Write-Host "Previous copy kept in $slot"
+} catch {
+    $failure = "Publication failed for $n : $($_.Exception.GetBaseException().Message)"
+    foreach ($name in $published) {
+        $prior = Join-Path $pending "$name.previous"
+        $path = Join-Path $dest $name
+        $candidate = Join-Path $pending $name
+        if (Test-Path -LiteralPath $prior) {
+            [IO.File]::Replace($prior, $path, $candidate)
+        } else {
+            [IO.File]::Move($path, $candidate)
+        }
+    }
+    throw $failure
 }
-
-# Copy the new build. A loaded DLL can't be overwritten but can be renamed (apps keep the old one).
-foreach ($n in @("stingerfiles.exe", "directlook.exe", "rustyfiles-shellguard.exe")) {
-    for ($try = 1; ; $try++) {
-        try { Copy-Item (Join-Path $from $n) $dest -Force -ErrorAction Stop; break }
-        catch { if ($try -ge 10) { throw }; Start-Sleep -Milliseconds 500 }
+foreach ($n in ($names + "install-stinger.ps1")) {
+    $prior = Join-Path $pending "$n.previous"
+    if ((Test-Path -LiteralPath $prior) -and $hashes[$n] -and (Get-FileHash -LiteralPath $prior).Hash -eq $hashes[$n]) {
+        Remove-Item -LiteralPath $prior
     }
 }
-$dllDest = Join-Path $dest "rustyfiles_dialog.dll"
-try { Copy-Item (Join-Path $from "rustyfiles_dialog.dll") $dllDest -Force -ErrorAction Stop }
-catch {
-    Rename-Item $dllDest ("rustyfiles_dialog.old-{0}.dll" -f [DateTime]::Now.Ticks) -ErrorAction Stop
-    Copy-Item (Join-Path $from "rustyfiles_dialog.dll") $dllDest -Force -ErrorAction Stop
-}
-Copy-Item -LiteralPath $PSCommandPath -Destination $script -Force
+if (![IO.Directory]::GetFileSystemEntries($pending).Length) { [IO.Directory]::Delete($pending) }
 
 $cargo = Join-Path $root "Cargo.toml"
 $version = if (Test-Path $cargo) {
@@ -193,10 +309,15 @@ $version = if (Test-Path $cargo) {
 } else {
     "unknown"
 }
-@{ installed = (Get-Date).ToString("o"); source = $from; version = $version; fork = "Stinger Files" } |
-    ConvertTo-Json | Set-Content $manifest -Encoding UTF8
-
 Set-Links $exe
+foreach ($n in $links.Keys) {
+    $path = $links[$n]
+    if ((Test-Path -LiteralPath $path) -and $shell.CreateShortcut($path).TargetPath -eq $exe) {
+        $files[$n] = (Get-FileHash -LiteralPath $path).Hash
+    }
+}
+@{ installed = (Get-Date).ToString("o"); source = $from; version = $version; fork = "Stinger Files"; files = $files } |
+    ConvertTo-Json | Set-Content $manifest -Encoding UTF8
 if (!$Sandbox) {
     if (!(Test-Path $arp)) { New-Item $arp | Out-Null }
     Set-ItemProperty $arp DisplayName "Stinger Files"

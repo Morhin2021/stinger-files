@@ -967,3 +967,16 @@ archive/menu tests; see `BENCHMARKS.md` for failures and scope. No push or relea
 `rf-win/src/shortcut.rs`: a read-only ShellLink denied the AppUserModelID write;
 use STGM_READWRITE for `--stinger-stamp-link` only. Regression test:
 `sf026_shortcut_stamp_persists_and_rejects_another_target`.
+
+### SF-026 follow-up — transition rehearsal
+
+The original sandbox omitted migration and reused the same application for
+both versions. `stinger_profile.rs` now has an explicit, fail-closed sandbox
+route using simulated Roaming/Local roots, never Windows known folders.
+`scripts/install-stinger.ps1` verifies a rollback slot and stages incoming
+files before import. Check for locked files first, restore original shortcut
+bytes (retargeting kept the wrong AppUserModelID), and retain profiles.
+`scripts/test-stinger-install.ps1 -LegacyExe <isolated SF-025-D binary>`
+checks both transitions, repeat import, locked DLL, corrupt backup rejection,
+rollback and removal. See `STINGER_MIGRATION.md` for the separate manual
+user-data backup and approval gate. No update channel or UI changes.

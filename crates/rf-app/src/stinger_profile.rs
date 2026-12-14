@@ -12,13 +12,27 @@ const ROAMING: &[&str] = &[
 const LOCAL: &[&str] = &["folder_history.json", "hyperdownload-history.json", "dialog-windows-apps.txt"];
 
 pub fn import() -> i32 {
-    if std::env::var("STINGER_IMPORT_CONFIRMED").as_deref() != Ok("1")
-        || std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some()
-        || std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_some()
-        || rf_win::portable::data_dir().is_some() {
-        return 2;
-    }
-    let (Some(roaming), Some(local)) = (dirs::config_dir(), dirs::data_local_dir()) else { return 2 };
+    let (roaming, local) = match std::env::var("STINGER_IMPORT_CONFIRMED").as_deref() {
+        // Known folders ignore APPDATA overrides. A sandbox must never fall back to them.
+        Ok("sandbox") => {
+            let Some(root) = std::env::var_os("RUSTYFILES_CONFIG_DIR").map(std::path::PathBuf::from) else { return 2 };
+            let Some(id) = root.file_name().and_then(|n| n.to_str()).and_then(|s| s.strip_prefix("sf026-")) else { return 2 };
+            if id.len() != 36 || !id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
+                || root.parent() != Some(std::env::temp_dir().join("opencode").as_path())
+                || std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none()
+                || [&root, &root.join("Roaming"), &root.join("Local")].iter().any(|d| !matches!(exists(d), Ok(true))) {
+                return 2;
+            }
+            (root.join("Roaming"), root.join("Local"))
+        }
+        Ok("1") if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none()
+            && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none()
+            && rf_win::portable::data_dir().is_none() => {
+            let (Some(roaming), Some(local)) = (dirs::config_dir(), dirs::data_local_dir()) else { return 2 };
+            (roaming, local)
+        }
+        _ => return 2,
+    };
     match migrate(&roaming, &local) {
         Ok(true) => 0,
         Ok(false) => 3,
