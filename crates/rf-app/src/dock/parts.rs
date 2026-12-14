@@ -487,7 +487,7 @@ mod tests {
     fn the_warnings_of_the_risky_parts_are_kept() {
         while_turkish(|| {
             assert!(keyboard_warning().contains("başka hiçbir tuşu saklamaz, kaydetmez ya da başka yere göndermez"));
-            assert!(keyboard_warning().contains("rustyfiles durursa ya da takılırsa Windows eski davranışına döner"));
+            assert!(keyboard_warning().contains("Stinger Files durursa ya da takılırsa Windows eski davranışına döner"));
             assert!(taskbar_warning().contains("Dock durunca geri gelir"));
             assert!(taskbar_warning().contains("rustyfiles-shellguard.exe"));
             assert!(taskbar_warning().contains("yardımcı çalışmıyorsa görev çubuğu hiç gizlenmez"));
@@ -497,7 +497,7 @@ mod tests {
     #[test]
     fn every_text_has_its_english_pair() {
         while_turkish(|| {
-            let en: std::collections::HashSet<&str> = crate::i18n_en::EN.iter().map(|(k, _)| *k).collect();
+            let en = crate::i18n::translated_titles();
             for text in [switch_title(), switch_description(), keyboard_warning(), taskbar_warning(), desktop_comes_with_the_dock(), clear_button()] {
                 assert!(en.contains(text), "no English for {text}");
             }

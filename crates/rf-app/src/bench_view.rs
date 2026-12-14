@@ -121,7 +121,7 @@ fn test_label(t: OpenTest) -> &'static str {
 
 fn app_label(k: AppKind) -> &'static str {
     match k {
-        AppKind::Rustyfiles => "rustyfiles",
+        AppKind::Rustyfiles => "Stinger Files",
         AppKind::Explorer => t!("Dosya Gezgini"),
         AppKind::Files => "Files",
         AppKind::FilePilot => "File Pilot",
@@ -420,7 +420,7 @@ fn with_link(cx: &mut App, f: impl FnOnce(&Results, &str, &mut App) + 'static) {
 }
 
 fn summary_text(r: &Results, link: &str) -> String {
-    let mut lines = vec![format!("rustyfiles · {}", machine_line(&r.machine))];
+    let mut lines = vec![format!("Stinger Files · {}", machine_line(&r.machine))];
     for o in &r.open {
         if !matches!(o.test, OpenTest::Files100k | OpenTest::Start) {
             continue;
@@ -439,7 +439,7 @@ fn summary_text(r: &Results, link: &str) -> String {
     let any_shared = r.open.iter().filter(|o| matches!(o.test, OpenTest::Files100k | OpenTest::Start)).any(|o| o.apps.iter().any(|a| a.median().is_some_and(|m| m.shared)));
     if let Some(v) = &r.engines.copy_small {
         if let (Some(a), Some(b)) = (v.ours_ms, v.windows_ms) {
-            lines.push(format!("{}: rustyfiles {} · Windows {}", t!("10.000 küçük dosya kopyalama"), ms(a), ms(b)));
+            lines.push(format!("{}: Stinger Files {} · Windows {}", t!("10.000 küçük dosya kopyalama"), ms(a), ms(b)));
         }
     }
     if any_shared {
@@ -610,7 +610,7 @@ fn card_svg(r: &Results) -> String {
         if let Some(v) = v
             && let (Some(a), Some(b)) = (v.ours_ms, v.windows_ms)
         {
-            cells.push(Cell { big: times(b, a), word: t!("daha hızlı"), what: what.to_string(), times: format!("rustyfiles {} · Windows {}", ms(a), ms(b)) });
+            cells.push(Cell { big: times(b, a), word: t!("daha hızlı"), what: what.to_string(), times: format!("Stinger Files {} · Windows {}", ms(a), ms(b)) });
         }
     }
     // the memory with that folder open, when it is less than File Explorer's (Task Manager's figure)
@@ -698,7 +698,7 @@ fn copy_picture(window: &Window, cx: &mut App) {
         let _ = cx.update(|cx| match pic {
             Ok(pic) => {
                 // also kept as a file next to the results, for attaching
-                let path = crate::bench::bench_dir().join("rustyfiles-speed-test.png");
+                let path = crate::bench::bench_dir().join("stingerfiles-speed-test.png");
                 let _ = std::fs::write(&path, &pic.png);
                 let ok = owner.is_some_and(|h| rf_win::clipboard::set_image(windows::Win32::Foundation::HWND(h as *mut _), pic.width, pic.height, &pic.rgba, &pic.png).is_ok());
                 note(if ok { t!("Sonuç kartı panoya kopyalandı") } else { t!("Panoya kopyalanamadı") }, cx);
@@ -719,7 +719,7 @@ fn save_picture(cx: &mut App) {
     std::thread::spawn(move || {
         let Ok(pic) = rf_win::bench::render_card(&svg, 1.0, crate::brand::FONTS) else { return };
         let dir = rf_win::known::KnownFolder::Downloads.path().unwrap_or_else(std::env::temp_dir);
-        let path = rf_win::fileops::unique_name(&dir, "rustyfiles speed test", ".png");
+        let path = rf_win::fileops::unique_name(&dir, "Stinger Files speed test", ".png");
         if std::fs::write(&path, &pic.png).is_ok() {
             let _ = rf_win::shell::open(&path);
         }
@@ -766,7 +766,7 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
 
     // intro: what it does, on which machine, with which apps
     let machine = st.machine.as_ref().map(machine_line).unwrap_or_default();
-    let mut chips = h_flex().gap_2().flex_wrap().child(chip(p, "bench-app-rf", "rustyfiles", true, true, |_| {}));
+    let mut chips = h_flex().gap_2().flex_wrap().child(chip(p, "bench-app-rf", "Stinger Files", true, true, |_| {}));
     let installed: Vec<AppKind> = st.detected.iter().map(|a| a.kind).collect();
     for kind in [AppKind::Explorer, AppKind::Files, AppKind::FilePilot, AppKind::Arke, AppKind::ExplorerPlusPlus, AppKind::DoubleCommander, AppKind::Sigma] {
         let here = installed.contains(&kind);
@@ -1024,7 +1024,7 @@ fn engines_card(p: &Palette, r: &Results) -> Option<AnyElement> {
         let mb = |m: f64| format!("+{m:.0} MB");
         let mut parts = Vec::new();
         if let Some(c) = ours.0 {
-            let mut s = format!("{}: rustyfiles {}", t!("işlemci süresi"), ms(c));
+            let mut s = format!("{}: Stinger Files {}", t!("işlemci süresi"), ms(c));
             if let Some((Some(tc), _, name)) = theirs {
                 s.push_str(&format!(" · {name} {}", ms(tc)));
             }
@@ -1044,7 +1044,7 @@ fn engines_card(p: &Palette, r: &Results) -> Option<AnyElement> {
         let usage = cost((v.ours_cpu_ms, v.ours_mb), Some((v.windows_cpu_ms, v.windows_mb, windows_name)));
         let (Some(a), Some(b)) = (v.ours_ms, v.windows_ms) else {
             if let Some(a) = v.ours_ms {
-                rows.push((label.to_string(), format!("rustyfiles {}", ms(a)), String::new(), usage));
+                rows.push((label.to_string(), format!("Stinger Files {}", ms(a)), String::new(), usage));
             }
             return;
         };
@@ -1056,7 +1056,7 @@ fn engines_card(p: &Palette, r: &Results) -> Option<AnyElement> {
         } else {
             t!("{x} daha yavaş").replace("{x}", &times(a, b))
         };
-        rows.push((label.to_string(), format!("rustyfiles {} · {windows_name} {}", ms(a), ms(b)), verdict, usage));
+        rows.push((label.to_string(), format!("Stinger Files {} · {windows_name} {}", ms(a), ms(b)), verdict, usage));
     };
     versus(t!("Kopyalama: 10.000 küçük dosya"), &e.copy_small, "Windows");
     versus(t!("Kopyalama: 1 GB'lık tek dosya"), &e.copy_big, "Windows");

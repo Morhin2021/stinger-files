@@ -5,8 +5,7 @@
 </p>
 
 **Stinger Files** is an independent, **unofficial fork** of [rustyfiles](https://github.com/gelenmedya/rustyfiles) by
-Gelen Medya and its contributors. It is built on upstream **v1.1.3** and keeps the same features, the same settings
-location and the same Windows integration — with the fixes listed below on top.
+Gelen Medya and its contributors. Based on upstream **v1.1.3**, it has its own Windows identity and profile.
 
 It is **not affiliated with, endorsed by or supported by the rustyfiles project**. Bugs and requests about this build
 belong here, not upstream.
@@ -69,7 +68,7 @@ exact commands are in [BENCHMARKS.md](BENCHMARKS.md).</sub>
 3. Run, in that folder:
 
    ```powershell
-   powershell -NoProfile -ExecutionPolicy Bypass -File .\install-stinger.ps1
+   powershell -NoProfile -File .\install-stinger.ps1
    ```
 
 The script installs to `%LOCALAPPDATA%\Programs\Stinger Files`, keeps the previous copy under `backups\` and
@@ -84,16 +83,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install-stinger.ps1 -Rollb
 Needs [Rust](https://rustup.rs) (stable, MSVC toolchain) and the Windows SDK.
 
 ```powershell
-cargo build --release -p rf-app --bins -p rf-dialog -p rf-shellguard
+cargo build --release -p rf-app -p rf-dialog -p rf-shellguard
 scripts\install-stinger.ps1 -NoBuild
 ```
 
 ## Compatibility
 
-- **Settings** are stored in the same place upstream uses, so a stale `%APPDATA%\rustyfiles` folder keeps
-  working; only values the fork adds are new.
-- **Windows integration** — default file manager, context-menu entries, jumplists, file associations and the
-  Open/Save dialog are unchanged upstream features; the fork only adds the context-menu customisation of SF-006.
+- **SF-026 builds:** before first launch close both apps and DirectLook. Add `-MigrateProfile` to the
+  installer only for a trusted legacy profile. Otherwise `stingerfiles.exe` starts fresh. See [migration](STINGER_MIGRATION.md).
+- **Windows integration:** re-pin the new executable and opt into associations separately. Disable Shell,
+  startup and dialog integration before uninstalling from Installed apps. Profiles and backups remain.
+- **Stinger Download** is the UI name of HyperDownload. Install the add-on separately; its protocol is unchanged.
 - **Upstream updates** are never installed (SF-003). A newer upstream release is reported only (SF-004).
 
 ## Known limitations

@@ -48,7 +48,7 @@ pub fn set(guard: &Path, on: bool) -> windows::core::Result<()> {
         key.set_string("Shell", value_for(guard))
     } else {
         match key.get_string("Shell") {
-            Ok(v) if v.to_ascii_lowercase().contains(&GUARD_FILE.to_ascii_lowercase()) => key.remove_value("Shell"),
+            Ok(v) if names_guard(&v, guard) => key.remove_value("Shell"),
             _ => Ok(()),
         }
     }

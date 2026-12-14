@@ -5225,7 +5225,7 @@ impl Workspace {
                 "sb-downloads".into(),
                 L::ArrowDownToLine,
                 crate::downloads_view::ember(),
-                "HyperDownload".into(),
+                "Stinger Download".into(),
                 Location::Downloads,
                 cur == Location::Downloads,
                 false,
@@ -5457,7 +5457,7 @@ impl Workspace {
                 L::ArrowDownToLine,
                 // in the accent like the other places' icons (HyperDownload issue 1), not the add-on's own ember
                 p.accent,
-                "HyperDownload".into(),
+                "Stinger Download".into(),
                 Location::Downloads,
                 cur == Location::Downloads,
                 false,
@@ -6885,7 +6885,7 @@ impl Render for Workspace {
         });
         // Taskbar title follows the active folder. With a plain hyphen, as Windows' own titles have ("Downloads - File Explorer");
         // the em dash was the odd one out on the taskbar and in Alt+Tab (discussion 861).
-        let title = format!("{} - rustyfiles", self.active_tab().read(cx).title(cx));
+        let title = format!("{} - {}", self.active_tab().read(cx).title(cx), crate::stinger::NAME);
         if title != self.last_title {
             window.set_window_title(&title);
             self.last_title = title;

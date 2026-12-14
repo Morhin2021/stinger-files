@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use crate::settings::Settings;
 
 /// The single-instance group of the dock.
-pub const APP: &str = "rustyfiles-dock";
+pub const APP: &str = "stingerfiles-dock";
 
 /// What a message on the dock's pipe asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

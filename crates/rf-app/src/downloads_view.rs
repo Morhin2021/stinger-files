@@ -420,7 +420,7 @@ impl DownloadsView {
                     .gap_3()
                     .items_center()
                     .child(div().size(px(28.)).flex().items_center().justify_center().rounded(px(7.)).bg(ember().opacity(0.14)).child(Icon::new(L::ArrowDownToLine).size(px(16.)).text_color(ember())))
-                    .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("HyperDownload"))
+                    .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Stinger Download"))
                     .child(div().flex_1())
                     .when(total > 0, |d| d.child(div().text_lg().font_weight(FontWeight::SEMIBOLD).text_color(ember()).child(crate::transfer_view::speed_text(total as f64))))
                     .child(add)
@@ -610,7 +610,7 @@ impl Render for DownloadsWindow {
                     .h(theme::TITLEBAR_H)
                     .bg(p.titlebar_bg)
                     .border_color(gpui_kit::transparent_black())
-                    .child(h_flex().gap_2().items_center().text_xs().text_color(p.text_secondary).child("HyperDownload")),
+                    .child(h_flex().gap_2().items_center().text_xs().text_color(p.text_secondary).child("Stinger Download")),
             )
             .child(div().flex_1().min_h_0().child(self.view.clone()))
     }
@@ -631,7 +631,7 @@ pub fn open_window(cx: &mut App) {
         ..gpui_kit::component::TitleBar::window_options()
     };
     match cx.open_window(options, |window, cx| {
-        window.set_window_title("HyperDownload");
+        window.set_window_title("Stinger Download");
         let view = cx.new(|cx| DownloadsView::new(true, cx));
         cx.new(|_| DownloadsWindow { view })
     }) {

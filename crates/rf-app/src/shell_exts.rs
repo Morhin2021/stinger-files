@@ -786,7 +786,7 @@ mod tests {
         assert!(path.ends_with("settings.toml"));
         // (the test runner may be handed `RUSTYFILES_CONFIG_DIR`; the name is the fork's, never the official app's)
         if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_none() {
-            assert_eq!(path.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()), Some("rustyfiles"));
+            assert_eq!(path.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()), Some("stingerfiles"));
         }
         let old: crate::settings::MenuPrefs = toml::from_str("shell_submenu = false").unwrap();
         assert!(old.shell_exts.is_empty(), "a file written before SF-006 has no extensions");

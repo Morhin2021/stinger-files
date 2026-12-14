@@ -20,7 +20,7 @@ mod ipc;
 pub(crate) fn log(line: &str) {
     use std::io::Write;
     let Some(base) = std::env::var_os("LOCALAPPDATA") else { return };
-    let dir = std::path::PathBuf::from(base).join("rustyfiles");
+    let dir = std::path::PathBuf::from(base).join("stingerfiles");
     let path = dir.join("dialog.log");
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 << 10) {
         let _ = std::fs::remove_file(&path);

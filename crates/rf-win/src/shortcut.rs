@@ -106,6 +106,31 @@ fn load_link(path: &Path) -> anyhow::Result<(IShellLinkW, IPersistFile)> {
     }
 }
 
+/// The installer creates the shortcut first. Only stamp one that points to this binary.
+pub fn stamp_app_id(path: &Path, id: &str) -> anyhow::Result<()> {
+    use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+    use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+    anyhow::ensure!(path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")));
+    ensure_com();
+    unsafe {
+        // A read-only IPersistFile load also makes the property store read-only.
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        let file: IPersistFile = link.cast()?;
+        let w = wide(path);
+        file.Load(PCWSTR(w.as_ptr()), windows::Win32::System::Com::STGM_READWRITE)?;
+        let mut buf = vec![0u16; 32768];
+        link.GetPath(&mut buf, &mut WIN32_FIND_DATAW::default(), 0)?;
+        let resolved = Path::new(&from_wide(&buf)).canonicalize()?;
+        anyhow::ensure!(resolved == std::env::current_exe()?.canonicalize()?, "different shortcut target: {resolved:?}");
+        let store: IPropertyStore = link.cast()?;
+        store.SetValue(&PKEY_AppUserModel_ID, &PROPVARIANT::from(id))?;
+        store.Commit()?;
+        file.Save(PCWSTR(w.as_ptr()), true)?;
+    }
+    Ok(())
+}
+
 /// Reads everything the Shortcut tab shows from a `.lnk` file.
 pub fn details(path: &Path) -> anyhow::Result<Details> {
     let (link, _file) = load_link(path)?;
@@ -174,6 +199,44 @@ pub fn hotkey_text(hotkey: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sf026_shortcut_stamp_persists_and_rejects_another_target() -> anyhow::Result<()> {
+        use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+        use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantToStringAlloc};
+        use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+        let dir = std::env::temp_dir().join(format!("sf026 link {}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("Stinger Files.lnk");
+        create(&path, &std::env::current_exe()?)?;
+        // Reproduce the original read-only load on this Windows version without saving it.
+        unsafe {
+            let (link, _file) = load_link(&path)?;
+            let store: IPropertyStore = link.cast()?;
+            let set = store.SetValue(&PKEY_AppUserModel_ID, &PROPVARIANT::from("Stinger.Files"));
+            eprintln!("STGM_READ SetValue: {set:?}");
+            if set.is_ok() { eprintln!("STGM_READ Commit: {:?}", store.Commit()); }
+        }
+        for _ in 0..2 {
+            stamp_app_id(&path, "Stinger.Files")?;
+            unsafe {
+                let (link, _file) = load_link(&path)?;
+                let store: IPropertyStore = link.cast()?;
+                let v = store.GetValue(&PKEY_AppUserModel_ID)?;
+                let p = PropVariantToStringAlloc(&v)?;
+                let id = p.to_string();
+                windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+                assert_eq!(id?, "Stinger.Files");
+            }
+        }
+        let foreign = dir.join("Other.lnk");
+        create(&foreign, &dir)?;
+        let before = std::fs::read(&foreign)?;
+        assert!(stamp_app_id(&foreign, "Stinger.Files").is_err());
+        assert_eq!(std::fs::read(&foreign)?, before);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn save_then_details() {

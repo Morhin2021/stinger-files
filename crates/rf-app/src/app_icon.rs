@@ -35,6 +35,7 @@ pub fn reapply(icon: Option<String>) {
 }
 
 fn write(icon: Option<String>) {
+    if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some() { return; }
     std::thread::spawn(move || {
         rf_win::shell::ensure_com();
         let n = rf_win::app_icon::apply(icon.as_deref());

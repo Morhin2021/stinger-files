@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use super::ShowOpts;
 
 /// DirectLook'un tek örnek adı (boru ve kilit).
-pub const APP: &str = "directlook";
+pub const APP: &str = "stinger-directlook";
 
 /// The single-instance name. `RUSTYFILES_LOOK_INSTANCE=<x>` gives a test copy its own
 /// ("directlook-<x>"), so it never talks to the user's running DirectLook.

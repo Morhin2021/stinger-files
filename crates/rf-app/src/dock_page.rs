@@ -1056,7 +1056,7 @@ mod tests {
     #[test]
     fn the_dock_switch_has_its_texts_and_every_text_has_its_english_pair() {
         while_turkish(|| {
-            let en: HashSet<&str> = crate::i18n_en::EN.iter().map(|(k, _)| *k).collect();
+            let en: HashSet<&str> = crate::i18n::translated_titles();
             let has = |text: &str| en.contains(text);
             for e in entries() {
                 if e.field == "dock_enabled" {

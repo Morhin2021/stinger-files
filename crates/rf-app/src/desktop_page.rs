@@ -416,7 +416,7 @@ mod tests {
     #[test]
     fn every_text_has_its_english_pair() {
         while_turkish(|| {
-            let en: HashSet<&str> = crate::i18n_en::EN.iter().map(|(k, _)| *k).collect();
+            let en: HashSet<&str> = crate::i18n::translated_titles();
             let has = |text: &str| en.contains(text);
             for e in entries() {
                 assert!(has(e.title), "no English for the title of {}", e.field);

@@ -297,3 +297,9 @@ on top.
   look (padding, row height, hover, submenu) instead of HyperGlass. A saved
   Menu material choice is kept; on Windows 10 the default falls back to
   Acrylic instead of an opaque popup.
+- SF-026 (local): Stinger Files now runs as `stingerfiles.exe`, with separate
+  settings, logs, Windows identity and instance forwarding. Stinger Download is
+  the name shown for HyperDownload. Before the first launch, close both apps
+  and DirectLook and use `install-stinger.ps1 -MigrateProfile` if you want to
+  copy trusted legacy settings. No existing profile is merged or deleted.
+  Windows defaults and pinned shortcuts are not silently migrated.

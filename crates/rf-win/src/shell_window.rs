@@ -161,7 +161,7 @@ impl IWebBrowserApp_Impl for ShellWindow_Impl {
         not_impl()
     }
     fn Name(&self) -> Result<BSTR> {
-        Ok(BSTR::from("rustyfiles"))
+        Ok(BSTR::from("Stinger Files"))
     }
     fn HWND(&self) -> Result<SHANDLE_PTR> {
         Ok(SHANDLE_PTR(self.hwnd.0 as isize))

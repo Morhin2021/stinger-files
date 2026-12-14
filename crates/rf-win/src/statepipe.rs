@@ -26,8 +26,8 @@ use crate::wide::wide;
 
 /// The pipe's name: per user and session, so two users (or one user's two sessions) never meet.
 pub fn pipe_name() -> String {
-    let user = std::env::var("USERNAME").unwrap_or_default().to_lowercase();
-    format!(r"\\.\pipe\rustyfiles-state-{user}-{}", crate::single_instance::session_id())
+    let (_, pipe) = crate::single_instance::names_for(&crate::single_instance::instance_name());
+    format!("{pipe}-state-{}", crate::single_instance::session_id())
 }
 
 /// The security descriptor: full access for the user (by SID), SYSTEM and administrators; nobody else.

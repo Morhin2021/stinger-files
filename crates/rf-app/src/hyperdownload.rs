@@ -56,10 +56,14 @@ pub fn register_host_with(settings: &crate::settings::Settings) {
     let host = host_file(settings, &data, me.as_deref());
     let _ = std::fs::write(dir.join("host.json"), serde_json::to_vec_pretty(&host).unwrap_or_default());
     let origins: Vec<String> = EXTENSION_IDS.iter().map(|id| format!("chrome-extension://{id}/")).collect();
-    let manifest = json!({ "name": HOST_NAME, "description": "HyperDownload, the download manager of rustyfiles", "path": exe, "type": "stdio", "allowed_origins": origins });
+    let manifest = json!({ "name": HOST_NAME, "description": "Stinger Download", "path": exe, "type": "stdio", "allowed_origins": origins });
     let manifest_path = dir.join("native-host.json");
     // a copy with settings of its own (a test copy) never points the user's browsers at its add-on
     let test_copy = std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some_and(|d| !d.is_empty());
+    if !test_copy && foreign_host(&manifest_path) {
+        log::warn!("Stinger Download: another installation owns the browser host");
+        return;
+    }
     if !test_copy {
         // The add-on's own registration FIRST, and waited for: Firefox's host, "Open with" for .torrent files and magnet links
         // when nothing else takes them (HyperDownload issues 6 and 7). It also writes the browsers' manifest, with the extension
@@ -117,6 +121,7 @@ pub fn unregister_host() {
     }
     // the add-on's own entries first, while its program is still there (Firefox's host, "Open with", the magnet handler it set)
     if let Some(exe) = crate::addons::program(ID) {
+        if foreign_host(&exe.with_file_name("native-host.json")) { return; }
         let mut cmd = std::process::Command::new(&exe);
         cmd.arg("--unregister");
         #[cfg(windows)]
@@ -132,13 +137,21 @@ pub fn unregister_host() {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
         }
-    }
+    } else { return; }
     for key in HOST_KEYS {
         // (opened for writing: `open` alone gives a read-only key, and removing under it failed quietly)
         if let Ok(k) = windows_registry::CURRENT_USER.options().read().write().open(key) {
             let _ = k.remove_tree(HOST_NAME);
         }
     }
+}
+
+// The external extension requires this exact host ID. Don't take it from another install.
+fn foreign_host(manifest: &Path) -> bool {
+    HOST_KEYS.iter().any(|key| {
+        windows_registry::CURRENT_USER.open(format!("{key}\\{HOST_NAME}"))
+            .and_then(|k| k.get_string("")).is_ok_and(|s| !s.eq_ignore_ascii_case(&manifest.to_string_lossy()))
+    })
 }
 
 /// A browser the extension can be loaded into by hand: its name and its program.
@@ -291,7 +304,7 @@ pub fn connect() -> Result<Rpc, Unavailable> {
             return Ok(r);
         }
     }
-    Err(Unavailable::NoAnswer("HyperDownload did not start".into()))
+    Err(Unavailable::NoAnswer("Stinger Download did not start".into()))
 }
 
 /// Downloads in progress by their unfinished file (`<file>.hdpart`): the share done, for that file's icon in its folder.

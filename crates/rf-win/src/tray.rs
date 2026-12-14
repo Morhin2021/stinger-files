@@ -199,7 +199,7 @@ fn run_commands(hwnd: HWND) {
                 remove_icon(hwnd);
             }
             Cmd::Notify { title, body } => {
-                let temporary = ensure_icon(hwnd, "rustyfiles") && STATE.with(|s| s.borrow().0.is_none());
+                let temporary = ensure_icon(hwnd, "Stinger Files") && STATE.with(|s| s.borrow().0.is_none());
                 let mut nid = base(hwnd);
                 nid.uFlags = NIF_INFO;
                 nid.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;

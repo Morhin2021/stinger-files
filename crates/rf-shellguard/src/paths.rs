@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::statefile::ShellStateFile;
 
-pub const HOST_FILE: &str = "rustyfiles.exe";
+pub const HOST_FILE: &str = "stingerfiles.exe";
 
 /// The folder holding `shell-state.json`: `--state-dir`, else `RUSTYFILES_CONFIG_DIR` (tests, portable use),
 /// else `%APPDATA%\rustyfiles`, the same place the app keeps its settings.
@@ -17,7 +17,7 @@ pub fn state_dir(arg: Option<&Path>, env: &dyn Fn(&str) -> Option<OsString>) -> 
         return PathBuf::from(d);
     }
     match env("APPDATA").filter(|d| !d.is_empty()) {
-        Some(d) => PathBuf::from(d).join("rustyfiles"),
+        Some(d) => PathBuf::from(d).join("stingerfiles"),
         // No APPDATA (it should always be set at sign-in): next to the guard.
         None => PathBuf::from("."),
     }
@@ -62,9 +62,9 @@ mod tests {
         assert_eq!(state_dir(Some(Path::new("D:\\x")), &env), PathBuf::from("D:\\x"));
         assert_eq!(state_dir(None, &env), PathBuf::from("C:\\cfg"));
         let env = env_of(&[("APPDATA", "C:\\roaming")]);
-        assert_eq!(state_dir(None, &env), PathBuf::from("C:\\roaming").join("rustyfiles"));
+        assert_eq!(state_dir(None, &env), PathBuf::from("C:\\roaming").join("stingerfiles"));
         let env = env_of(&[("RUSTYFILES_CONFIG_DIR", ""), ("APPDATA", "C:\\roaming")]);
-        assert_eq!(state_dir(Some(Path::new("")), &env), PathBuf::from("C:\\roaming").join("rustyfiles"));
+        assert_eq!(state_dir(Some(Path::new("")), &env), PathBuf::from("C:\\roaming").join("stingerfiles"));
         assert_eq!(state_dir(None, &env_of(&[])), PathBuf::from("."));
     }
 

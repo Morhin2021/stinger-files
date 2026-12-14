@@ -936,3 +936,34 @@ Files: `crates/rf-app/src/settings.rs`. Tests:
 `popup_material_automatic_preserves_host_and_explorer_appearance` (Mica Alt and
 its Windows 10 fallback). No change to the renderer, the SF-025-C cache/resize
 path, the pinned rows, the archive dialog or the Send to removal.
+
+## SF-026 — Windows identity and optional profile copy (local)
+
+The old fork shared a binary name, IPC groups, profile roots and registration
+identifiers with upstream. `rf-app/{Cargo.toml,build.rs,rustyfiles.rc}` now build
+`stingerfiles.exe` (Stinger Files); presentation translations are generated at
+build time, preserving translation IDs, URLs, `rustyfiles_dialog.dll` and
+`rustyfiles-shellguard.exe`. `rf-core/src/history.rs`, workspace, add-ons and
+downloads UI say Stinger Download. No changes to the engine, graphics or menu layout.
+
+`rf-app/src/{settings,stinger_profile,installer,lib}.rs`, `rf-win` (single_instance,
+statepipe, shortcut, default_fm, dialog_reg, dialogs), rf-dialog, rf-shellguard,
+rf-elevate and `scripts/install-stinger.ps1` split local/roaming roots, taskbar,
+shortcuts, registration and IPC. Only the registered copy of the COM DLL has the
+new name. See `STINGER_MIGRATION.md` before installation. Keep old env vars,
+CLI, serialized location/action keys and native add-on protocol for compatibility.
+Preserve `STINGER_FORK`, upstream notifications, copyright and MIT attribution.
+
+Inventory at 6a7d553d: case-insensitive tracked-file search for
+`rusty[ _-]?files|hyper[ -]?download` covered 351 crate files, 35 docs,
+14 scripts, 9 tools, 91 macOS and 20 vendor files plus metadata/root files.
+Do not rebrand historical release records, upstream CI, vendor or macOS here.
+Future Windows zip: `stinger-files-<version>-win-x64.zip`, new main exe,
+DirectLook, existing DLL and guard filenames, installer, VERSION, licence and notes.
+
+Tests: `stinger_profile::tests` (copy, corrupt settings, conflict, simultaneous
+attempts), i18n and Dock/desktop coverage, scratch Windows registrations, SF-025
+archive/menu tests; see `BENCHMARKS.md` for failures and scope. No push or release.
+`rf-win/src/shortcut.rs`: a read-only ShellLink denied the AppUserModelID write;
+use STGM_READWRITE for `--stinger-stamp-link` only. Regression test:
+`sf026_shortcut_stamp_persists_and_rejects_another_target`.

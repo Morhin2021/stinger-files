@@ -42,6 +42,28 @@ fn build_info() {
     }
 }
 
+#[path = "src/i18n_en.rs"]
+mod i18n_en;
+
+// SF-026: only presentation strings, never translation keys, URLs or data files.
+fn display_text(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some((before, after)) = rest.split_once("rustyfiles") {
+        out.push_str(before);
+        out.push_str(if after.starts_with(".com") || after.starts_with('_') || after.starts_with("-shellguard.exe") || before.ends_with('/') {
+            "rustyfiles"
+        } else if after.starts_with(" --") || after.starts_with(".log") || after.starts_with(".exe") || after.starts_with('\\') {
+            "stingerfiles"
+        } else {
+            "Stinger Files"
+        });
+        rest = after;
+    }
+    out.push_str(rest);
+    out.replace("HyperDownload", "Stinger Download").replace("Rusty Files", "Stinger Files")
+}
+
 /// `locales/<code>.json` (UI translations, `{"<id>": "text"}`) embedded as
 /// `LOCALES: &[(code, json)]`, sorted by code. Files starting with "_" are not locales.
 fn locales() {
@@ -63,9 +85,22 @@ fn locales() {
     // twice (6.8 MB more in rustyfiles.exe and in directlook.exe, seen in 0.9.8 against 0.9.4, and a start some 14 ms longer: issue 289).
     let mut out = String::from("pub static LOCALES: &[(&str, &str)] = &[\n");
     for (code, path) in &found {
-        out += &format!("    ({code:?}, include_str!({:?})),\n", path.display().to_string());
+        let json = std::fs::read_to_string(path).expect("read locale");
+        out += &format!("    ({code:?}, {:?}),\n", display_text(&json));
     }
     out += "];\n";
+    println!("cargo:rerun-if-changed=src/i18n_en.rs");
+    out += "fn branded(s: &'static str) -> &'static str { match s {\n";
+    let mut seen = std::collections::BTreeSet::new();
+    for &(tr, en) in i18n_en::EN {
+        for s in [tr, en] {
+            let shown = display_text(s);
+            if shown != s && seen.insert(s) {
+                out += &format!("{s:?} => {shown:?},\n");
+            }
+        }
+    }
+    out += "_ => s } }\n";
     let dest = std::path::Path::new(&std::env::var("OUT_DIR").unwrap()).join("locales.rs");
     std::fs::write(dest, out).expect("write locales.rs");
 }
@@ -91,7 +126,7 @@ fn main() {
         let _ = std::fs::create_dir_all(&out_assets);
         let _ = std::fs::copy(dir.join("assets/stinger.ico"), out_assets.join("stinger.ico"));
         let _ = std::fs::copy(dir.join("assets/directlook.ico"), out_assets.join("directlook.ico"));
-        for (rc, bin) in [("rustyfiles.rc", "rustyfiles"), ("directlook.rc", "directlook")] {
+        for (rc, bin) in [("rustyfiles.rc", "stingerfiles"), ("directlook.rc", "directlook")] {
             let text = std::fs::read_to_string(dir.join(rc)).expect("read .rc")
                 .replace("0,1,0,0", &commas)
                 .replace("\"0.1.0\"", &format!("\"{ver}\""));

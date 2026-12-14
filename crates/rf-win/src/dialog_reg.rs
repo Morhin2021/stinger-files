@@ -6,7 +6,7 @@
 use windows_registry::CURRENT_USER;
 
 pub const CLASSES: &str = r"Software\Classes";
-pub const DLL_NAME: &str = "rustyfiles_dialog.dll";
+pub const DLL_NAME: &str = "stingerfiles_dialog.dll";
 const CLSIDS: [&str; 2] = ["{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}", "{C0B4E2F3-BA21-4773-8DBA-335EC946EB8B}"];
 
 fn server_key(classes_root: &str, clsid: &str) -> String {
@@ -18,12 +18,13 @@ fn registered(classes_root: &str, clsid: &str) -> Option<String> {
 }
 
 fn ours(path: &str) -> bool {
-    path.to_lowercase().ends_with(DLL_NAME)
+    std::path::Path::new(path).file_name().is_some_and(|n| n.eq_ignore_ascii_case(DLL_NAME))
 }
 
 /// Points both classes at `dll`.
 pub fn enable(dll: &str, classes_root: &str) -> anyhow::Result<()> {
     anyhow::ensure!(std::path::Path::new(dll).exists(), "{dll} not found");
+    anyhow::ensure!(registered_paths(classes_root).iter().all(|p| p.is_empty() || ours(p)), "Another application owns Open/Save dialogs");
     for c in CLSIDS {
         let k = CURRENT_USER.create(server_key(classes_root, c))?;
         k.set_string("", dll)?;
@@ -113,6 +114,7 @@ mod tests {
         // someone else's server stays
         let k = CURRENT_USER.create(server_key(&root, CLSIDS[0])).unwrap();
         k.set_string("", r"C:\Other\dialog.dll").unwrap();
+        assert!(enable(&moved, &root).is_err());
         disable(&root).unwrap();
         assert!(registered(&root, CLSIDS[0]).is_some());
         let _ = CURRENT_USER.remove_tree(format!(r"Software\rustyfiles-dlg-test-{}", std::process::id()));

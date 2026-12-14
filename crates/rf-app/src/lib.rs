@@ -56,6 +56,7 @@ pub mod look;
 mod image_cache;
 mod installer;
 mod stinger;
+mod stinger_profile;
 mod open_rules_page;
 mod ops;
 mod multi_rename;
@@ -219,7 +220,7 @@ pub(crate) enum DialogReg {
 /// instead, is removed. Returns whether the registration changed.
 pub(crate) fn dialog_registration(mode: DialogReg) -> anyhow::Result<bool> {
     use rf_win::dialog_reg as reg;
-    let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or_else(|| anyhow::anyhow!("no LOCALAPPDATA"))?).join("rustyfiles").join("dialog");
+    let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or_else(|| anyhow::anyhow!("no LOCALAPPDATA"))?).join("stingerfiles").join("dialog");
     // nothing of ours registered and no copies kept: nothing to follow, and no folder is made (issue 657: the portable copy made
     // %LocalAppData%\rustyfiles at every start)
     if mode == DialogReg::Follow && !root.exists() && !reg::any_ours(reg::CLASSES) {
@@ -233,7 +234,7 @@ pub(crate) fn dialog_registration(mode: DialogReg) -> anyhow::Result<bool> {
             reg::enable(dll, reg::CLASSES)?;
             true
         }
-        (DialogReg::Enable, None) => anyhow::bail!("{} could not be copied from next to rustyfiles.exe", reg::DLL_NAME),
+        (DialogReg::Enable, None) => anyhow::bail!("rustyfiles_dialog.dll could not be copied from next to stingerfiles.exe"),
         (DialogReg::Follow, Some(dll)) => reg::point_to(dll, reg::CLASSES),
         (DialogReg::Follow, None) => false,
     };
@@ -296,7 +297,8 @@ mod dialog_copy_tests {
 /// This build's copy of the dialog DLL under `root` (made when missing), with `rustyfiles-exe.txt` beside it.
 fn dialog_copy(root: &std::path::Path) -> Option<String> {
     let exe = std::env::current_exe().ok()?;
-    let src = exe.with_file_name(rf_win::dialog_reg::DLL_NAME);
+    // Keep the Cargo/DLL ABI name in the zip but register only a fork-specific copy.
+    let src = exe.with_file_name("rustyfiles_dialog.dll");
     let meta = std::fs::metadata(&src).ok()?;
     let stamp = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
     let dir = root.join(format!("{}-{:x}-{:x}", env!("CARGO_PKG_VERSION"), meta.len(), stamp));
@@ -678,6 +680,18 @@ pub(crate) fn start_mark(step: &str) {
 }
 
 pub fn main() {
+    match std::env::args_os().nth(1).as_deref().and_then(|s| s.to_str()) {
+        Some("--stinger-import-profile") => std::process::exit(stinger_profile::import()),
+        Some("--stinger-stamp-link") => {
+            let Some(path) = std::env::args_os().nth(2) else { std::process::exit(2) };
+            if let Err(e) = rf_win::shortcut::stamp_app_id(std::path::Path::new(&path), installer::APP_ID) {
+                eprintln!("Stinger Files shortcut: {e:#}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        _ => {}
+    }
     start_mark("main");
     wait_for_the_old_one();
     // Not in the installation folder: the updater renames it, and Windows refuses while it is a working directory of this process

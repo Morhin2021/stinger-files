@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "rustyfiles"
+name = "stingerfiles"
 path = "src/main.rs"
 
 [[bin]]

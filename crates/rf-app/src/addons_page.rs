@@ -379,7 +379,8 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
             }
             (None, None) => div().into_any_element(),
         };
-        out.push(card(p, L::Download, &info.name, Some(&desc), control));
+        let name = if info.id == "hyperdownload" { "Stinger Download" } else { &info.name };
+        out.push(card(p, L::Download, name, Some(&desc), control));
         if id == crate::hyperdownload::ID && have.is_some() {
             out.push(download_folder_card(p, cx));
             out.extend(extension_card(&info, p, cx));

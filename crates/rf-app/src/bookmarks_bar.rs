@@ -588,7 +588,7 @@ impl Workspace {
             let picked = rf_win::dialogs::pick(
                 owner,
                 t!("Yer imlerini dışa aktar"),
-                rf_win::dialogs::Pick::Save { filters: &filters, default_name: "rustyfiles-bookmarks.html" },
+                rf_win::dialogs::Pick::Save { filters: &filters, default_name: "stingerfiles-bookmarks.html" },
             );
             if let Some(path) = picked
                 && let Err(e) = std::fs::write(&path, html)

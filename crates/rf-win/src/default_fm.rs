@@ -24,6 +24,10 @@ fn set_command(base: &Key, sub: &str, command: &str) -> anyhow::Result<()> {
 
 /// Registers `exe` under `classes_root` (normally `CLASSES`; tests pass a scratch key).
 pub fn enable(exe: &str, classes_root: &str) -> anyhow::Result<()> {
+    for verb in [r"Folder\shell\open", r"Folder\shell\explore", &format!(r"{WIN_E_CLSID}\shell\opennewwindow")] {
+        anyhow::ensure!(!verb_command(classes_root, verb).is_some_and(|s| !s.is_empty() && !our_command(&s)),
+            "Another application owns {verb}");
+    }
     let base = CURRENT_USER.create(classes_root)?;
     let cmd = format!("\"{exe}\" \"%1\"");
     set_command(&base, r"Folder\shell\open\command", &cmd)?;
@@ -36,9 +40,9 @@ pub fn enable(exe: &str, classes_root: &str) -> anyhow::Result<()> {
 /// Archive types rustyfiles browses, offered in Windows' Default apps and "Open with". Which
 /// app opens them is the user's choice (Windows keeps it signed; no program may set it).
 pub const ARCHIVE_EXTS: [&str; 9] = [".zip", ".7z", ".rar", ".tar", ".tgz", ".txz", ".tzst", ".tbz2", ".tbz"];
-const PROGID: &str = "rustyfiles.Archive";
+const PROGID: &str = "StingerFiles.Archive";
 /// Name under RegisteredApplications (`ms-settings:defaultapps?registeredAppUser=rustyfiles`).
-pub const APP_NAME: &str = "rustyfiles";
+pub const APP_NAME: &str = "StingerFiles";
 
 /// `Software` for `Software\Classes` (tests use a scratch root).
 fn software_root(classes_root: &str) -> &str {
@@ -59,16 +63,16 @@ pub fn register_app(exe: &str, classes_root: &str) -> anyhow::Result<()> {
     base.create(format!(r"{PROGID}\shell\open\command"))?.set_string("", format!("\"{exe}\" \"%1\""))?;
     // the name and icon "Open with" / Default apps show for this handler
     let app = base.create(format!(r"{PROGID}\Application"))?;
-    app.set_string("ApplicationName", "rustyfiles")?;
+    app.set_string("ApplicationName", "Stinger Files")?;
     app.set_string("ApplicationIcon", format!("\"{exe}\",0"))?;
-    app.set_string("ApplicationCompany", "rustyfiles")?;
+    app.set_string("ApplicationCompany", "Stinger Files")?;
     for e in ARCHIVE_EXTS {
         base.create(format!(r"{e}\OpenWithProgids"))?.set_string(PROGID, "")?;
     }
     let root = software_root(classes_root);
-    let caps_path = format!(r"{root}\rustyfiles\Capabilities");
+    let caps_path = format!(r"{root}\StingerFiles\Capabilities");
     let caps = CURRENT_USER.create(&caps_path)?;
-    caps.set_string("ApplicationName", "rustyfiles")?;
+    caps.set_string("ApplicationName", "Stinger Files")?;
     caps.set_string("ApplicationDescription", "Hızlı dosya yöneticisi")?;
     let fa = caps.create("FileAssociations")?;
     for e in ARCHIVE_EXTS {
@@ -87,7 +91,7 @@ fn unregister_app(classes_root: &str) {
         }
     }
     let root = software_root(classes_root);
-    let _ = CURRENT_USER.remove_tree(format!(r"{root}\rustyfiles"));
+    let _ = CURRENT_USER.remove_tree(format!(r"{root}\StingerFiles\Capabilities"));
     if let Ok(k) = CURRENT_USER.open(format!(r"{root}\RegisteredApplications")) {
         let _ = k.remove_value(APP_NAME);
     }
@@ -107,7 +111,13 @@ fn verb_command(classes_root: &str, verb: &str) -> Option<String> {
 }
 
 fn ours(classes_root: &str, verb: &str) -> bool {
-    verb_command(classes_root, verb).is_some_and(|v| v.to_lowercase().contains("rustyfiles"))
+    verb_command(classes_root, verb).is_some_and(|v| our_command(&v))
+}
+
+fn our_command(command: &str) -> bool {
+    let s = command.trim_start();
+    let exe = s.strip_prefix('"').and_then(|v| v.split('"').next()).or_else(|| s.split_whitespace().next());
+    exe.and_then(|v| std::path::Path::new(v).file_name()).is_some_and(|n| n.eq_ignore_ascii_case("stingerfiles.exe"))
 }
 
 /// Our old archive verb overrides go (another app's own ones stay).
@@ -166,7 +176,7 @@ pub fn other_folder_handler(classes_root: &str) -> Option<OtherHandler> {
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| "open".into());
     let command = verb_command(classes_root, &format!(r"Directory\shell\{verb}"))?;
-    if command.to_lowercase().contains("rustyfiles") {
+    if our_command(&command) {
         return None;
     }
     let program = program_of(&command);
@@ -176,7 +186,7 @@ pub fn other_folder_handler(classes_root: &str) -> Option<OtherHandler> {
 
 /// Where the other handler's values are kept while ours stand in their place (see [`take_over_folders`]).
 fn backup_key(classes_root: &str) -> String {
-    format!(r"{}\rustyfiles\FolderHandlerBackup", software_root(classes_root))
+    format!(r"{}\StingerFiles\FolderHandlerBackup", software_root(classes_root))
 }
 
 /// Puts our command in the place of another program's folder handler (`Directory\shell`), keeping its values to be put back by
@@ -198,6 +208,7 @@ pub fn take_over_folders(exe: &str, classes_root: &str) -> anyhow::Result<()> {
 
 /// Puts back what [`take_over_folders`] replaced (nothing when it never ran).
 fn give_back_folders(classes_root: &str) {
+    if !ours(classes_root, r"Directory\shell\open") { return; }
     let Ok(backup) = CURRENT_USER.open(backup_key(classes_root)) else { return };
     if backup.get_string("Saved").is_err() {
         return;
@@ -221,9 +232,10 @@ fn give_back_folders(classes_root: &str) {
 /// had taken its place.
 pub fn disable(classes_root: &str) -> anyhow::Result<()> {
     let base = CURRENT_USER.create(classes_root)?;
-    for sub in [r"Folder\shell\open", r"Folder\shell\explore", WIN_E_CLSID] {
-        // missing keys are fine
-        let _ = base.remove_tree(sub);
+    for sub in [r"Folder\shell\open", r"Folder\shell\explore", &format!(r"{WIN_E_CLSID}\shell\opennewwindow")] {
+        if ours(classes_root, sub) {
+            let _ = base.remove_tree(sub);
+        }
     }
     give_back_folders(classes_root);
     remove_archive_verbs(classes_root);
@@ -235,7 +247,7 @@ pub fn is_enabled(classes_root: &str) -> bool {
     CURRENT_USER
         .open(format!(r"{classes_root}\Folder\shell\open\command"))
         .and_then(|k| k.get_string(""))
-        .map(|v| v.to_lowercase().contains("rustyfiles"))
+        .map(|v| our_command(&v))
         .unwrap_or(false)
 }
 
@@ -247,7 +259,7 @@ pub fn registered_exe(classes_root: &str) -> Option<std::path::PathBuf> {
         Some(rest) => rest.split('"').next()?,
         None => v.split(' ').next()?,
     };
-    exe.to_lowercase().contains("rustyfiles").then(|| exe.into())
+    our_command(v).then(|| exe.into())
 }
 
 /// While we are the default, a registered exe that no longer exists (moved, rebuilt elsewhere,
@@ -264,7 +276,7 @@ pub fn heal(current: &str, classes_root: &str) -> bool {
     match registered_exe(classes_root) {
         Some(old) if !old.exists() => enable(current, classes_root).is_ok(),
         Some(_) => false,
-        None if verb_command(classes_root, r"Folder\shell\explore").is_some_and(|c| c.to_lowercase().contains("rustyfiles")) => {
+        None if ours(classes_root, r"Folder\shell\explore") => {
             enable(current, classes_root).is_ok()
         }
         None => false,
@@ -281,7 +293,7 @@ pub fn should_forward_to_explorer(arg: &str) -> bool {
 /// argument we hand to it can come straight back (a server root like `\\nas`, a folder that
 /// looked like a file). Forwards are remembered for a few seconds to break such a loop.
 fn forward_log() -> std::path::PathBuf {
-    std::env::temp_dir().join("rustyfiles-forward.txt")
+    std::env::temp_dir().join("stingerfiles-forward.txt")
 }
 
 fn now_ms() -> u128 {
@@ -325,9 +337,9 @@ mod tests {
         base.create(r"Directory\shell\open\command").unwrap().set_string("", r#""E:\apps\fpilot\FPilot.exe" "%1""#).unwrap();
         let h = other_folder_handler(&root).unwrap();
         assert_eq!(h.program, Some(std::path::PathBuf::from(r"E:\apps\fpilot\FPilot.exe")));
-        take_over_folders(r"C:\x\rustyfiles.exe", &root).unwrap();
+        take_over_folders(r"C:\x\stingerfiles.exe", &root).unwrap();
         assert_eq!(other_folder_handler(&root), None, "ours now");
-        take_over_folders(r"C:\x\rustyfiles.exe", &root).unwrap();
+        take_over_folders(r"C:\x\stingerfiles.exe", &root).unwrap();
         disable(&root).unwrap();
         assert_eq!(other_folder_handler(&root).map(|h| h.command), Some(r#""E:\apps\fpilot\FPilot.exe" "%1""#.to_string()), "the first program's own command back");
         let _ = CURRENT_USER.remove_tree(root.trim_end_matches(r"\Classes"));
@@ -338,21 +350,21 @@ mod tests {
     #[test]
     fn enable_disable_in_scratch_key() {
         let root = format!(r"Software\rustyfiles-test-{}\Classes", std::process::id());
-        enable(r"C:\x\rustyfiles.exe", &root).unwrap();
+        enable(r"C:\x\stingerfiles.exe", &root).unwrap();
         assert!(is_enabled(&root));
         let k = CURRENT_USER.open(format!(r"{root}\{WIN_E_CLSID}\shell\opennewwindow\command")).unwrap();
-        assert_eq!(k.get_string("").unwrap(), "\"C:\\x\\rustyfiles.exe\"");
+        assert_eq!(k.get_string("").unwrap(), "\"C:\\x\\stingerfiles.exe\"");
         // Windows' own archive handlers stay Explorer's
         assert!(!ARCHIVE_VERBS.iter().any(|v| ours(&root, v)));
-        assert!(app_registered(r"C:\x\rustyfiles.exe", &root));
-        let fa = CURRENT_USER.open(format!(r"Software\rustyfiles-test-{}\rustyfiles\Capabilities\FileAssociations", std::process::id())).unwrap();
+        assert!(app_registered(r"C:\x\stingerfiles.exe", &root));
+        let fa = CURRENT_USER.open(format!(r"Software\rustyfiles-test-{}\StingerFiles\Capabilities\FileAssociations", std::process::id())).unwrap();
         assert_eq!(fa.get_string(".zip").unwrap(), PROGID);
         // an older registration: its archive verb overrides go
         let base = CURRENT_USER.create(&root).unwrap();
-        set_command(&base, &format!(r"{}\command", ARCHIVE_VERBS[1]), r#""C:\x\rustyfiles.exe" "%1""#).unwrap();
-        assert!(add_archives(r"C:\x\rustyfiles.exe", &root));
+        set_command(&base, &format!(r"{}\command", ARCHIVE_VERBS[1]), r#""C:\x\stingerfiles.exe" "%1""#).unwrap();
+        assert!(add_archives(r"C:\x\stingerfiles.exe", &root));
         assert!(!ours(&root, ARCHIVE_VERBS[1]));
-        assert!(!add_archives(r"C:\x\rustyfiles.exe", &root)); // nothing left to do
+        assert!(!add_archives(r"C:\x\stingerfiles.exe", &root)); // nothing left to do
         // the open verb lost while the explore verb is ours: written again whole (issue 97)
         let _ = base.remove_tree(r"Folder\shell\open\command");
         assert!(!is_enabled(&root));
@@ -361,7 +373,7 @@ mod tests {
         disable(&root).unwrap();
         assert!(!is_enabled(&root));
         assert!(!ARCHIVE_VERBS.iter().any(|v| ours(&root, v)));
-        assert!(!app_registered(r"C:\x\rustyfiles.exe", &root));
+        assert!(!app_registered(r"C:\x\stingerfiles.exe", &root));
         assert!(CURRENT_USER.open(format!(r"{root}\{PROGID}")).is_err());
         // another app's archive verb survives
         set_command(&base, &format!(r"{}\command", ARCHIVE_VERBS[0]), r"C:\7z\7zFM.exe %1").unwrap();
@@ -376,10 +388,11 @@ mod tests {
     fn heals_a_missing_exe() {
         let root = format!(r"Software\rustyfiles-heal-{}\Classes", std::process::id());
         let me = std::env::current_exe().unwrap().display().to_string();
-        enable(r"C:\yok\rustyfiles.exe", &root).unwrap();
-        assert_eq!(registered_exe(&root), Some(std::path::PathBuf::from(r"C:\yok\rustyfiles.exe")));
+        enable(r"C:\yok\stingerfiles.exe", &root).unwrap();
+        assert_eq!(registered_exe(&root), Some(std::path::PathBuf::from(r"C:\yok\stingerfiles.exe")));
         // current_exe is a test binary: name it like the app for the "is it ours" check
-        let fake = std::env::temp_dir().join(format!("rustyfiles-heal-{}.exe", std::process::id()));
+        let fake = std::env::temp_dir().join(format!("sf-heal-{}", std::process::id())).join("stingerfiles.exe");
+        std::fs::create_dir_all(fake.parent().unwrap()).unwrap();
         std::fs::copy(&me, &fake).unwrap();
         assert!(heal(&fake.display().to_string(), &root));
         assert_eq!(registered_exe(&root), Some(fake.clone()));

@@ -72,7 +72,7 @@ fn fill_new(root: &Path, dir: &Path) {
     if let Some(prev) = newest_sibling_data(root) {
         log::info!("portable: settings taken from {}", prev.display());
         first_fill(&prev, dir);
-    } else if let Some(old) = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("rustyfiles")) {
+    } else if let Some(old) = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("stingerfiles")) {
         first_fill(&old, dir);
     }
 }
@@ -126,7 +126,7 @@ pub fn mark_window(hwnd: isize, app_id: &str) {
         unsafe {
             store.SetValue(&PKEY_AppUserModel_ID, &PROPVARIANT::from(app_id))?;
             store.SetValue(&PKEY_AppUserModel_RelaunchCommand, &PROPVARIANT::from(command.as_str()))?;
-            store.SetValue(&PKEY_AppUserModel_RelaunchDisplayNameResource, &PROPVARIANT::from("rustyfiles"))?;
+            store.SetValue(&PKEY_AppUserModel_RelaunchDisplayNameResource, &PROPVARIANT::from("Stinger Files"))?;
             store.SetValue(&PKEY_AppUserModel_RelaunchIconResource, &PROPVARIANT::from(icon.as_str()))?;
             store.Commit()
         }

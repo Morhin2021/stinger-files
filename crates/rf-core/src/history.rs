@@ -119,7 +119,7 @@ impl Location {
             Location::Shell { parsing, name } if name.is_empty() => shell_last_segment(parsing).to_string(),
             Location::Shell { name, .. } => name.clone(),
             Location::DiskUsage(p) => format!("Disk kullanımı — {}", display_name(p)),
-            Location::Downloads => "HyperDownload".into(),
+            Location::Downloads => "Stinger Download".into(),
             Location::Path(p) => display_name(p),
         }
     }

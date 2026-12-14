@@ -26,7 +26,7 @@ use crate::wide::wide;
 /// the same reason: after an update the old main app that is still running sends `stop`, `reload` and `ping` to the name it knows, and
 /// a dock that listens under a new one would be deaf to it (and a second dock would be started beside it). Two sessions can still not
 /// meet, because every other session carries its number.
-const SESSION_SCOPED: &[&str] = &["rustyfiles-dock"];
+const SESSION_SCOPED: &[&str] = &["stingerfiles-dock"];
 
 /// The sessions that keep the old, session-less names of the scoped groups.
 const LEGACY_SESSIONS: u32 = 1;
@@ -151,8 +151,8 @@ pub fn acquire(message: &str) -> Role {
 /// receives from, the user's.
 pub fn instance_name() -> String {
     match std::env::var("RUSTYFILES_INSTANCE") {
-        Ok(n) if !n.is_empty() => format!("rustyfiles-{n}"),
-        _ => "rustyfiles".to_string(),
+        Ok(n) if !n.is_empty() => format!("stingerfiles-instance-{n}"),
+        _ => "stingerfiles".to_string(),
     }
 }
 
@@ -330,6 +330,9 @@ mod app_tests {
     #[test]
     fn apps_have_separate_names() {
         let (m1, p1) = names_for("rustyfiles");
+        let (fork_mutex, fork_pipe) = names_for(&instance_name());
+        assert_ne!(fork_mutex, m1);
+        assert_ne!(fork_pipe, p1);
         let (m2, p2) = names_for("directlook");
         assert_ne!(m1, m2);
         assert_ne!(p1, p2);
@@ -338,19 +341,19 @@ mod app_tests {
 
     #[test]
     fn the_shell_host_group_is_told_apart_by_session_and_the_others_are_not() {
-        let (m1, p1) = names_in_session("rustyfiles-dock", 1);
-        let (m2, p2) = names_in_session("rustyfiles-dock", 2);
-        let (m3, p3) = names_in_session("rustyfiles-dock", 3);
+        let (m1, p1) = names_in_session("stingerfiles-dock", 1);
+        let (m2, p2) = names_in_session("stingerfiles-dock", 2);
+        let (m3, p3) = names_in_session("stingerfiles-dock", 3);
         assert_ne!(p1, p2, "a pipe is machine-wide: it must carry the session");
         assert_ne!(p2, p3);
         assert_ne!(m1, m2);
         assert_ne!(m2, m3);
         assert!(m1.starts_with("Local\\"), "the mutex stays in the per-session namespace");
         // the console session keeps the name an older copy computes, so that an old main app still reaches a newer dock
-        assert_eq!(names_in_session("rustyfiles-dock", 0), (m1.clone(), p1.clone()));
+        assert_eq!(names_in_session("stingerfiles-dock", 0), (m1.clone(), p1.clone()));
         assert!(!p1.contains("-s1"), "{p1}");
         // the same session, the same name: a second --dock or --shell finds the first
-        assert_eq!(names_in_session("rustyfiles-dock", 1), (m1, p1));
+        assert_eq!(names_in_session("stingerfiles-dock", 1), (m1, p1));
         // the main app and DirectLook keep the names older copies know
         assert_eq!(names_in_session("rustyfiles", 1), names_in_session("rustyfiles", 2));
         assert_eq!(names_in_session("directlook", 1), names_in_session("directlook", 5));

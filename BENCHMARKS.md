@@ -620,3 +620,32 @@ Release build `%TEMP%\opencode\sf025d-rel-232529\rustyfiles.exe`, SHA-256
 `128078BAFF9F4EB27CE36CA7BF59EDE4DF993CA859AB73CA789F9533145CAA80`: a fresh
 profile wrote `menu_material = "micaalt"`; the isolated main window responded
 and exited 0, log without ERROR or panic.
+
+### SF-026 — identity / migration, 2026-12-14
+
+One isolated `cargo test --locked --no-fail-fast -p rf-app -p rf-win -p rf-core
+-p rf-dialog -p rf-shellguard -p rf-elevate -p rf-archive -- --test-threads=1`:
+4764 passed, 8 failed, 62 ignored, exit 101 (`%TEMP%\opencode\sf026-regression.log`).
+App 1346/5/18, Win 2491/3/41, archive 99/0/3, core 481, dialog 15, elevate 6,
+shellguard 289 + 37 integration. Both migration tests, Mica Alt defaults, pinned
+rows and nine named SF-025 archive tests passed. The 4 GiB ignored test was not run.
+
+Five app failures: branded Turkish presentation vs raw translation keys, old
+warning text and erroneous branding of the guard filename. Preserve that helper
+name, compare the rendered Turkish keys and retain the full warning assertion.
+Only those five tests rerun: **5 passed**, 1364 filtered. No second full run.
+
+Known rf-win failures (not fixed): `default_fm::tests::enable_disable_in_scratch_key`
+heals to the test process rather than the application; `dock::island` gets
+960/720/1266/966 vs 640/480/844/644; `look::pdf::tests::renders_a_page` gets
+560x280 vs 400x200. See SF-025-A for the pre-existing measurements.
+No controlled RAM, CPU, startup or folder latency comparison; no speed claim.
+
+Standalone shortcut reproduction `%TEMP%\opencode\sf026-link-test.log`:
+`STGM_READ` -> `IPropertyStore::SetValue` failed with `0x80030005`
+(`STG_E_ACCESSDENIED`). The writer alone now uses `STGM_READWRITE`.
+`cargo test --locked -p rf-win --lib shortcut::tests::sf026_shortcut_stamp
+-- --nocapture`: 1 passed, 2535 filtered. Debug CLI: twice exit 0, persisted
+`System.AppUserModel.ID = Stinger.Files`, same target, arguments and description.
+Foreign target unchanged byte-for-byte, missing link rejected (`0x80070002`).
+These were scratch links only; not a test of installation or system pins.

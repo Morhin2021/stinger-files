@@ -1,4 +1,24 @@
-# SF-026 — migration plan, not an installer
+# SF-026 — Stinger Files / Windows
+
+Before **first launch**, close both file managers, their tray processes and DirectLook.
+Only if you trust the old profile (it can contain commands, rules and shortcuts),
+run `.\install-stinger.ps1 -MigrateProfile` from the package. Without this option,
+the installer does not import anything. `stingerfiles.exe` does not search for an old
+profile on normal startup. No import with a portable or explicit test profile.
+
+The importer stages selected data under each AppData root, checks TOML/JSON and
+SHA-256, then publishes by directory rename, local history first, roaming profile last.
+`%APPDATA%\stingerfiles` contains settings and `stingerfiles.log`;
+`%LOCALAPPDATA%\stingerfiles` contains histories and rebuilt caches. An existing
+roaming destination stops import; an existing local directory is never merged.
+Each rename is independent: if interrupted, keep both original folders, inspect
+`.stinger-import-*` and retry before launching. Never replace a populated profile.
+No automatic recovery of transfers, add-ons, credentials or shell registrations.
+Absolute paths in settings still refer to the original files. Keep those files.
+The installer does not change Windows defaults. Re-pin the new app manually.
+Rollback restores binaries and shortcuts, not profile contents.
+
+## Original design notes (historical, not instructions)
 
 ## Current identity
 

@@ -275,7 +275,7 @@ pub fn is_tr() -> bool {
 }
 
 static EN: LazyLock<HashMap<&'static str, &'static str>> =
-    LazyLock::new(|| crate::i18n_en::EN.iter().copied().collect());
+    LazyLock::new(|| crate::i18n_en::EN.iter().map(|&(tr, en)| (tr, branded(en))).collect());
 
 /// Parsed locale files, each on first use. Texts are leaked once (a few hundred per language).
 static TABLES: LazyLock<Vec<OnceLock<HashMap<u32, &'static str>>>> = LazyLock::new(|| LOCALES.iter().map(|_| OnceLock::new()).collect());
@@ -293,6 +293,12 @@ fn table(i: u16) -> Option<&'static HashMap<u32, &'static str>> {
     }))
 }
 
+// Coverage tests compare rendered Turkish with the rendered keys, not raw upstream IDs.
+#[cfg(test)]
+pub(crate) fn translated_titles() -> std::collections::HashSet<&'static str> {
+    EN.keys().map(|k| branded(k)).collect()
+}
+
 /// The English words of a text shown in the active language (a setting's name in Spanish: its English name), for a search that
 /// finds things by the names people read in English issues, notes and changelogs (issue 381). `None` for English itself and for a
 /// text no table has. A table per language from shown text to English, made once.
@@ -308,7 +314,7 @@ pub fn english_of(shown: &str) -> Option<&'static str> {
         let mut m: HashMap<&'static str, &'static str> = HashMap::with_capacity(EN.len());
         for (&tr, &en) in EN.iter() {
             let local = match i {
-                None => tr,
+                None => branded(tr),
                 Some(i) => table(i).and_then(|t| t.get(&key_id(tr)).copied()).unwrap_or(en),
             };
             m.entry(local).or_insert(en);
@@ -335,7 +341,7 @@ fn lookup(key: &str) -> Option<&'static str> {
 /// Translates a Turkish literal. Missing entries fall back to English, then to the Turkish text.
 pub fn t(tr: &'static str) -> &'static str {
     if is_tr() {
-        return tr;
+        return branded(tr);
     }
     match lookup(tr) {
         Some(s) => s,
@@ -351,7 +357,7 @@ pub fn t(tr: &'static str) -> &'static str {
 /// "Geri al" in Polish).
 pub fn t_tip(tr: &'static str) -> String {
     if is_tr() {
-        return tr.to_string();
+        return branded(tr).to_string();
     }
     if let Some(s) = lookup(tr) {
         return s.to_string();
@@ -507,11 +513,15 @@ mod tests {
         // One test mutates the global language; keep everything in it.
         set(Lang::Tr);
         for (tr, _) in crate::i18n_en::EN {
-            assert_eq!(t(tr), *tr);
+            assert_eq!(t(tr), branded(tr));
         }
+        assert_eq!(t("rustyfiles'ı aç"), "Stinger Files'ı aç");
+        assert_eq!(t("HyperDownload ile indir"), "Stinger Download ile indir");
         assert_eq!(items(1), "1 öğe");
         assert_eq!(pct(53.), "%53");
         set(Lang::En);
+        assert!(t("rustyfiles'ı aç").contains("Stinger Files"));
+        assert!(t("HyperDownload ile indir").contains("Stinger Download"));
         assert_eq!(t("Yeni klasör"), "New folder");
         assert_eq!(items(1), "1 item");
         assert_eq!(items(3), "3 items");
