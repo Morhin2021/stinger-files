@@ -138,6 +138,9 @@ struct Job {
     replace: bool,
     /// A restartable copy cut off earlier: carry it on where it stopped.
     resume: bool,
+    /// Whether this job has its own `(source, destination)` undo pair (SF-027-C). Files inside a
+    /// new folder tree are covered by the folder's pair and leave this false.
+    undo: bool,
 }
 
 /// What a transfer will do, worked out before anything is written.
@@ -152,6 +155,8 @@ struct Plan {
     conflicts: Vec<(Conflict, Job)>,
     /// (source, destination) of every item this transfer creates, for undo.
     undo: Vec<(PathBuf, PathBuf)>,
+    /// New folder roots (from `new_tree`): one undo pair covers the whole tree (SF-027-C).
+    undo_dirs: Vec<(PathBuf, PathBuf)>,
     /// (source folder, its new copy): attributes are copied once the contents are in.
     new_dirs: Vec<(PathBuf, PathBuf)>,
     /// Source folders whose contents are taken file by file (moves remove them when empty).
@@ -232,6 +237,7 @@ impl Plan {
                 self.jobs.extend(sub.jobs);
                 self.conflicts.extend(sub.conflicts);
                 self.undo.extend(sub.undo);
+                self.undo_dirs.extend(sub.undo_dirs);
                 self.new_dirs.extend(sub.new_dirs);
                 self.src_dirs.extend(sub.src_dirs);
             }
@@ -268,16 +274,17 @@ impl Plan {
         match there {
             None if rename => {
                 self.taken.insert(key(dst));
-                self.jobs.push(Job { src: src.into(), dst: dst.into(), size: RENAME_WEIGHT, op: Op::Rename, replace: false, resume: false });
+                self.jobs.push(Job { src: src.into(), dst: dst.into(), size: RENAME_WEIGHT, op: Op::Rename, replace: false, resume: false, undo: true });
                 self.undo.push((src.into(), dst.into()));
             }
             None if meta.is_dir() => {
                 self.new_tree(src, dst)?;
                 self.undo.push((src.into(), dst.into()));
+                self.undo_dirs.push((src.into(), dst.into()));
             }
             None => {
                 self.taken.insert(key(dst));
-                self.jobs.push(Job { src: src.into(), dst: dst.into(), size: meta.len(), op: Op::Copy, replace: false, resume: false });
+                self.jobs.push(Job { src: src.into(), dst: dst.into(), size: meta.len(), op: Op::Copy, replace: false, resume: false, undo: true });
                 self.undo.push((src.into(), dst.into()));
             }
             // folder onto folder: merge, item by item
@@ -310,7 +317,7 @@ impl Plan {
                     check_tree(src, &self.cancel)?;
                 }
                 let size = if rename { RENAME_WEIGHT } else { meta.len() };
-                self.conflicts.push((c, Job { src: src.into(), dst: dst.into(), size, op: if rename { Op::Rename } else { Op::Copy }, replace: false, resume: false }));
+                self.conflicts.push((c, Job { src: src.into(), dst: dst.into(), size, op: if rename { Op::Rename } else { Op::Copy }, replace: false, resume: false, undo: true }));
             }
         }
         Ok(())
@@ -337,7 +344,7 @@ impl Plan {
                     self.new_dirs.push((a.clone(), b.clone()));
                     stack.push((a, b));
                 } else {
-                    self.jobs.push(Job { src: a, dst: b, size: m.len(), op: Op::Copy, replace: false, resume: false });
+                    self.jobs.push(Job { src: a, dst: b, size: m.len(), op: Op::Copy, replace: false, resume: false, undo: false });
                     #[cfg(test)]
                     if self.stop_after_jobs == Some(self.jobs.len()) {
                         self.cancel.store(true, Ordering::Relaxed);
@@ -369,7 +376,8 @@ impl Plan {
                         self.undo.push((job.src.clone(), dst.clone()));
                         self.jobs.push(Job { dst, ..job });
                     } else if self.new_tree(&c.src, &dst).is_ok() {
-                        self.undo.push((c.src.clone(), dst));
+                        self.undo.push((c.src.clone(), dst.clone()));
+                        self.undo_dirs.push((c.src.clone(), dst));
                     }
                 }
                 // already turned into replace or skip by `Conflict::effective` above
@@ -767,18 +775,65 @@ fn execute(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Track
 /// the journal; `None` means the run order is the journal order.
 /// `already`: (source, copy) pairs done before (a resumed job), checked and finished like the
 /// rest.
-fn run_jobs(mut p: Plan, tracker: &Tracker, threads: usize, journal: Option<(&Jr, Option<Vec<u32>>)>, already: Vec<(PathBuf, PathBuf)>) -> Outcome {
-    for (i, d) in p.dirs.iter().enumerate() {
+fn run_jobs(p: Plan, tracker: &Tracker, threads: usize, journal: Option<(&Jr, Option<Vec<u32>>)>, already: Vec<(PathBuf, PathBuf)>) -> Outcome {
+    run_jobs_prior(p, tracker, threads, journal, already, Vec::new(), Vec::new())
+}
+
+/// Keeps planned undo pairs whose destination was actually made: finished jobs, work from before
+/// the resume and new folders that exist on disk (SF-027-C).
+fn keep_undo_on_stop(p: &mut Plan, done_dsts: &[PathBuf], prior_done: &[PathBuf], prior_undo: Vec<(PathBuf, PathBuf)>) -> Vec<(PathBuf, PathBuf)> {
+    let mut made: HashSet<PathBuf> = HashSet::new();
+    let mut add = |dst: &Path| {
+        for path in dst.ancestors() {
+            if !made.insert(path.to_path_buf()) { break; }
+        }
+    };
+    for dst in done_dsts {
+        add(dst);
+    }
+    for dst in prior_done {
+        add(dst);
+    }
+    for (_, dst) in &prior_undo {
+        add(dst);
+    }
+    let u_dirs: Vec<PathBuf> = p
+        .undo_dirs
+        .iter()
+        .filter(|(_, d)| std::fs::symlink_metadata(d).is_ok_and(|m| m.is_dir() && !is_reparse(&m)))
+        .map(|(_, d)| d.clone())
+        .collect();
+    for dst in &u_dirs {
+        add(dst);
+    }
+    p.undo.retain(|(_, d)| made.contains(d.as_path()));
+    let mut undo = prior_undo;
+    undo.extend(std::mem::take(&mut p.undo));
+    undo
+}
+
+/// Like [`run_jobs`], plus what a resumed job already finished before the crash: `prior_undo`
+/// pairs belong to the resumed operation's undo record and `prior_done` are destinations of
+/// earlier finished jobs (including files covered by a folder's undo pair), kept when a resume
+/// is cancelled after some work (SF-027-C).
+fn run_jobs_prior(mut p: Plan, tracker: &Tracker, threads: usize, journal: Option<(&Jr, Option<Vec<u32>>)>, already: Vec<(PathBuf, PathBuf)>, prior_undo: Vec<(PathBuf, PathBuf)>, prior_done: Vec<PathBuf>) -> Outcome {
+    for i in 0..p.dirs.len() {
         if i % 1024 == 0 {
-            (tracker.on_progress)(0, 0, Some(d.display().to_string()));
+            let shown = p.dirs[i].display().to_string();
+            (tracker.on_progress)(0, 0, Some(shown));
         }
         if tracker.cancel.load(Ordering::Relaxed) {
-            return Outcome { cancelled: true, ..Default::default() };
+            // A resumed job may already have changed files before the crash: keep their undo
+            // coverage even when the resume is stopped while making folders (SF-027-C).
+            let undo = keep_undo_on_stop(&mut p, &[], &prior_done, prior_undo);
+            return Outcome { undo, cancelled: true, ..Default::default() };
         }
-        if let Err(e) = std::fs::create_dir(d) {
-            if e.kind() != std::io::ErrorKind::AlreadyExists || !std::fs::symlink_metadata(d).is_ok_and(|m| m.is_dir() && !is_reparse(&m)) {
+        if let Err(e) = std::fs::create_dir(&p.dirs[i]) {
+            let d = p.dirs[i].clone();
+            if e.kind() != std::io::ErrorKind::AlreadyExists || !std::fs::symlink_metadata(&d).is_ok_and(|m| m.is_dir() && !is_reparse(&m)) {
                 // Even an empty source directory must survive a failed destination mkdir.
-                return Outcome { directory_error: Some((d.clone(), e)), ..Default::default() };
+                let undo = keep_undo_on_stop(&mut p, &[], &prior_done, prior_undo);
+                return Outcome { directory_error: Some((d, e)), undo, ..Default::default() };
             }
         }
     }
@@ -856,26 +911,28 @@ fn run_jobs(mut p: Plan, tracker: &Tracker, threads: usize, journal: Option<(&Jr
         .filter_map(|i| jobs[i].dst.parent().map(|d| (jobs[i].src.clone(), d.to_path_buf())))
         .collect();
     let done_indices = done.into_inner().unwrap();
-    // No action to undo before the first successful job on a cancelled transfer.
-    if cancelled && done_indices.is_empty() {
+    // No action to undo before the first successful job on a cancelled transfer; a resumed job
+    // may already have changed files before the crash (SF-027-C).
+    let existing_undo_dir = p.undo_dirs.iter().any(|(_, d)| std::fs::symlink_metadata(d).is_ok_and(|m| m.is_dir() && !is_reparse(&m)));
+    if cancelled && done_indices.is_empty() && prior_undo.is_empty() && prior_done.is_empty() && !existing_undo_dir {
         return Outcome { cancelled: true, ..Default::default() };
     }
     // A completed plan needs neither a second copy of every path nor two full hash tables.
     // On stop, index successful destinations and their ancestors once, not once per undo row.
-    if cancelled {
-        let mut made = HashSet::new();
-        for &i in &done_indices {
-            for path in jobs[i].dst.ancestors() {
-                if !made.insert(path) { break; }
-            }
+    let undo = if cancelled {
+        let done_dsts: Vec<PathBuf> = done_indices.iter().map(|&i| jobs[i].dst.clone()).collect();
+        keep_undo_on_stop(&mut p, &done_dsts, &prior_done, prior_undo)
+    } else {
+        if done_indices.len() != jobs.len() {
+            let done_pairs: HashSet<_> = done_indices.iter().map(|&i| (&jobs[i].src, &jobs[i].dst)).collect();
+            let job_pairs: HashSet<_> = jobs.iter().map(|j| (&j.src, &j.dst)).collect();
+            let prior_made: HashSet<&Path> = prior_done.iter().map(PathBuf::as_path).collect();
+            p.undo.retain(|(s, d)| !job_pairs.contains(&(s, d)) || done_pairs.contains(&(s, d)) || prior_made.contains(d.as_path()));
         }
-        p.undo.retain(|(_, d)| made.contains(d.as_path()));
-    } else if done_indices.len() != jobs.len() {
-        let done_pairs: HashSet<_> = done_indices.iter().map(|&i| (&jobs[i].src, &jobs[i].dst)).collect();
-        let job_pairs: HashSet<_> = jobs.iter().map(|j| (&j.src, &j.dst)).collect();
-        p.undo.retain(|(s, d)| !job_pairs.contains(&(s, d)) || done_pairs.contains(&(s, d)));
-    }
-    let undo = p.undo;
+        let mut undo = prior_undo;
+        undo.extend(p.undo);
+        undo
+    };
     let mut copied = already;
     if !cancelled {
         if done_indices.len() == jobs.len() {
@@ -958,10 +1015,12 @@ fn finish(kind: Transfer, _sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<T
 
 fn finish_with_shell(kind: Transfer, dest_dir: &Path, tracker: &Arc<Tracker>, out: Outcome,
     shell: impl Fn(Transfer, &[PathBuf], &Path, Arc<Tracker>) -> anyhow::Result<bool>) -> anyhow::Result<bool> {
+    // Record undo before reporting an error: a resumed job may already have files from before the
+    // crash whose undo record must survive a later failure (SF-027-C).
+    tracker.results.lock().unwrap().extend(out.undo);
     if let Some((dir, error)) = out.directory_error {
         return Err(anyhow::Error::new(error).context(dir.display().to_string()));
     }
-    tracker.results.lock().unwrap().extend(out.undo);
     if out.cancelled || tracker.cancel.load(Ordering::Relaxed) {
         return Ok(false);
     }
@@ -1087,12 +1146,52 @@ fn absorb_no_shell(r: anyhow::Result<bool>, items: usize, left: &mut usize) -> a
 //   J op(c|r) replace(0|1) size src dst                    one per job, in run order
 //   P                                                       the plan is complete (synced)
 //   F index                                                 job `index` finished (batched)
-// New `.jrn2` journals (SF-027-B) use the same records, but paths are encoded as `@root:rel`
+// `.jrn2` journals (SF-027-B) use the same records, but paths are encoded as `@root:rel`
 // (or `!absolute` when outside every root), `J`/`N` store one token when the destination is
 // the source's usual place under the destination folder, and batched `F` records list indices
 // separated by commas. `.jrn2` keeps old builds from misreading (and deleting) a new journal.
-// A journal without P never started copying. Closing a journal deletes it, so what's left in the
-// folder is exactly the jobs that were cut off.
+// `.jrn3` journals (SF-027-C) use the v2 path encoding and records, plus what full Undo after
+// Resume needs: `U src dst` (compact when usual) for every new folder root whose one pair covers
+// the whole tree, and an uppercase `J` op (`C`/`R`) for files inside such a tree whose undo is
+// covered by that folder pair (`c`/`r` jobs have their own pair). A journal without P never
+// started copying. Closing a journal deletes it, so what's left in the folder is exactly the
+// jobs that were cut off.
+
+/// Which journal encoding a file uses. v1/v2 stay resumable but lack explicit undo coverage;
+/// v3 records it (SF-027-C).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JournalFormat {
+    V1,
+    V2,
+    V3,
+}
+
+impl JournalFormat {
+    fn of(path: &Path) -> Self {
+        match path.extension().and_then(|x| x.to_str()) {
+            Some("jrn2") => Self::V2,
+            Some("jrn3") => Self::V3,
+            _ => Self::V1,
+        }
+    }
+
+    fn token_paths(self) -> bool {
+        self != Self::V1
+    }
+
+    fn batched_f(self) -> bool {
+        self != Self::V1
+    }
+}
+
+/// Why Undo after a resumed job is limited (SF-027-C).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UndoLimit {
+    /// The journal was written by an older version without explicit undo coverage.
+    LegacyJournal,
+    /// A source disappeared without a finished record; its destination was not claimed as ours.
+    SourceMissing,
+}
 
 static JOURNAL_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// Finished-file records are flushed to disk at most this often (a lost one only means that
@@ -1115,8 +1214,8 @@ struct JrState {
 struct Jr {
     w: Mutex<JrState>,
     path: PathBuf,
-    /// New `.jrn2` format; a resumed old `.jrn` keeps its v1 single-index `F` records (SF-027-B).
-    v2: bool,
+    /// A resumed old `.jrn` keeps its v1 single-index `F` records; v2/v3 batch them (SF-027-B/C).
+    format: JournalFormat,
 }
 
 impl Jr {
@@ -1125,7 +1224,7 @@ impl Jr {
             return;
         }
         let mut g = self.w.lock().unwrap();
-        if self.v2 {
+        if self.format.batched_f() {
             let mut line = String::new();
             {
                 use std::fmt::Write as _;
@@ -1288,7 +1387,7 @@ fn journal_start(kind: Transfer, rename: bool, verify: Verify, sources: &[PathBu
     let dir = JOURNAL_DIR.get()?;
     static N: AtomicUsize = AtomicUsize::new(0);
     let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-    let path = dir.join(format!("{}-{stamp}-{}.jrn2", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let path = dir.join(format!("{}-{stamp}-{}.jrn3", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
     let mut w = crate::journal::Writer::create(&path).map_err(|e| log::warn!("journal: {}: {e}", path.display())).ok()?;
     let b = |x: bool| if x { "1" } else { "0" };
     let mut roots = Roots::new(sources, dest);
@@ -1331,9 +1430,24 @@ fn journal_start(kind: Transfer, rename: bool, verify: Verify, sources: &[PathBu
             let tok = roots.token(x);
             w.record(&["K", &tok])?;
         }
+        for (a, c) in &p.undo_dirs {
+            checkpoint()?;
+            if let Some(tok) = roots.compact_pair(a, c) {
+                w.record(&["U", &tok])?;
+            } else {
+                let at = roots.token(a);
+                let ct = roots.token(c);
+                w.record(&["U", &at, &ct])?;
+            }
+        }
         for j in &p.jobs {
             checkpoint()?;
-            let op = if j.op == Op::Copy { "c" } else { "r" };
+            let op = match (j.op, j.undo) {
+                (Op::Copy, true) => "c",
+                (Op::Rename, true) => "r",
+                (Op::Copy, false) => "C",
+                (Op::Rename, false) => "R",
+            };
             let replace = b(j.replace);
             let size = j.size.to_string();
             if let Some(tok) = roots.compact_pair(&j.src, &j.dst) {
@@ -1354,7 +1468,7 @@ fn journal_start(kind: Transfer, rename: bool, verify: Verify, sources: &[PathBu
         let _ = std::fs::remove_file(&path);
         return None;
     }
-    Some(Jr { w: Mutex::new(JrState { w, last_sync: Instant::now() }), path, v2: true })
+    Some(Jr { w: Mutex::new(JrState { w, last_sync: Instant::now() }), path, format: JournalFormat::V3 })
 }
 
 /// A job that was cut off (the app closed or crashed while it ran).
@@ -1368,6 +1482,9 @@ pub struct Interrupted {
     /// Jobs in the plan, and how many were recorded as finished.
     pub files: usize,
     pub done: usize,
+    /// The journal records explicit undo coverage (v3); an older journal cannot be undone safely
+    /// after resuming and the interface says so (SF-027-C).
+    pub undo: bool,
 }
 
 /// Finished job indices without the memory of a hash set: about 0.7 MiB for 5.5 million files.
@@ -1465,6 +1582,7 @@ fn summary_info(path: &Path, s: &Summary) -> Interrupted {
         dest: PathBuf::from(&head[4]),
         files: s.files,
         done: s.done,
+        undo: JournalFormat::of(path) == JournalFormat::V3,
     }
 }
 
@@ -1480,7 +1598,7 @@ pub fn interrupted() -> Vec<Interrupted> {
     for e in rd.flatten() {
         let path = e.path();
         let ext = path.extension().and_then(|x| x.to_str());
-        if !matches!(ext, Some("jrn") | Some("jrn2")) || crate::journal::in_use(&path) {
+        if !matches!(ext, Some("jrn") | Some("jrn2") | Some("jrn3")) || crate::journal::in_use(&path) {
             continue;
         }
         match summarize(&path) {
@@ -1491,16 +1609,19 @@ pub fn interrupted() -> Vec<Interrupted> {
                     continue; // an active resume owns it; never offer or delete it as interrupted
                 }
                 match by_op.get_mut(&key) {
-                    // keep the attempt that got furthest (it skips the most already-done work); with
-                    // nothing done in either, keep the first one seen
-                    Some(prev) if prev.done >= info.done => {
-                        log::info!("journal: {} repeats the operation of {} ({} done against {}); dropped", path.display(), prev.journal.display(), info.done, prev.done);
-                        let _ = std::fs::remove_file(&path);
-                    }
+                    // keep the attempt that got furthest (it skips the most already-done work);
+                    // between a v3 and an older journal prefer the one that can be undone (SF-027-C);
+                    // with nothing to choose between them, keep the first one seen
                     Some(prev) => {
-                        log::info!("journal: {} repeats the operation of {} ({} done against {}); that one is dropped", prev.journal.display(), path.display(), prev.done, info.done);
-                        let old = std::mem::replace(prev, info);
-                        let _ = std::fs::remove_file(&old.journal);
+                        let better = if prev.undo != info.undo { info.undo } else { info.done > prev.done };
+                        if better {
+                            log::info!("journal: {} repeats the operation of {} ({} done against {}); that one is dropped", prev.journal.display(), path.display(), info.done, prev.done);
+                            let old = std::mem::replace(prev, info);
+                            let _ = std::fs::remove_file(&old.journal);
+                        } else {
+                            log::info!("journal: {} repeats the operation of {} ({} done against {}); dropped", path.display(), prev.journal.display(), info.done, prev.done);
+                            let _ = std::fs::remove_file(&path);
+                        }
                     }
                     None => {
                         by_op.insert(key, info);
@@ -1598,7 +1719,9 @@ fn read_head(path: &Path) -> Option<Vec<String>> {
 
 /// Streams the plan straight into a `Plan` (no `Vec<Vec<String>>` copy) and keeps the offset of
 /// the last intact record so a torn tail can be cut off before appending (SF-027-B).
-fn load_resume(path: &Path, v2: bool, cancel: &AtomicBool) -> LoadedJournal {
+fn load_resume(path: &Path, format: JournalFormat, cancel: &AtomicBool) -> LoadedJournal {
+    let v2 = format.token_paths();
+    let v3 = format == JournalFormat::V3;
     let mut first = true;
     let mut head: Option<Vec<String>> = None;
     let mut roots: Vec<PathBuf> = Vec::new();
@@ -1680,6 +1803,29 @@ fn load_resume(path: &Path, v2: bool, cancel: &AtomicBool) -> LoadedJournal {
                     return false;
                 }
             },
+            ("U", 2) if v3 => {
+                let dest = roots.last().cloned().unwrap_or_default();
+                match decode_compact(r[1], &roots, &dest) {
+                    Some(pair) => {
+                        plan.undo_dirs.push(pair.clone());
+                        plan.undo.push(pair);
+                    }
+                    None => {
+                        malformed = true;
+                        return false;
+                    }
+                }
+            }
+            ("U", 3) if v3 => match (decode(r[1]), decode(r[2])) {
+                (Some(a), Some(c)) => {
+                    plan.undo_dirs.push((a.clone(), c.clone()));
+                    plan.undo.push((a, c));
+                }
+                _ => {
+                    malformed = true;
+                    return false;
+                }
+            },
             ("J", 5) if v2 => {
                 let dest = roots.last().cloned().unwrap_or_default();
                 let Some((src, dst)) = decode_compact(r[4], &roots, &dest) else {
@@ -1687,24 +1833,26 @@ fn load_resume(path: &Path, v2: bool, cancel: &AtomicBool) -> LoadedJournal {
                     return false;
                 };
                 plan.jobs.push(Job {
-                    op: if r[1] == "r" { Op::Rename } else { Op::Copy },
+                    op: if matches!(r[1], "r" | "R") { Op::Rename } else { Op::Copy },
                     replace: r[2] == "1",
                     size: r[3].parse().unwrap_or(0),
                     src,
                     dst,
                     resume: false,
+                    undo: v3 && matches!(r[1], "c" | "r"),
                 });
                 files += 1;
             }
             ("J", 6) => match (decode(r[4]), decode(r[5])) {
                 (Some(src), Some(dst)) => {
                     plan.jobs.push(Job {
-                        op: if r[1] == "r" { Op::Rename } else { Op::Copy },
+                        op: if matches!(r[1], "r" | "R") { Op::Rename } else { Op::Copy },
                         replace: r[2] == "1",
                         size: r[3].parse().unwrap_or(0),
                         src,
                         dst,
                         resume: false,
+                        undo: v3 && matches!(r[1], "c" | "r"),
                     });
                     files += 1;
                 }
@@ -1815,8 +1963,13 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
         log::warn!("fastcopy: {} is already running here; it is not started again", journal.display());
         anyhow::bail!("{}", ALREADY_RUNNING);
     };
-    let v2 = journal.extension().and_then(|x| x.to_str()) == Some("jrn2");
-    let Parsed { plan: mut p, done: finished, valid_len } = match load_resume(journal, v2, &tracker.cancel) {
+    let format = JournalFormat::of(journal);
+    let undo_capable = format == JournalFormat::V3;
+    if !undo_capable {
+        // Older journals have no explicit undo coverage: say so instead of guessing (SF-027-C).
+        *tracker.undo_limited.lock().unwrap() = Some(UndoLimit::LegacyJournal);
+    }
+    let Parsed { plan: mut p, done: finished, valid_len } = match load_resume(journal, format, &tracker.cancel) {
         LoadedJournal::Cancelled => {
             drop(file);
             return Ok(false);
@@ -1833,15 +1986,30 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     let tag = journal.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let jobs = std::mem::take(&mut p.jobs);
     let mut already = Vec::new();
+    let mut prior_undo: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut prior_done: Vec<PathBuf> = Vec::new();
     let mut index: Vec<u32> = Vec::new();
     let mut dirs = DirPresence::default();
     for (i, mut j) in jobs.into_iter().enumerate() {
-        if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
         let src_there = dirs.file_exists(&j.src);
         match j.op {
             Op::Rename => {
                 if !src_there {
-                    continue; // renamed before the cut
+                    // renamed before the cut. A non-replace destination proves it; a replace job
+                    // needs its finished record (the destination may be the user's older file).
+                    let dst_there = dirs.file_exists(&j.dst);
+                    let proven = dst_there && (!j.replace || finished.contains(i));
+                    if proven {
+                        if undo_capable {
+                            prior_done.push(j.dst.clone());
+                            if j.undo {
+                                prior_undo.push((j.src.clone(), j.dst.clone()));
+                            }
+                        }
+                    } else if undo_capable && j.undo && dst_there {
+                        *tracker.undo_limited.lock().unwrap() = Some(UndoLimit::SourceMissing);
+                    }
+                    continue;
                 }
             }
             Op::Copy => {
@@ -1854,6 +2022,20 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
                     {
                         let _ = std::fs::remove_file(part_name(&j.dst, &tag));
                     }
+                    // Only a finished record and an existing destination prove the copy is
+                    // ours; a vanished source with anything else there is not guessed at.
+                    let dst_there = dirs.file_exists(&j.dst);
+                    let proven = dst_there && finished.contains(i);
+                    if proven {
+                        if undo_capable {
+                            prior_done.push(j.dst.clone());
+                            if j.undo {
+                                prior_undo.push((j.src.clone(), j.dst.clone()));
+                            }
+                        }
+                    } else if undo_capable && j.undo && dst_there {
+                        *tracker.undo_limited.lock().unwrap() = Some(UndoLimit::SourceMissing);
+                    }
                     continue;
                 }
                 let dst_there = dirs.file_exists(&j.dst);
@@ -1862,7 +2044,23 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
                         let _ = std::fs::remove_file(part_name(&j.dst, &tag));
                     }
                     already.push((j.src.clone(), j.dst.clone()));
+                    if undo_capable {
+                        prior_done.push(j.dst.clone());
+                        if j.undo {
+                            prior_undo.push((j.src.clone(), j.dst.clone()));
+                        }
+                    }
                     continue;
+                }
+                if !j.replace
+                    && dst_there
+                    && undo_capable
+                    && std::fs::symlink_metadata(&j.dst).is_ok_and(|m| m.is_file() && !is_reparse(&m))
+                {
+                    // The plan had no conflict here, so this regular file was made by the run
+                    // before the crash (its F record may be missing): keep undo coverage if
+                    // this resume is cancelled or fails before redoing it (SF-027-C).
+                    prior_done.push(j.dst.clone());
                 }
                 if j.size >= RESTARTABLE_MIN && (if j.replace { dirs.file_exists(&part_name(&j.dst, &tag)) } else { dst_there }) {
                     // a big copy cut off mid-way: it carries on where it stopped
@@ -1878,14 +2076,26 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
             anyhow::bail!("too many jobs in one journal");
         };
         index.push(ix);
+        if undo_capable && j.undo {
+            p.undo.push((j.src.clone(), j.dst.clone()));
+        }
         p.jobs.push(j);
     }
-    if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
-    let jr = Jr { w: Mutex::new(JrState { w, last_sync: Instant::now() }), path: journal.to_path_buf(), v2 };
+    let jr = Jr { w: Mutex::new(JrState { w, last_sync: Instant::now() }), path: journal.to_path_buf(), format };
+    let kind = if rename { Transfer::Move } else { kind };
+    if tracker.cancel.load(Ordering::Relaxed) {
+        // Cancelled while preparing: record undo for work already done before the crash and
+        // finish like any cancelled resume (SF-027-C).
+        let undo = keep_undo_on_stop(&mut p, &[], &prior_done, prior_undo);
+        let out = Outcome { cancelled: true, undo, ..Default::default() };
+        let r = finish(kind, &sources, &dest, &tracker, out);
+        jr.close();
+        notify_folders(sources.iter().filter_map(|s| s.parent()), &dest);
+        return r;
+    }
     tracker.set_verify(verify);
     let threads = if rename { 4 } else { threads_for(&sources, &dest) };
-    let out = run_jobs(p, &tracker, threads, Some((&jr, Some(index))), already);
-    let kind = if rename { Transfer::Move } else { kind };
+    let out = run_jobs_prior(p, &tracker, threads, Some((&jr, Some(index))), already, prior_undo, prior_done);
     let r = finish(kind, &sources, &dest, &tracker, out);
     // done, failed or cancelled by the user: either way nothing is left to resume
     jr.close();
@@ -2233,7 +2443,7 @@ mod tests {
             let rel = format!(r"folder-{:03}\subfolder-{:03}\some-rather-long-file-name-{i:07}.bin", i % 1000, i % 100);
             let s = src.join(&rel);
             let d = dst.join("source-with-a-reasonably-long-folder-name").join(&rel);
-            p.jobs.push(Job { src: s, dst: d, size: 4096, op: Op::Copy, replace: false, resume: false });
+            p.jobs.push(Job { src: s, dst: d, size: 4096, op: Op::Copy, replace: false, resume: false, undo: true });
         }
         let start = Instant::now();
         let jr = journal_start(Transfer::Copy, false, Verify::Quick, std::slice::from_ref(&src), &dst, &p).expect("journal");
@@ -2695,7 +2905,7 @@ mod tests {
 
     #[test]
     fn order_spreads_small_files_over_folders() {
-        let j = |d: &str, f: &str, size: u64| Job { src: PathBuf::from(format!("s/{d}/{f}")), dst: PathBuf::from(format!("d/{d}/{f}")), size, op: Op::Copy, replace: false, resume: false };
+        let j = |d: &str, f: &str, size: u64| Job { src: PathBuf::from(format!("s/{d}/{f}")), dst: PathBuf::from(format!("d/{d}/{f}")), size, op: Op::Copy, replace: false, resume: false, undo: true };
         let jobs = vec![j("a", "1", 10), j("a", "2", 10), j("a", "3", 10), j("b", "1", 10), j("b", "2", 10), j("c", "big", 100 << 20)];
         let order: Vec<String> = order(jobs).iter().map(|j| j.dst.to_string_lossy().replace('\\', "/")).collect();
         assert_eq!(order, ["d/c/big", "d/a/1", "d/b/1", "d/a/2", "d/b/2", "d/a/3"]);
@@ -3237,7 +3447,7 @@ mod tests {
         assert!(p.jobs.iter().any(|j| j.dst == dir_kept.join("child.txt")));
         let jr = journal_start(Transfer::Copy, false, Verify::Off, std::slice::from_ref(&src), &dst, &p).expect("journal");
         let journal = jr.path.clone();
-        assert_eq!(journal.extension().and_then(|x| x.to_str()), Some("jrn2"));
+        assert_eq!(journal.extension().and_then(|x| x.to_str()), Some("jrn3"));
         drop(jr);
         assert!(resume(&journal, Arc::new(tracker())).unwrap());
         assert_eq!(std::fs::read(dst.join("kaynak/a.txt")).unwrap(), b"old");
@@ -3274,8 +3484,12 @@ mod tests {
         }
         let found = interrupted().into_iter().find(|i| i.journal == journal).expect("legacy journal found");
         assert_eq!((found.files, found.done), (1, 0));
-        assert!(resume(&journal, Arc::new(tracker())).unwrap());
+        assert!(!found.undo, "an old .jrn journal cannot promise Undo after resume");
+        let t = Arc::new(tracker());
+        assert!(resume(&journal, t.clone()).unwrap());
         assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"legacy");
+        assert_eq!(*t.undo_limited.lock().unwrap(), Some(UndoLimit::LegacyJournal));
+        assert!(t.take_finished_results().is_empty());
         assert!(!journal.exists());
         let _ = std::fs::remove_dir_all(&b);
     }
@@ -3288,7 +3502,7 @@ mod tests {
         let journal = jdir.join(format!("legacy-f-{}.jrn", std::process::id()));
         let _ = std::fs::remove_file(&journal);
         let w = crate::journal::Writer::create(&journal).unwrap();
-        let jr = Jr { w: Mutex::new(JrState { w, last_sync: Instant::now() }), path: journal.clone(), v2: false };
+        let jr = Jr { w: Mutex::new(JrState { w, last_sync: Instant::now() }), path: journal.clone(), format: JournalFormat::V1 };
         let mut batch = vec![0, 1, 0];
         jr.done_batch(&mut batch);
         jr.sync();
@@ -3694,6 +3908,546 @@ mod tests {
         assert_eq!(std::fs::read(dst.join("x.txt")).unwrap(), b"new x");
         assert_eq!(std::fs::read(dst.join("y.txt")).unwrap(), b"new y");
         assert_eq!(no_rfpart(&dst), 0);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// SF-027-C: a resumed copy keeps undo pairs for files finished before the crash (both
+    /// recorded and unrecorded ones) and for the rest of the run; `.jrn3` marks the job undoable.
+    #[test]
+    fn sf027c_resumed_copy_undo_covers_pre_crash_and_resumed_files() {
+        let b = base("sf027c-copy-undo");
+        let src = b.join("src");
+        let dst = b.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let sources: Vec<PathBuf> = ["a.txt", "b.txt", "c.txt", "d.txt"].iter().map(|n| src.join(n)).collect();
+        for (i, s) in sources.iter().enumerate() {
+            std::fs::write(s, format!("file {i}")).unwrap();
+        }
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let t = tracker();
+        let mut p = plan(&sources, &dst, false);
+        p.jobs = order(std::mem::take(&mut p.jobs));
+        let jr = journal_start(Transfer::Copy, false, Verify::Off, &sources, &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        assert_eq!(journal.extension().and_then(|x| x.to_str()), Some("jrn3"));
+        let mut saw_undo_job = false;
+        crate::journal::scan(&journal, |r| {
+            if r[0] == "J" && r[1] == "c" {
+                saw_undo_job = true;
+            }
+            true
+        })
+        .unwrap();
+        assert!(saw_undo_job, "v3 marks jobs that carry their own undo pair");
+        // Two files finished before the cut; only the first `F` record reached the disk.
+        run_before_batch_flush(&jr, &t, &p, 2, &[0]);
+        drop(jr);
+        let found = interrupted().into_iter().find(|i| i.journal == journal).expect("found");
+        assert!(found.undo, "a .jrn3 journal records undo coverage");
+        let t2 = Arc::new(tracker());
+        assert!(resume(&journal, t2.clone()).unwrap());
+        let mut pairs = t2.take_finished_results();
+        pairs.sort();
+        let mut expected: Vec<(PathBuf, PathBuf)> = sources.iter().map(|s| (s.clone(), dst.join(s.file_name().unwrap()))).collect();
+        expected.sort();
+        assert_eq!(pairs, expected, "undo covers files from before and after the crash");
+        for (_, d) in &pairs {
+            assert_eq!(std::fs::read(d).unwrap().len(), 6);
+        }
+        assert_eq!(*t2.undo_limited.lock().unwrap(), None);
+        assert!(!journal.exists());
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// SF-027-C: a new folder copied by the plan is recorded as one `U` pair covering its whole
+    /// tree; resuming returns that pair and undoing removes the folder the operation created.
+    #[test]
+    fn sf027c_resumed_folder_copy_uses_one_folder_undo_pair() {
+        let b = base("sf027c-folder-undo");
+        let src = b.join("src");
+        let dst = b.join("dst");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(src.join("sub/b.txt"), b"beta").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let t = tracker();
+        let mut p = plan(std::slice::from_ref(&src), &dst, false);
+        p.jobs = order(std::mem::take(&mut p.jobs));
+        let jr = journal_start(Transfer::Copy, false, Verify::Off, std::slice::from_ref(&src), &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        let mut saw_u = false;
+        crate::journal::scan(&journal, |r| {
+            if r[0] == "U" {
+                saw_u = true;
+            }
+            if r[0] == "J" {
+                assert_eq!(r[1], "C", "files covered by the folder pair do not carry their own undo");
+            }
+            true
+        })
+        .unwrap();
+        assert!(saw_u, "v3 records the folder's undo pair");
+        run_before_batch_flush(&jr, &t, &p, 1, &[]);
+        drop(jr);
+        let t2 = Arc::new(tracker());
+        assert!(resume(&journal, t2.clone()).unwrap());
+        assert_eq!(t2.take_finished_results(), vec![(src.clone(), dst.join("src"))]);
+        assert_eq!(std::fs::read(dst.join("src/sub/b.txt")).unwrap(), b"beta");
+        // Undo of a copy removes the destination tree; the source is untouched.
+        std::fs::remove_dir_all(dst.join("src")).unwrap();
+        assert!(src.join("sub/b.txt").exists());
+        assert!(!journal.exists());
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// SF-027-C: a same-volume move cut off before its `F` records still returns undo pairs for
+    /// the renames that already happened; undoing moves every file back to its source.
+    #[test]
+    fn sf027c_resumed_rename_move_undo_includes_pre_crash_renames() {
+        let b = base("sf027c-rename-undo");
+        let src = b.join("src");
+        let dst = b.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let sources: Vec<PathBuf> = ["a.txt", "b.txt", "c.txt"].iter().map(|n| src.join(n)).collect();
+        for (i, s) in sources.iter().enumerate() {
+            std::fs::write(s, format!("file {i}")).unwrap();
+        }
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let t = tracker();
+        let mut p = plan(&sources, &dst, true);
+        p.jobs = order(std::mem::take(&mut p.jobs));
+        let jr = journal_start(Transfer::Move, true, Verify::Off, &sources, &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        run_before_batch_flush(&jr, &t, &p, 2, &[]);
+        drop(jr);
+        assert!(!sources[0].exists() && !sources[1].exists() && sources[2].exists());
+        let found = interrupted().into_iter().find(|i| i.journal == journal).expect("found");
+        assert!(found.undo);
+        let t2 = Arc::new(tracker());
+        assert!(resume(&journal, t2.clone()).unwrap());
+        let mut pairs = t2.take_finished_results();
+        pairs.sort();
+        let mut expected: Vec<(PathBuf, PathBuf)> = sources.iter().map(|s| (s.clone(), dst.join(s.file_name().unwrap()))).collect();
+        expected.sort();
+        assert_eq!(pairs, expected);
+        // Undo a move: each destination goes back to its original folder.
+        for (s, d) in &pairs {
+            std::fs::rename(d, s).unwrap();
+        }
+        for (i, s) in sources.iter().enumerate() {
+            assert_eq!(std::fs::read(s).unwrap(), format!("file {i}").into_bytes());
+        }
+        assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 0);
+        assert!(!journal.exists());
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// SF-027-C: a cross-volume move cut off after its copies and one source removal resumes
+    /// without touching the user's files and returns undo pairs for every moved item.
+    #[test]
+    fn sf027c_resumed_move_after_partial_source_removal_keeps_undo_pairs() {
+        let b = base("sf027c-move-undo");
+        let src = b.join("src");
+        let dst = b.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let sources: Vec<PathBuf> = ["a.txt", "b.txt", "c.txt"].iter().map(|n| src.join(n)).collect();
+        for (i, s) in sources.iter().enumerate() {
+            std::fs::write(s, format!("file {i}")).unwrap();
+        }
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let t = tracker();
+        let mut p = plan(&sources, &dst, false);
+        p.jobs = order(std::mem::take(&mut p.jobs));
+        let jr = journal_start(Transfer::Move, false, Verify::Quick, &sources, &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        let all: Vec<usize> = (0..p.jobs.len()).collect();
+        run_before_batch_flush(&jr, &t, &p, p.jobs.len(), &all);
+        drop(jr);
+        std::fs::remove_file(&sources[0]).unwrap(); // the cut happened while finish removed sources
+        let t2 = Arc::new(tracker());
+        assert!(resume(&journal, t2.clone()).unwrap());
+        let mut pairs = t2.take_finished_results();
+        pairs.sort();
+        let mut expected: Vec<(PathBuf, PathBuf)> = sources.iter().map(|s| (s.clone(), dst.join(s.file_name().unwrap()))).collect();
+        expected.sort();
+        assert_eq!(pairs, expected, "a source removed by the cut is still part of the undo record");
+        for (i, s) in sources.iter().enumerate() {
+            assert!(!s.exists(), "source {i} must be gone after the move");
+            let name = s.file_name().unwrap();
+            assert_eq!(std::fs::read(dst.join(name)).unwrap(), format!("file {i}").into_bytes());
+        }
+        assert_eq!(*t2.undo_limited.lock().unwrap(), None);
+        assert!(!journal.exists());
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// SF-027-C: a replace-rename whose source vanished without a finished record cannot be
+    /// proven ours: the destination is left alone and Undo is reported as limited.
+    #[test]
+    fn sf027c_vanished_replace_rename_is_not_claimed_for_undo() {
+        let b = base("sf027c-replace-missing");
+        let src = b.join("src");
+        let dst = b.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let source = src.join("a.txt");
+        let target = dst.join("a.txt");
+        std::fs::write(&source, b"new").unwrap();
+        std::fs::write(&target, b"old").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let mut p = plan(std::slice::from_ref(&source), &dst, true);
+        let n = p.conflicts.len();
+        assert_eq!(n, 1);
+        p.resolve(&vec![Resolve::Replace; n]);
+        let jr = journal_start(Transfer::Move, true, Verify::Off, std::slice::from_ref(&source), &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        drop(jr);
+        // The rename happened before the crash, but its F record never reached the disk.
+        std::fs::remove_file(&target).unwrap();
+        std::fs::rename(&source, &target).unwrap();
+        let t2 = Arc::new(tracker());
+        assert!(resume(&journal, t2.clone()).unwrap());
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert_eq!(*t2.undo_limited.lock().unwrap(), Some(UndoLimit::SourceMissing));
+        assert!(t2.take_finished_results().is_empty(), "an unconfirmed destination is not offered for undo");
+        assert!(!journal.exists());
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// SF-027-C: resuming an older `.jrn2` journal still works but says Undo is unavailable
+    /// instead of inventing undo pairs.
+    #[test]
+    fn sf027c_legacy_jrn2_resume_reports_undo_unavailable() {
+        let b = base("sf027c-jrn2");
+        let src = b.join("src");
+        let dst = b.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let source = src.join("a.txt");
+        std::fs::write(&source, b"legacy2").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let p = plan(std::slice::from_ref(&source), &dst, false);
+        let jr = journal_start(Transfer::Copy, false, Verify::Off, std::slice::from_ref(&source), &dst, &p).expect("journal");
+        let old = jr.path.clone();
+        drop(jr);
+        let journal = old.with_extension("jrn2");
+        let _ = std::fs::remove_file(&journal);
+        std::fs::rename(&old, &journal).unwrap();
+        let found = interrupted().into_iter().find(|i| i.journal == journal).expect("found");
+        assert!(!found.undo, "an older journal cannot promise Undo after resume");
+        let t2 = Arc::new(tracker());
+        assert!(resume(&journal, t2.clone()).unwrap());
+        assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"legacy2");
+        assert_eq!(*t2.undo_limited.lock().unwrap(), Some(UndoLimit::LegacyJournal));
+        assert!(t2.take_finished_results().is_empty(), "no undo pairs are synthesised for a legacy journal");
+        assert!(!journal.exists());
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// SF-027-C: duplicate journals of the same operation prefer the `.jrn3` one so the resumed
+    /// job keeps full Undo.
+    #[test]
+    fn sf027c_interrupted_prefers_a_v3_duplicate() {
+        let b = base("sf027c-duplicate");
+        let src = b.join("src");
+        let dst = b.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let source = src.join("a.txt");
+        std::fs::write(&source, b"data").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let p = plan(std::slice::from_ref(&source), &dst, false);
+        let jr1 = journal_start(Transfer::Copy, false, Verify::Off, std::slice::from_ref(&source), &dst, &p).expect("journal1");
+        jr1.done(0);
+        jr1.sync();
+        let old = jr1.path.clone();
+        drop(jr1);
+        let old_jrn2 = old.with_extension("jrn2");
+        let _ = std::fs::remove_file(&old_jrn2);
+        std::fs::rename(&old, &old_jrn2).unwrap();
+        let jr2 = journal_start(Transfer::Copy, false, Verify::Off, std::slice::from_ref(&source), &dst, &p).expect("journal2");
+        jr2.done(0);
+        jr2.sync();
+        let v3 = jr2.path.clone();
+        drop(jr2);
+        let found = interrupted().into_iter().find(|i| i.journal == v3 || i.journal == old_jrn2);
+        let kept = found.expect("one merged entry");
+        assert_eq!(kept.journal, v3, "the undo-capable journal is kept");
+        assert!(kept.undo);
+        assert!(!old_jrn2.exists(), "the older duplicate is dropped");
+        discard(&v3);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// SF-027-C: cancelling a resume before running its jobs still records undo for files the
+    /// original run finished before the crash.
+    #[test]
+    fn sf027c_cancelled_resume_keeps_prior_undo_coverage() {
+        let b = base("sf027c-cancel-undo");
+        let src = b.join("src");
+        let dst = b.join("dst");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("sub/a.txt"), b"alpha").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let t = tracker();
+        let mut p = plan(std::slice::from_ref(&src), &dst, false);
+        p.jobs = order(std::mem::take(&mut p.jobs));
+        let jr = journal_start(Transfer::Copy, false, Verify::Off, std::slice::from_ref(&src), &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        // No `F` record reached the disk before the cut.
+        run_before_batch_flush(&jr, &t, &p, p.jobs.len(), &[]);
+        drop(jr);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c2 = cancel.clone();
+        let t2 = Arc::new(Tracker::new(Box::new(move |_, _, _| c2.store(true, Ordering::Relaxed)), cancel));
+        assert!(!resume(&journal, t2.clone()).unwrap(), "the resume was cancelled");
+        assert_eq!(t2.take_finished_results(), vec![(src.clone(), dst.join("src"))]);
+        assert_eq!(std::fs::read(dst.join("src/sub/a.txt")).unwrap(), b"alpha");
+        assert!(!journal.exists());
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// SF-027-C review: a cancelled resume keeps undo for a file copied before the crash without
+    /// its `F` record, and for a new folder whose root exists.
+    #[test]
+    fn sf027c_cancelled_resume_keeps_unrecorded_file_and_folder_undo() {
+        let b = base("sf027c-cancel-mixed");
+        let src = b.join("src");
+        let dst = b.join("dst");
+        std::fs::create_dir_all(src.join("tree")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let file = src.join("a.txt");
+        let folder = src.join("tree");
+        std::fs::write(&file, b"alpha").unwrap();
+        std::fs::write(folder.join("b.txt"), b"beta").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let t = tracker();
+        let sources = vec![file.clone(), folder.clone()];
+        let mut p = plan(&sources, &dst, false);
+        p.jobs = order(std::mem::take(&mut p.jobs));
+        let jr = journal_start(Transfer::Copy, false, Verify::Off, &sources, &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        run_before_batch_flush(&jr, &t, &p, p.jobs.len(), &[]);
+        drop(jr);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c2 = cancel.clone();
+        let t2 = Arc::new(Tracker::new(Box::new(move |_, _, _| c2.store(true, Ordering::Relaxed)), cancel));
+        assert!(!resume(&journal, t2.clone()).unwrap(), "the resume was cancelled");
+        let mut pairs = t2.take_finished_results();
+        pairs.sort();
+        let mut expected = vec![(file.clone(), dst.join("a.txt")), (folder.clone(), dst.join("tree"))];
+        expected.sort();
+        assert_eq!(pairs, expected);
+        assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"alpha");
+        assert_eq!(std::fs::read(dst.join("tree/b.txt")).unwrap(), b"beta");
+        assert!(!journal.exists());
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// SF-027-C review: a folder created by this resume stays undoable when creating a later
+    /// folder fails; a foreign file blocking that later folder is not claimed.
+    #[test]
+    fn sf027c_directory_error_keeps_created_folder_undo() {
+        let b = base("sf027c-dir-error");
+        let src = b.join("src");
+        let dst = b.join("dst");
+        let (one, two) = (src.join("one"), src.join("two"));
+        std::fs::create_dir_all(&one).unwrap();
+        std::fs::create_dir_all(&two).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(one.join("a.txt"), b"one").unwrap();
+        std::fs::write(two.join("b.txt"), b"two").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let sources = vec![one.clone(), two.clone()];
+        let p = plan(&sources, &dst, false);
+        let jr = journal_start(Transfer::Copy, false, Verify::Off, &sources, &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        drop(jr);
+        std::fs::write(dst.join("two"), b"foreign blocker").unwrap();
+        let t2 = Arc::new(tracker());
+        let err = resume(&journal, t2.clone()).expect_err("the second folder cannot be created");
+        assert!(err.to_string().contains("two"), "{err}");
+        assert_eq!(t2.take_finished_results(), vec![(one.clone(), dst.join("one"))]);
+        assert!(dst.join("one").is_dir());
+        assert_eq!(std::fs::read(dst.join("two")).unwrap(), b"foreign blocker");
+        assert!(!journal.exists());
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// SF-027-C review: a vanished source without a finished record is reported as limited and
+    /// a user file at the destination is not claimed for undo (cross-volume Move).
+    #[test]
+    fn sf027c_vanished_move_source_is_not_claimed_for_undo() {
+        let b = base("sf027c-move-missing");
+        let src = b.join("src");
+        let dst = b.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let source = src.join("a.txt");
+        let target = dst.join("a.txt");
+        std::fs::write(&source, b"ours").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let p = plan(std::slice::from_ref(&source), &dst, false);
+        let jr = journal_start(Transfer::Move, false, Verify::Off, std::slice::from_ref(&source), &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        drop(jr);
+        std::fs::remove_file(&source).unwrap();
+        std::fs::write(&target, b"user file").unwrap();
+        let t2 = Arc::new(tracker());
+        assert!(resume(&journal, t2.clone()).unwrap());
+        assert_eq!(*t2.undo_limited.lock().unwrap(), Some(UndoLimit::SourceMissing));
+        assert!(t2.take_finished_results().is_empty());
+        assert_eq!(std::fs::read(&target).unwrap(), b"user file");
+        assert!(!journal.exists());
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// SF-027-C review: a replace-rename whose finished record survived the crash returns its
+    /// undo pair.
+    #[test]
+    fn sf027c_finished_replace_rename_returns_undo_pair() {
+        let b = base("sf027c-replace-finished");
+        let src = b.join("src");
+        let dst = b.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let source = src.join("a.txt");
+        let target = dst.join("a.txt");
+        std::fs::write(&source, b"new").unwrap();
+        std::fs::write(&target, b"old").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let mut p = plan(std::slice::from_ref(&source), &dst, true);
+        let n = p.conflicts.len();
+        p.resolve(&vec![Resolve::Replace; n]);
+        let jr = journal_start(Transfer::Move, true, Verify::Off, std::slice::from_ref(&source), &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        std::fs::remove_file(&target).unwrap();
+        std::fs::rename(&source, &target).unwrap();
+        jr.done(0);
+        jr.sync();
+        drop(jr);
+        let t2 = Arc::new(tracker());
+        assert!(resume(&journal, t2.clone()).unwrap());
+        assert_eq!(t2.take_finished_results(), vec![(source.clone(), target.clone())]);
+        assert_eq!(*t2.undo_limited.lock().unwrap(), None);
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert!(!source.exists());
+        assert!(!journal.exists());
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// SF-027-C review: a KeepBoth folder (non-compact `U` pair) is resumed and undone as one
+    /// folder pair while the existing destination folder stays untouched.
+    #[test]
+    fn sf027c_keep_both_folder_resumes_with_undo_pair() {
+        let b = base("sf027c-keepboth-folder");
+        let src = b.join("src");
+        let dst = b.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("a.txt"), b"new").unwrap();
+        // A file blocks the folder name: KeepBoth creates `src (2)` as a new folder tree.
+        std::fs::write(dst.join("src"), b"blocker").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let mut p = plan(std::slice::from_ref(&src), &dst, false);
+        let n = p.conflicts.len();
+        assert_eq!(n, 1);
+        p.resolve(&vec![Resolve::KeepBoth; n]);
+        let kept = dst.join("src (2)");
+        assert!(p.jobs.iter().all(|j| j.dst.starts_with(&kept)));
+        let jr = journal_start(Transfer::Copy, false, Verify::Off, std::slice::from_ref(&src), &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        drop(jr);
+        let t2 = Arc::new(tracker());
+        assert!(resume(&journal, t2.clone()).unwrap());
+        assert_eq!(t2.take_finished_results(), vec![(src.clone(), kept.clone())]);
+        assert_eq!(std::fs::read(kept.join("a.txt")).unwrap(), b"new");
+        assert_eq!(std::fs::read(dst.join("src")).unwrap(), b"blocker");
+        // Undo removes the new folder only.
+        std::fs::remove_dir_all(&kept).unwrap();
+        assert_eq!(std::fs::read(dst.join("src")).unwrap(), b"blocker");
+        assert!(src.join("a.txt").exists());
+        assert!(!journal.exists());
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// SF-027-C review: two crash/resume cycles on one `.jrn3` journal still return every undo
+    /// pair (finished record, unrecorded destination and newly resumed work).
+    #[test]
+    fn sf027c_repeated_crash_resume_keeps_full_undo() {
+        let b = base("sf027c-repeat");
+        let src = b.join("src");
+        let dst = b.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let sources: Vec<PathBuf> = ["a.txt", "b.txt", "c.txt"].iter().map(|n| src.join(n)).collect();
+        for (i, s) in sources.iter().enumerate() {
+            std::fs::write(s, format!("file {i}")).unwrap();
+        }
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let t = tracker();
+        let mut p = plan(&sources, &dst, false);
+        p.jobs = order(std::mem::take(&mut p.jobs));
+        let jr = journal_start(Transfer::Copy, false, Verify::Off, &sources, &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        // First cut: two files copied, no F record reached the disk.
+        run_before_batch_flush(&jr, &t, &p, 2, &[]);
+        drop(jr);
+        // First resume records the first file and dies before the rest.
+        {
+            let mut w = crate::journal::Writer::append(&journal).unwrap();
+            w.record(&["F", "0"]).unwrap();
+            w.sync().unwrap();
+        }
+        let t2 = Arc::new(tracker());
+        assert!(resume(&journal, t2.clone()).unwrap());
+        let mut pairs = t2.take_finished_results();
+        pairs.sort();
+        let mut expected: Vec<(PathBuf, PathBuf)> = sources.iter().map(|s| (s.clone(), dst.join(s.file_name().unwrap()))).collect();
+        expected.sort();
+        assert_eq!(pairs, expected);
+        assert!(!journal.exists());
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// SF-027-C: a torn `F` tail on a `.jrn3` journal is dropped, resume finishes the plan and
+    /// still returns the complete undo record.
+    #[test]
+    fn sf027c_torn_v3_journal_resumes_with_full_undo() {
+        let b = base("sf027c-torn");
+        let src = b.join("src");
+        let dst = b.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let sources: Vec<PathBuf> = ["a.txt", "b.txt"].iter().map(|n| src.join(n)).collect();
+        std::fs::write(&sources[0], b"alpha").unwrap();
+        std::fs::write(&sources[1], b"beta").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let t = tracker();
+        let mut p = plan(&sources, &dst, false);
+        p.jobs = order(std::mem::take(&mut p.jobs));
+        let jr = journal_start(Transfer::Copy, false, Verify::Off, &sources, &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        run_before_batch_flush(&jr, &t, &p, 1, &[0]);
+        drop(jr);
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&journal).unwrap();
+            f.write_all(b"deadbeef\tF\t1").unwrap();
+        }
+        let t2 = Arc::new(tracker());
+        assert!(resume(&journal, t2.clone()).unwrap());
+        let mut pairs = t2.take_finished_results();
+        pairs.sort();
+        let mut expected: Vec<(PathBuf, PathBuf)> = sources.iter().map(|s| (s.clone(), dst.join(s.file_name().unwrap()))).collect();
+        expected.sort();
+        assert_eq!(pairs, expected);
+        assert!(!journal.exists());
         let _ = std::fs::remove_dir_all(&b);
     }
 

@@ -401,6 +401,9 @@ pub struct Tracker {
     /// shows its own "in use" window (it may close the programs) and answers whether to try them again. Without it, the shell's own
     /// "File In Use" window comes up as before.
     pub in_use: Option<Box<dyn Fn(&[PathBuf], Held) -> bool + Send + Sync>>,
+    /// Set by a resumed job when its undo record is not complete (older journal or an
+    /// unconfirmed vanished source): the interface says so instead of promising full Undo (SF-027-C).
+    pub undo_limited: std::sync::Mutex<Option<crate::fastcopy::UndoLimit>>,
 }
 
 /// What a delete or a move was doing when an item turned out to be held by another program (for the app's "in use" window).
@@ -442,6 +445,7 @@ impl Tracker {
             ask: None,
             failures: Default::default(),
             in_use: None,
+            undo_limited: Default::default(),
         }
     }
 }

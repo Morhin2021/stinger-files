@@ -15,7 +15,7 @@ fn main() -> anyhow::Result<()> {
     let mut journals: Vec<PathBuf> = std::fs::read_dir(&dir)?
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "jrn" || x == "jrn2"))
+        .filter(|p| p.extension().is_some_and(|x| x == "jrn" || x == "jrn2" || x == "jrn3"))
         .collect();
     journals.sort();
     assert!(journals.len() >= 2, "need two journals, found {}", journals.len());

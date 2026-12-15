@@ -1056,3 +1056,78 @@ preparation `remove_file` because `run_job` removes a stale temporary before cop
 `sf027b_torn_f_batch_keeps_recorded_files_and_redoes_the_rest`,
 `sf027b_journaled_copy_keeps_exact_undo_pairs`. Old `.jrn` compatibility unchanged; no new
 dependencies. Details and test counts in BENCHMARKS.md.
+
+Final acceptance and installation (2026-12-16): Release x64 SHA-256
+`79761d5033ac2cd2d7f1effe01e156fc7749bf1f6335a452f746e0d9edfa260a` passed the isolated GUI
+acceptance (Copy, Move + Undo, Cancel, kill + Resume on 128×256 KiB synthetic files, all outputs
+SHA-256 verified, no leftover `.jrn2`/`.rfpart`, `jobs` empty) and was installed with
+`scripts\install-stinger.ps1 -NoBuild` over SF-027-A (previous copy in
+`backups\20261216-013908-1869566`; external backup in
+`%TEMP%\opencode\SF027-B-install-backup-20261216-013847`). The installed `stingerfiles.exe` hash
+matches the release; Stinger Files, DirectLook, settings, tabs, history, bookmarks, associations,
+shortcut and manifest were verified after launch. Backlog SF-027-C: restore full Undo after Resume
+(the journal stores no undo pairs for resumed jobs). Technical debt (Low): a foreign reader without
+`FILE_SHARE_WRITE` can cause a false "busy" from the best-effort share probe; the missing-folder
+cache may skip best-effort `.rfpart` cleanup when a folder is recreated concurrently; Undo does not
+restore files skipped during Resume.
+
+## SF-027-C — full Undo after Resume (local)
+
+Cause: SF-027-B journals recorded the plan and finished indices, but not the undo pairs a resumed
+operation had already made. Files copied, moved or renamed before the crash were therefore absent
+from the undo record created by Resume, so Undo after Resume left them behind or removed only the
+newly resumed part. Older `.jrn`/`.jrn2` journals carry no explicit undo coverage, and reconstructing
+pairs from the plan could claim user files that existed at a destination before the crash.
+
+`rf-win/src/fastcopy.rs`: new operations write `.jrn3` (same v2 token encoding and batched `F`
+records as `.jrn2`). New folder roots whose one pair covers the whole tree (`new_tree`, including
+KeepBoth folders) are stored as `U src dst` (compact when usual); `J` records use an uppercase op
+(`C`/`R`) for files covered by that folder pair and lowercase (`c`/`r`) for jobs with their own
+pair. `load_resume` reads `U` and marks `J` jobs with `undo` only in v3; `Interrupted.undo` reports
+v3. `interrupted()` scans `.jrn`, `.jrn2` and `.jrn3` and, when duplicate journals of the same
+operation are merged, keeps the v3 attempt so the resumed job remains undoable (dropping the older
+duplicate). `resume` sets `UndoLimit::LegacyJournal` for v1/v2 (no synthesised pairs), prepares
+prior finished work without guessing: a rename whose source is gone is proven by its destination
+(or by a finished record for replace jobs), a cross-volume copy whose source is gone is proven by a
+finished record plus the destination, and already-finished copies keep their pair; an unconfirmed
+vanished source sets `UndoLimit::SourceMissing` and its destination is not claimed. Prior pairs and
+already-made destinations are passed through `run_jobs_prior`, so a cancelled or failed resume still
+returns undo coverage for files changed before the crash. `rf-win/src/fileops.rs` adds
+`Tracker.undo_limited`. `rf-app/src/status_center.rs` warns in the Resume prompt for journals
+without undo coverage, builds one `UndoOp::Transferred` for the whole resumed operation (clearing
+it for legacy journals) and reports the limitation on the result card; `i18n_en.rs` holds the new
+sentences (English in both places for now). `rf-app/src/undo.rs` drops undo pairs whose destination
+is already gone before deleting or moving back. `examples/resume_race.rs` accepts `.jrn3`. Old
+`.jrn`/`.jrn2` journals stay resumable and report the limitation instead of reconstructing history.
+Tests: `fastcopy::tests::sf027c_resumed_copy_undo_covers_pre_crash_and_resumed_files`,
+`sf027c_resumed_folder_copy_uses_one_folder_undo_pair`,
+`sf027c_resumed_rename_move_undo_includes_pre_crash_renames`,
+`sf027c_resumed_move_after_partial_source_removal_keeps_undo_pairs`,
+`sf027c_vanished_replace_rename_is_not_claimed_for_undo`,
+`sf027c_legacy_jrn2_resume_reports_undo_unavailable`,
+`sf027c_interrupted_prefers_a_v3_duplicate`,
+`sf027c_cancelled_resume_keeps_prior_undo_coverage`,
+`sf027c_cancelled_resume_keeps_unrecorded_file_and_folder_undo`,
+`sf027c_directory_error_keeps_created_folder_undo`,
+`sf027c_vanished_move_source_is_not_claimed_for_undo`,
+`sf027c_finished_replace_rename_returns_undo_pair`,
+`sf027c_keep_both_folder_resumes_with_undo_pair`,
+`sf027c_repeated_crash_resume_keeps_full_undo`,
+`sf027c_torn_v3_journal_resumes_with_full_undo`, and `undo::tests::present_pairs_drops_destinations_that_are_already_gone`.
+Limits: files overwritten by a Replace are not restored by Undo (same as before); a mixed
+same-volume + cross-volume move is still two journals; shell-delegated leftovers keep their own
+undo pairs; legacy journals remain resumable but without Undo. If a user creates a file or folder at
+a resumed destination (or a `U` folder destination) after a crash and Resume is cancelled or fails
+before re-copying it, Undo may treat that destination as part of the resumed operation; `undo.rs`
+only drops pairs whose destination is already gone and does not verify file identity. Measurements
+and acceptance are in BENCHMARKS.md and STINGER_PROGRESS.md.
+
+Final acceptance and installation (2026-12-16): Release x64 SHA-256
+`87c9caefe62a9fe307d7147cb448291984bf161dc74aad016de219d4e217a38b` passed targeted tests
+(`fastcopy::tests` 74/0/2, `undo::tests` 6/0/1, `status_center::tests` 26/0/2) and isolated GUI
+acceptance (Copy, repeated kill + Resume, same-volume and cross-volume Move, legacy `.jrn2` warning,
+Replace/Skip/KeepBoth conflicts; all outputs SHA-256 verified, no leftover `.jrn3`/`.jrn2`/`.rfpart`,
+`jobs` empty) and was installed with `scripts\install-stinger.ps1 -NoBuild` over SF-027-B (previous
+copy in `backups\20261216-030040-8609835`; external backup in
+`%TEMP%\opencode\SF027-C-install-backup-20261216-025234`). Installed hashes match `target\release`;
+profile, associations, shortcut, ARP and manifest verified; `stinger-monitor.exe` untouched.

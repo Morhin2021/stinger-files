@@ -839,3 +839,49 @@ before; retry later); the `DirPresence` missing-folder cache can miss best-effor
 if another process recreates the folder during the same preparation; resumed jobs still do not
 restore undo pairs for files skipped as already finished (pre-existing, journal has no undo
 records).
+
+### SF-027-C — full Undo after Resume, 2026-12-16
+
+Base: `cc7b93a0`. Same Release benchmark command as SF-027-B (`sf027b_journal_bench`, synthetic
+200,000-job plan, sources absent; separate 2,000 × 4 KiB copy with journaling, three passes).
+
+| Metric | SF-027-B final | SF-027-C |
+|---|---:|---:|
+| Plan journal bytes (200,000 jobs) | 17,400,223 | 17,400,223 |
+| Plan write | 156.2 ms | 157.9 ms |
+| `interrupted()` startup scan | 14.3 ms | 14.2 ms |
+| `resume()` load+prepare (sources absent) | 248.6 ms | 277.2 ms |
+| Copy 2,000 × 4 KiB with journal | 247.5 / 243.7 / 229.7 ms | 290.6 / 329.6 / 353.7 ms |
+
+Journal size is unchanged (`.jrn3` keeps the v2 token encoding and batched `F` records; `U` adds one
+pair per new folder root and `J` records carry `c`/`r`/`C`/`R`). The resume pass is 28.6 ms slower
+on this run (additional undo-coverage proof checks); the copy pass shows run-to-run machine noise
+plus the v3 bookkeeping. Both remain far below the pre-SF-027-B resume (9.7 s).
+
+Targeted tests after the review fixes: `fastcopy::tests` 74 passed / 0 failed / 2 ignored (15
+`sf027c_*` tests included), `undo::tests` 6 passed / 0 failed / 1 ignored, `status_center::tests`
+26 passed / 0 failed / 2 ignored. `cargo check --offline --locked -p rf-win --tests --examples -j 2`
+and `-p rf-app -j 2` passed with pre-existing warnings only; `git diff --check` clean; no
+manifest/dependency changes.
+
+Reviewer: first round found one Major (cancelled Resume lost Undo coverage for pre-crash copies
+without `F` and for `U` folder pairs) and one Minor (cancel/error in `create_dir` lost `U` pairs);
+both fixed and confirmed in the second round. Follow-up fixes also close cancellation during the
+preparation loop and narrow the unrecorded-destination check to regular files. Residual Low/Minor
+risks recorded in STINGER_PROGRESS.md and CUSTOMIZATIONS.md.
+
+GUI acceptance (isolated `SF027_SMOKE=1`, synthetic 128 × 256 KiB, Release x64 SHA-256
+`87c9caef…a38b`): Copy kill → Resume → Undo (128/128 SHA-256, source intact, destination removed);
+repeated kill during Resume → Resume → Undo (128/128); same-volume rename Move kill → Resume → Undo
+and cross-volume C: → D: Move kill → Resume → Undo (both 128/128, source restored); legacy `.jrn2`
+shows the Undo-unavailable warning and resumes 128/128 without creating an undo record; Replace,
+Skip and KeepBoth conflicts before a crash resume correctly (Skip keeps the original conflicting
+file and Undo leaves it untouched; KeepBoth keeps the original and Undo removes only the new copy;
+Replace does not restore the overwritten original, as documented). Every scenario ended with
+`jobs` empty and no `.jrn3`/`.jrn2`/`.rfpart`. Details and screenshots are in STINGER_PROGRESS.md
+and `%TEMP%\opencode\SF027-C-acceptance`. Release x64
+`cargo build --offline --locked --release -p rf-app --bin stingerfiles -j 2` passed (7 m 16 s);
+SHA-256 of `target/release/stingerfiles.exe`:
+`87c9caefe62a9fe307d7147cb448291984bf161dc74aad016de219d4e217a38b`. Installed over SF-027-B
+with `scripts\install-stinger.ps1 -NoBuild`; installed hashes match `target\release`, profile and
+registry checks passed (details in STINGER_PROGRESS.md).

@@ -332,3 +332,12 @@ on top.
   duplicating files; torn F batches and undo pairs are covered by tests. Resume
   preparation no longer stats/removes every missing source, destination and temp
   path individually (200,000 synthetic jobs: 9.57 s -> 0.25 s).
+- SF-027-C (local): Undo after Resume covers the whole operation, including files
+  copied, moved or renamed before the crash. New operations write `.jrn3` with
+  explicit undo coverage (folder-root `U` pairs and per-job `c`/`r` records);
+  resumed Copy/Move (same-volume rename and cross-volume copy) returns one undo
+  record for prior and newly completed work, preserves it on cancel/failure, and
+  never claims a destination it cannot prove. Old `.jrn`/`.jrn2` journals still
+  resume but warn that Undo is unavailable instead of reconstructing history;
+  duplicate journals prefer the undo-capable one; undo skips destinations that
+  are already gone.

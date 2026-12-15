@@ -1355,13 +1355,17 @@ fn ask_resume(job: rf_win::fastcopy::Interrupted, window: &mut gpui_kit::Window,
         Transfer::Move => t!("Yarıda kalan bir taşıma var"),
     };
     let what = format!("{} → {}", named(&job.sources), short(&job.dest));
-    let msg = format!(
+    let mut msg = format!(
         "{what}\n{} / {} {}\n\n{}",
         job.done.min(job.files),
         job.files,
         t!("dosya tamamlandı"),
         t!("Kaldığı yerden devam edilsin mi? Tamamlanan dosyalar kaynaklarıyla yeniden karşılaştırılır, yarım kalanlar baştan kopyalanır.")
     );
+    if !job.undo {
+        msg.push_str("\n\n");
+        msg.push_str(t!("This job was saved by an older version: Undo will not be available after resuming."));
+    }
     let (j1, j2) = (job.clone(), job.clone());
     crate::prompt::show(
         title,
@@ -1386,7 +1390,9 @@ fn ask_resume(job: rf_win::fastcopy::Interrupted, window: &mut gpui_kit::Window,
     );
 }
 
-/// Carries a cut-off job on in the Status Center, with its original plan.
+/// Carries a cut-off job on in the Status Center, with its original plan. Its completed files
+/// (before the crash and in this resume) become one undo record for the whole operation when the
+/// journal carries undo coverage (SF-027-C).
 pub fn resume_job(cx: &mut App, job: rf_win::fastcopy::Interrupted) {
     let verb = match job.kind {
         Transfer::Copy => t!("Kopyalanıyor"),
@@ -1395,13 +1401,54 @@ pub fn resume_job(cx: &mut App, job: rf_win::fastcopy::Interrupted) {
     let title = format!("{verb}: {} → {}", named(&job.sources), short(&job.dest));
     let limit = u64::from(cx.global::<crate::settings::Settings>().copy_speed_limit) << 20;
     let (reread, noted) = reread_after();
-    let on_done: OnDone = Box::new(move |_, cx: &mut App| reread(cx));
-    start_file_op(cx, title, move |t| {
+    let open_dest = job.dest.clone();
+    let words = match job.kind {
+        Transfer::Copy => t!("{items} kopyalanıyor: {dest}"),
+        Transfer::Move => t!("{items} taşınıyor: {dest}"),
+    }
+    .replace("{items}", &named(&job.sources))
+    .replace("{dest}", &short(&job.dest));
+    let mark = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
+    let marker = mark.clone();
+    let undo_supported = job.undo;
+    let outcome: Arc<std::sync::Mutex<Option<rf_win::fastcopy::UndoLimit>>> = Arc::new(std::sync::Mutex::new(None));
+    let outcome_done = outcome.clone();
+    let id_cell = Arc::new(std::sync::Mutex::new(0u64));
+    let id_done = id_cell.clone();
+    let title_done = title.clone();
+    let on_done: OnDone = Box::new(move |_, cx: &mut App| {
+        reread(cx);
+        let limited = *outcome_done.lock().unwrap();
+        if let Some(reason) = limited {
+            let id = *id_done.lock().unwrap();
+            if id != 0 {
+                let note = match reason {
+                    rf_win::fastcopy::UndoLimit::LegacyJournal => t!("Undo is unavailable: this job was resumed from an older journal."),
+                    rf_win::fastcopy::UndoLimit::SourceMissing => t!("Undo is partial: a source disappeared before it could be confirmed."),
+                };
+                crate::status_center::set_result(cx, id, Some(format!("{title_done} — {note}")), None);
+            }
+        }
+    });
+    let id = start_file_op(cx, title, move |t| {
         let _busy = rf_win::activity::begin();
         noted.note(job.kind, &job.sources, &job.dest);
         t.limit.store(limit, Ordering::Relaxed);
-        rf_win::fastcopy::resume(&job.journal, t)
+        let r = rf_win::fastcopy::resume(&job.journal, t.clone());
+        let limited = *t.undo_limited.lock().unwrap();
+        *outcome.lock().unwrap() = limited;
+        let mut pairs = t.take_finished_results();
+        if matches!(limited, Some(rf_win::fastcopy::UndoLimit::LegacyJournal)) {
+            pairs.clear();
+        }
+        if !pairs.is_empty() {
+            *marker.lock().unwrap() = pairs.first().map(|(_, made)| made.clone());
+            crate::undo::push(crate::undo::UndoOp::Transferred { kind: job.kind, pairs });
+        }
+        r
     }, Some(on_done));
+    *id_cell.lock().unwrap() = id;
+    set_extras(cx, id, Some(words), Some(open_dest), undo_supported.then_some(mark));
 }
 
 pub fn archive_progress_pub(t: &Tracker) -> impl FnMut(rf_archive::Progress) + '_ {

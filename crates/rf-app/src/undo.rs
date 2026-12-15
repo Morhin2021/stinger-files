@@ -172,7 +172,7 @@ fn top_made(stack: &[UndoOp], path: &std::path::Path) -> bool {
 #[cfg(test)]
 mod tests {
     // (not `use super::*`: the toolkit's glob brings an attribute named `test` that shadows the real one)
-    use super::{PathBuf, Transfer, UndoOp, top_made};
+    use super::{PathBuf, Transfer, UndoOp, present_pairs, top_made};
 
     fn recycled(bin: &str) -> UndoOp {
         UndoOp::Recycled { pairs: vec![("source".into(), bin.into())] }
@@ -280,6 +280,19 @@ mod tests {
     }
 
     #[test]
+    fn present_pairs_drops_destinations_that_are_already_gone() {
+        let dir = std::env::temp_dir().join(format!("rf-undo-present-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let there = dir.join("there.txt");
+        let gone = dir.join("gone.txt");
+        std::fs::write(&there, b"x").unwrap();
+        let pairs = vec![(dir.join("s1"), there.clone()), (dir.join("s2"), gone)];
+        assert_eq!(present_pairs(pairs), vec![(dir.join("s1"), there)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_undo_button_of_a_card_needs_its_own_record_on_top_of_the_stack() {
         let made = PathBuf::from(r"C:\rf-test-card\made.bin");
         let copy = UndoOp::Transferred { kind: Transfer::Copy, pairs: vec![(PathBuf::from(r"C:\rf-test-card\src.bin"), made.clone())] };
@@ -306,6 +319,12 @@ pub fn forget_organized(token: u64) -> bool {
     true
 }
 
+/// Drops pairs whose destination is already gone (removed by the user after a crash or resume):
+/// Undo must not fail on them or touch anything else (SF-027-C).
+fn present_pairs(pairs: Vec<(PathBuf, PathBuf)>) -> Vec<(PathBuf, PathBuf)> {
+    pairs.into_iter().filter(|(_, dst)| std::fs::symlink_metadata(dst).is_ok()).collect()
+}
+
 fn undo_op(op: UndoOp, ticket: Arc<()>, cx: &mut App) {
     match op {
         UndoOp::Renamed { from, to } => {
@@ -317,12 +336,14 @@ fn undo_op(op: UndoOp, ticket: Arc<()>, cx: &mut App) {
         UndoOp::Created { path } => crate::status_center::delete_ex(cx, vec![path], false, false),
         UndoOp::CreatedAll { paths } => crate::status_center::delete_ex(cx, paths, false, false),
         UndoOp::Transferred { kind: Transfer::Copy, pairs } => {
+            let pairs = present_pairs(pairs);
+            if pairs.is_empty() { return; }
             crate::status_center::delete_ex(cx, pairs.into_iter().map(|(_, dst)| dst).collect(), false, false)
         }
         UndoOp::Transferred { kind: Transfer::Move, pairs } => {
             // Move everything back, grouped by original folder.
             let mut groups: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> = Default::default();
-            for (src, dst) in pairs {
+            for (src, dst) in present_pairs(pairs) {
                 if let Some(parent) = src.parent() {
                     groups.entry(parent.to_path_buf()).or_default().push(dst);
                 }

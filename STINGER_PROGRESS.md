@@ -767,3 +767,202 @@ Release x64: `cargo build --offline --locked --release -p rf-app --bin
 stingerfiles -j 2` (6 м 42 с), SHA-256 `target/release/stingerfiles.exe`:
 `79761d5033ac2cd2d7f1effe01e156fc7749bf1f6335a452f746e0d9edfa260a`. Push,
 установка и изменение пользовательского профиля не выполнялись.
+
+### SF-027-B — итоговая приёмка и установка, 2026-12-16
+
+Целевая GUI-приёмка итогового EXE (`target/release/stingerfiles.exe`, SHA-256
+`79761d5033ac2cd2d7f1effe01e156fc7749bf1f6335a452f746e0d9edfa260a`, 59 564 032 байт)
+выполнена на изолированном профиле `%TEMP%\opencode\SF027-B-final-acceptance`
+(128×256 KiB синтетических файлов, `SF027_SMOKE=1`, `copy_speed_limit=2`,
+`transfer_progress="card"`):
+- Copy: 128/128 SHA-256 идентичны, `jobs` пуст, `.rfpart` и лишних файлов нет,
+  карточка «Completed» с Open destination/Undo.
+- Move + Undo: 128/128 идентичны, источник удалён; Undo вернул 128/128 файлов,
+  `target` пуст, `jobs` пуст, `.rfpart` нет.
+- Cancel во время копирования (16 файлов, `.jrn2` 5 280 байт): итог 32/128,
+  все 32 SHA-256 идентичны, остальные не созданы, источник цел, `.rfpart` 0,
+  `jobs` пуст, карточка «Cancelled».
+- Kill процесса при 16 скопированных файлах: `.jrn2` 5 280 байт сохранился;
+  после перезапуска в том же профиле показан промпт «A copy was cut off»;
+  Resume продолжил копирование, итог 128/128 SHA-256 идентичны, источник цел,
+  `.rfpart` 0, лишних файлов нет, `jobs` пуст, карточка «Completed» (Undo
+  после Resume отсутствует — см. backlog SF-027-C).
+
+Перед установкой: активных операций и журналов в `%APPDATA%\stingerfiles\jobs`
+и `%LOCALAPPDATA%\stingerfiles` нет; пользовательский `stingerfiles.exe`
+закрыт штатно через сообщение quit в search-pipe, DirectLook завершился сам;
+`stinger-monitor.exe` не затронут. Создана внешняя резервная копия SF-027-A и
+профилей в `%TEMP%\opencode\SF027-B-install-backup-20261216-013847`
+(`Install`, `Roaming/Local-stingerfiles`, `Roaming/Local-rustyfiles`,
+`StartMenu`, `SHA256.json`, `PRE_STATE.json`).
+
+Установка `scripts\install-stinger.ps1 -NoBuild` прошла успешно (версия 1.1.3,
+предыдущая копия в `backups\20261216-013908-1869566`). После установки:
+SHA-256 установленного `stingerfiles.exe` =
+`79761d5033ac2cd2d7f1effe01e156fc7749bf1f6335a452f746e0d9edfa260a`;
+`directlook.exe`, `rustyfiles_dialog.dll`, `rustyfiles-shellguard.exe`
+совпадают с `target\release`; `install-stinger.json` обновлён, `pending-*` нет;
+ARP, ярлык и ассоциации (`Folder\shell\open`, `StingerFiles.Archive`) не
+изменились. Запуск установленной сборки на пользовательском профиле открыл
+окно с восстановленной вкладкой `session_tabs`, DirectLook запустился с
+`--background`; `settings.toml` изменился только в `starts` (94→95),
+`folder_history.json` — штатное обновление истории, остальные ключевые файлы
+профиля (закладки, layouts, start-pins, tags, quicksearch, arrivals,
+directlook.toml, desktop-layout) побайтно не изменились; `jobs` пуст, новых
+`.jrn2`/`.rfpart` нет. Откат не потребовался.
+
+Backlog SF-027-C: восстановление полноценного Undo после Resume (журнал не
+хранит undo-записи для возобновлённых заданий). Технический долг (Low):
+ложное «занято» при стороннем читателе без `FILE_SHARE_WRITE`; кэш отсутствующей
+папки может пропустить best-effort очистку `.rfpart` при конкурентном
+пересоздании папки; Undo не восстанавливает файлы, пропущенные при Resume.
+Исходники не изменялись; изменения только в документации, push не выполнялся.
+
+## SF-027-C — полноценный Undo после Resume, 2026-12-16
+
+Базовый коммит `cc7b93a0`. Причина: журналы SF-027-B хранили план и номера
+завершённых заданий, но не undo-пары уже выполненной части. После аварийного
+завершения Resume возвращал Undo только для новых файлов; скопированные,
+перемещённые и переименованные до аварии файлы оставались вне Undo. В старых
+`.jrn`/`.jrn2` явных данных об undo-покрытии нет, и восстановление пар по плану
+могло бы присвоить пользовательские файлы, уже лежавшие в месте назначения.
+
+Architect (один анализ): формат `.jrn3` (v3) с тем же v2-кодированием путей и
+батчами `F`; `U src dst` для корней новых деревьев (одна пара на всё дерево,
+включая KeepBoth); в `J` регистр операции (`c`/`r` — своя пара, `C`/`R` — покрыто
+парой каталога); v1/v2 читаются без синтеза пар с `UndoLimit::LegacyJournal`;
+`Interrupted.undo` — только v3; при слиянии дубликатов `interrupted()`
+предпочитает v3; UI показывает ограничение Undo.
+
+Реализация:
+- `rf-win/src/fastcopy.rs`: `JournalFormat {V1,V2,V3}` и `Jr.format`;
+  `journal_start` пишет `.jrn3`, `U`-пары и `J` с `c/r/C/R`; `load_resume`
+  разбирает `U` и выставляет `undo` только для v3; `interrupted()` учитывает
+  `.jrn3` и предпочитает v3 при равном `done`; `resume()` для v1/v2 ставит
+  `UndoLimit::LegacyJournal`, для v3 собирает доказанные `prior_undo`/`prior_done`
+  (Rename без источника — по существующему dst или завершённому replace;
+  Copy без источника — по завершённому `F` и dst; не-replace Copy с dst без `F`
+  — только если dst обычный файл, не reparse; недоказанный исчезнувший источник
+  даёт `UndoLimit::SourceMissing` без присвоения dst); отмена в фазе подготовки
+  завершает операцию штатно с сохранением покрытия; `run_jobs_prior` и
+  `keep_undo_on_stop` сохраняют пары при отмене/ошибке `create_dir` и при
+  частичном сбое.
+- `rf-win/src/fileops.rs`: `Tracker.undo_limited`.
+- `rf-app/src/status_center.rs`: предупреждение в промпте Resume для журналов
+  без Undo; `resume_job` после `fastcopy::resume` забирает результаты и создаёт
+  один `UndoOp::Transferred` на всю операцию (для legacy — без Undo), ставит
+  `undo_mark`; `on_done` показывает ограничение на карточке результата;
+  `set_extras` учитывает `undo_supported`.
+- `rf-app/src/undo.rs`: `present_pairs` отбрасывает пары с уже отсутствующим
+  dst для Copy и Move.
+- `rf-app/src/i18n_en.rs`: три новые строки (английский текст в обоих местах).
+- `rf-win/examples/resume_race.rs`: фильтр расширений включает `.jrn3`.
+
+Stinger-Reviewer (два раунда): первый раунд подтвердил Major (отмена Resume
+теряла Undo для скопированных до аварии файлов без `F` и U-пар) и Minor
+(ошибка/отмена `create_dir` теряла U-пары). Исправлено: `prior_done` для
+не-replace Copy, `keep_undo_on_stop` для отмены/ошибки и частичного сбоя,
+сохранение U-пар только для реально существующего не-reparse каталога.
+Повторный раунд подтвердил закрытие обеих находок; дополнительно закрыт
+остаточный путь отмены в фазе подготовки (штатное завершение с сохранением
+`prior_undo`/`prior_done`) и сужена проверка dst до обычного файла. Остаточные
+риски (Low/Minor, зафиксированы): пользовательский файл/каталог, созданный на
+месте dst/U-каталога между аварией и отменой Resume до перекопирования, может
+быть присвоен Undo; `present_pairs` не проверяет идентичность файла; Replace
+не восстанавливает перезаписанные файлы; Undo Move при уже существующем
+источнике; `SourceMissing` с пустыми парами всё равно показывает «Undo is
+partial».
+
+Тесты SF-027-C: 15 `sf027c_*` в `fastcopy::tests` + `undo::tests::
+present_pairs_drops_destinations_that_are_already_gone`; `fastcopy::tests`
+74 passed / 0 failed / 2 ignored, `undo::tests` 6 passed / 0 failed / 1 ignored.
+`cargo check --offline --locked -p rf-win --tests --examples -j 2` и
+`-p rf-app -j 2` прошли (только предсуществующие warnings), `git diff --check`
+чист.
+
+Бенчмарк Release (`sf027b_journal_bench`, 200 000 заданий): журнал
+17 400 223 байт (как SF-027-B), запись 157.9 ms, `interrupted()` 14.2 ms,
+resume 277.2 ms, copy 2000×4KiB [290.6, 329.6, 353.7] ms (SF-027-B: 156.2 ms,
+14.3 ms, 248.6 ms, [247.5, 243.7, 229.7] ms). Размер журнала не изменился;
+добавленная проверка undo-покрытия при resume укладывается в шум/единицы-
+десятки ms.
+
+Release x64: `cargo build --offline --locked --release -p rf-app --bin
+stingerfiles -j 2` (7 м 16 с), SHA-256 `target/release/stingerfiles.exe`:
+`87c9caefe62a9fe307d7147cb448291984bf161dc74aad016de219d4e217a38b`
+(59 546 112 байт).
+
+### SF-027-C — GUI-приёмка, 2026-12-16
+
+Изолированный профиль `%TEMP%\opencode\SF027-C-acceptance` (тот же EXE,
+SHA-256 `87c9caef…a38b`; 128×256 KiB синтетических файлов, `SF027_SMOKE=1`,
+`copy_speed_limit=2`, `transfer_progress=card`); пользовательский профиль и
+`stinger-monitor.exe` не затрагивались.
+
+- Copy, kill → Resume → Undo: kill при 16 файлах, `.jrn3` 5 283 байт, `.rfpart`
+  0; Resume — dst 128/128 SHA-256, src 128, `.rfpart`/лишних файлов/журналов
+  нет, `jobs` пуст; Undo — destination удалён/пуст, src 128/128 SHA-256, `jobs`
+  пуст.
+- Повторный kill во время Resume → Resume → Undo: первый kill при 16 (`.jrn3`
+  5 281 байт), Resume убит при dst 32, журнал тот же; второй Resume — 128/128
+  SHA-256, src 128, `.rfpart` 0, extra 0, журналов нет, `jobs` пуст; Undo —
+  destination удалён, src 128/128 SHA-256.
+- Move same-volume (rename): предсоздана пустая `target\source`, чтобы получить
+  128 rename-заданий; kill при dst 4 / src 124 (`.jrn3` 5 119 байт); Resume —
+  dst 128/128 SHA-256, источник удалён, журналов/`.rfpart` нет, `jobs` пуст;
+  Undo — src 128/128 SHA-256, dst пуст (осталась только предсозданная пустая
+  папка), `jobs` пуст.
+- Move cross-volume C: → D: (уникальная временная папка на D:, удалена после):
+  kill при dst 8 / src 128 (`.jrn3` 5 213 байт); Resume — dst 128/128 SHA-256,
+  источник удалён, журналов/`.rfpart` нет, `jobs` пуст; Undo — src 128/128
+  SHA-256, dst удалён, `jobs` пуст.
+- Legacy `.jrn2`: аварийный `.jrn3` (5 283 байт) сконвертирован в `.jrn2`
+  (5 268 байт: удалена запись `U`, `J C` заменены на `J c`, CRC пересчитаны);
+  в промпте OCR подтвердил предупреждение «This job was saved by an older
+  version: Undo will not be available after resuming.»; Resume — 128/128
+  SHA-256, src 128, `.rfpart`/extra/журналов нет, `jobs` пуст; карточка —
+  «… Undo is unavailable … Completed» (строка обрезана многоточием); попытка
+  Undo через command palette состояние не изменила (dst 128, src 128).
+- Конфликты при Resume (в `target\source` предсоздан `sample-1.bin` с другим
+  SHA-256; вариант выбирался в GUI через OCR-координаты):
+  - Replace: kill при 33 файлах (`.jrn3` 5 247 байт); Resume — 128/128 SHA-256,
+    перезаписанный `sample-1.bin` совпадает с источником, журналов/`.rfpart`
+    нет; Undo — dst файлов 0, исходный файл до Replace не восстановлен
+    (известное ограничение), пустая папка осталась, src 128.
+  - Skip: kill при 33 файлах (`.jrn3` 5 236 байт); Resume — всего 128 файлов:
+    исходный `sample-1.bin` сохранил SHA-256, остальные 127/127 совпадают;
+    Undo — остался только `sample-1.bin` с тем же SHA-256, 127 скопированных
+    удалены, src 128.
+  - KeepBoth: kill при 33 файлах (`.jrn3` 5 274 байт); Resume — 129 файлов:
+    исходный `sample-1.bin` цел, `sample-1 (2).bin` совпадает с источником,
+    остальные 127/127 совпадают; Undo — остался только исходный
+    `sample-1.bin`, `sample-1 (2).bin` и остальные скопированные удалены,
+    src 128.
+Во всех сценариях после завершения `jobs` пуст, `.jrn3`/`.jrn2`/`.rfpart` и
+лишних файлов нет. Не проверялись GUI-сценарии: отмена Resume после аварии
+(покрыта unit-тестами), конфликт папок при Resume (покрыт unit-тестами
+KeepBoth-папки), shell-остатки и ARM64.
+
+### SF-027-C — установка, 2026-12-16
+
+Перед установкой пользовательский Stinger Files (PID 25320) закрыт штатно через
+search-pipe (`\x01quit`), DirectLook (PID 17172) завершился сам;
+`stinger-monitor.exe` (PID 8804) не затронут. Создан внешний бэкап в
+`%TEMP%\opencode\SF027-C-install-backup-20261216-025234` (`Install`,
+`Roaming/Local-stingerfiles`, `Roaming/Local-rustyfiles`, `StartMenu`,
+`SHA256.json`, `PRE_STATE.json`). Установка `scripts\install-stinger.ps1
+-NoBuild` прошла успешно (версия 1.1.3; предыдущая копия в
+`backups\20261216-030040-8609835`). Установленные `stingerfiles.exe`,
+`directlook.exe`, `rustyfiles_dialog.dll`, `rustyfiles-shellguard.exe`
+совпадают с `target\release` по SHA-256; `install-stinger.json` обновлён,
+`pending-*` нет; ARP, ярлык и ассоциации не изменились. После запуска
+установленной сборки работают `stingerfiles.exe` (PID 6108) и DirectLook
+(PID 26892) из установленного каталога; `jobs` пуст, журналов/`.rfpart` нет.
+В `settings.toml` изменились `starts` 95→96, сохранённая вкладка
+`session_tabs` (`pars\suma` вместо прежней `копилка` — актуальная сессия
+записана при штатном закрытии) и позиция окна; `folder_history.json` обновлён
+штатно; `directlook.toml`, `desktop-layout.json`, `arrivals.json`,
+`quicksearch*.json`, `tags.json`, `start-pins.json`, `layouts.json`
+побайтно не изменились. Откат не потребовался.
+
+Push и публикация не выполнялись.
