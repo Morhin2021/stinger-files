@@ -793,3 +793,49 @@ flushed yet), completed 128/128 SHA-256 identical, kept the source intact, left 
 and emptied the journal folder. Not verified on this build: cross-process resume race during
 `load_resume` (in-process guarded by `RUNNING`), ARM64 build, live shell partial-failure dialogs,
 tray/explicit-exit matrix.
+
+### SF-027-B final pre-release audit — 2026-12-16
+
+Profiling `sf027b_journal_bench` (Release x64, 200,000 synthetic jobs, sources absent) showed
+`resume()` 9.57 s: `read_head`+`claim` 0.08 ms, `load_resume` 109 ms, `append_at` 0.12 ms,
+preparation loop 8.79 s, `threads_for` 0.7 ms, `run_jobs` 3.6 ms, `finish` <0.1 ms. Inside the
+preparation loop, 600,000 filesystem lookups (one `symlink_metadata` for source, one for
+destination, one `remove_file` of `.rfpart` per job) took 8.64 s: source 2.71 s, destination
+2.75 s, temporary removal 3.18 s.
+
+Fix: `DirPresence` caches missing parent folders; destination is statted only for Copy after the
+source exists (Rename does not use it); temporary cleanup is skipped when its parent folder is
+missing or the job is recorded finished (finished replace jobs still remove a stale `.rfpart`);
+the redundant preparation `remove_file` for jobs that will run was removed (run_job removes a
+stale temporary before copying).
+
+After (same bench, Release): resume 248.6 ms, plan journal 17,400,223 bytes, write 156.2 ms,
+interrupted 14.3 ms, copy 2000×4KiB [247.5, 243.7, 229.7] ms. (Previous after-SF-027-B pass:
+resume 9.767 s, write 155.4 ms, interrupted 14.1 ms, copy [253.4, 243.2, 290.8] ms.)
+
+Cross-process check: temporary two-process harness (two child processes call `resume` on the same
+`.jrn2`, 4 × 1 MiB, 1 MiB/s limit, started 150 ms apart): one `OK true` in 1.017 s, the other
+`ERR Bu işlem zaten çalışıyor` in 0.000 s; destination 4/4 identical, no `.rfpart`, journal gone.
+
+Environmental tests on base `37120aba` in an isolated detached worktree (separate target dir,
+removed after): `default_fm::tests::enable_disable_in_scratch_key` failed at `default_fm.rs:372`
+(`assertion failed: is_enabled(&root)`), `dock::island::tests::a_popup_made_from_a_framed_window_has_no_frame_left`
+failed at `dock/island.rs:299` (`(960, 720, 1266, 966)` vs `(640, 480, 844, 644)`),
+`look::pdf::tests::renders_a_page` failed at `look/pdf.rs:139` (`(560, 280)` vs `(400, 200)`).
+Same three fail on the changed tree; no new failures.
+
+Tester after the fix: journal 2/0/0; fastcopy 59/0/2 (8 new tests included); rf-win targeted
+fastdelete 1/0, fileops 6/0/2 ignored, engine_guard 11/0; rf-app targeted status_center 26/0/2,
+conflict_dialog 14/0, last_window 2/0, transfer_view 5/0, i18n 4/0; full rf-app 1,352/0/18;
+full rf-win 2,522/3/43 (the three environmental failures above); checks rf-app all-targets and
+rf-win examples exit 0 with pre-existing warnings; `git diff --check` clean, no manifest changes.
+Release x64 `cargo build --offline --locked --release -p rf-app --bin stingerfiles -j 2` passed
+(6 m 42 s); SHA-256 of `target/release/stingerfiles.exe`:
+`79761d5033ac2cd2d7f1effe01e156fc7749bf1f6335a452f746e0d9edfa260a`.
+
+Reviewer follow-up: no high/medium findings. Low notes kept: a third-party reader without
+`FILE_SHARE_WRITE` can make `Writer::lock`/`in_use` report busy (same best-effort sharing probe as
+before; retry later); the `DirPresence` missing-folder cache can miss best-effort `.rfpart` cleanup
+if another process recreates the folder during the same preparation; resumed jobs still do not
+restore undo pairs for files skipped as already finished (pre-existing, journal has no undo
+records).

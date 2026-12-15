@@ -1037,3 +1037,22 @@ do not pick up `.jrn2`; old journals without v2 records stay readable. Tests:
 `sf027b_torn_tail_after_p_is_dropped_without_losing_the_plan`,
 `sf027b_batched_f_records_are_deduplicated_and_counted`, and manual `sf027b_journal_bench`.
 Measurements, test counts and GUI crash/resume acceptance are in BENCHMARKS.md and STINGER_PROGRESS.md.
+
+Pre-release follow-up (same SF-027-B): `resume` now holds `Writer::lock` (read+write,
+`FILE_SHARE_READ`) before `read_head`/`load_resume`; a sharing violation maps to `ALREADY_RUNNING`,
+the lock is dropped before `discard`, and the same handle is reused by `Writer::from_file_at` to cut
+a torn tail. A concurrent `interrupted()`/`discard()` cannot remove or offer an active journal.
+Resume preparation uses `DirPresence` to cache missing parent folders, stats destinations only for
+Copy after the source exists, skips `.rfpart` cleanup when the parent is missing or the job is
+recorded finished (finished replace jobs still clean a stale `.rfpart`), and drops a redundant
+preparation `remove_file` because `run_job` removes a stale temporary before copying. Synthetic
+200,000-job resume 9.57 s -> 0.25 s; journal bytes, write and startup scan unchanged. Tests:
+`sf027b_second_resume_of_a_locked_journal_is_refused`,
+`sf027b_crash_before_batch_f_copy_redoes_without_duplicates`,
+`sf027b_crash_before_batch_f_move_keeps_sources_until_verified`,
+`sf027b_resume_after_partial_move_source_removal`,
+`sf027b_resume_keeps_a_move_source_when_the_copy_does_not_match`,
+`sf027b_crash_before_batch_f_rename_move_finishes_the_rest`,
+`sf027b_torn_f_batch_keeps_recorded_files_and_redoes_the_rest`,
+`sf027b_journaled_copy_keeps_exact_undo_pairs`. Old `.jrn` compatibility unchanged; no new
+dependencies. Details and test counts in BENCHMARKS.md.

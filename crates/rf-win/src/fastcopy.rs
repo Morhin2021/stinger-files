@@ -1732,13 +1732,71 @@ fn load_resume(path: &Path, v2: bool, cancel: &AtomicBool) -> LoadedJournal {
     LoadedJournal::Valid(Parsed { plan, done, valid_len: scan.valid_len })
 }
 
+/// Remembers whether a folder exists while a resume prepares its jobs, so paths under a folder
+/// that is missing are not looked up one by one (SF-027-B follow-up: for a 200,000-job plan whose
+/// sources were gone, the per-job path lookups took ~8.8 s of the 9.7 s resume).
+#[derive(Default)]
+struct DirPresence {
+    known: HashMap<PathBuf, bool>,
+}
+
+impl DirPresence {
+    fn exists(&mut self, dir: &Path) -> bool {
+        if let Some(&known) = self.known.get(dir) {
+            return known;
+        }
+        let exists = std::fs::symlink_metadata(dir).is_ok();
+        self.known.insert(dir.to_path_buf(), exists);
+        exists
+    }
+
+    fn file_exists(&mut self, path: &Path) -> bool {
+        if let Some(parent) = path.parent()
+            && self.known.get(parent) == Some(&false)
+        {
+            return false;
+        }
+        if std::fs::symlink_metadata(path).is_ok() {
+            return true;
+        }
+        if let Some(parent) = path.parent() {
+            self.exists(parent);
+        }
+        false
+    }
+}
+
+fn sharing_violation(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(32) | Some(33))
+}
+
 /// Carries an interrupted job on with its original plan: no conflict is asked again. A file is
 /// skipped only when the journal says it finished (and its copy is checked in `finish` for every
 /// file, skipped or not). Anything else at a destination is a partial copy from the cut, and is
 /// replaced (through a temporary name, as always). Moves delete sources only after the check.
 pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
+    // Hold the journal open before reading it: another process (or prompt) resuming the same
+    // journal then gets a sharing violation instead of racing through the load and starting the
+    // same jobs twice (SF-027-B follow-up).
+    let file = match crate::journal::Writer::lock(journal) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            discard(journal);
+            return Ok(true);
+        }
+        Err(e) if sharing_violation(&e) => {
+            log::warn!("fastcopy: {} is already running; it is not started again", journal.display());
+            anyhow::bail!("{}", ALREADY_RUNNING);
+        }
+        Err(e) => {
+            log::warn!("journal: {}: {e}", journal.display());
+            discard(journal);
+            return Ok(true);
+        }
+    };
     let Some(head) = read_head(journal) else {
+        drop(file);
         discard(journal);
         return Ok(true);
     };
@@ -1753,29 +1811,33 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     let rename = head[2] == "1";
     // the same job must not run twice at once (two prompts, a resumed job and its duplicate journal)
     let Some(_ticket) = claim(kind, &dest, &sources) else {
+        drop(file);
         log::warn!("fastcopy: {} is already running here; it is not started again", journal.display());
         anyhow::bail!("{}", ALREADY_RUNNING);
     };
     let v2 = journal.extension().and_then(|x| x.to_str()) == Some("jrn2");
     let Parsed { plan: mut p, done: finished, valid_len } = match load_resume(journal, v2, &tracker.cancel) {
-        LoadedJournal::Cancelled => return Ok(false),
+        LoadedJournal::Cancelled => {
+            drop(file);
+            return Ok(false);
+        }
         LoadedJournal::Invalid => {
+            drop(file);
             discard(journal);
             return Ok(true);
         }
         LoadedJournal::Valid(parsed) => parsed,
     };
-    // Open the journal before the preparation loop so it counts as in use (`in_use`), cannot be
-    // offered again or discarded while this resume prepares, and a torn tail is cut in place.
-    let w = crate::journal::Writer::append_at(journal, valid_len)?;
+    // Cut a torn tail in place and keep writing through the handle that is already locked.
+    let w = crate::journal::Writer::from_file_at(file, valid_len)?;
     let tag = journal.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let jobs = std::mem::take(&mut p.jobs);
     let mut already = Vec::new();
     let mut index: Vec<u32> = Vec::new();
+    let mut dirs = DirPresence::default();
     for (i, mut j) in jobs.into_iter().enumerate() {
         if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
-        let src_there = std::fs::symlink_metadata(&j.src).is_ok();
-        let dst_there = std::fs::symlink_metadata(&j.dst).is_ok();
+        let src_there = dirs.file_exists(&j.src);
         match j.op {
             Op::Rename => {
                 if !src_there {
@@ -1783,22 +1845,31 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
                 }
             }
             Op::Copy => {
-                let tmp = part_name(&j.dst, &tag);
                 if !src_there {
-                    let _ = std::fs::remove_file(&tmp);
-                    continue; // a move that already deleted it: its copy checked out then
+                    // a move that already deleted it: its copy checked out then. A temporary
+                    // copy can only be left for a finished-unrecorded job if its folder exists.
+                    if !finished.contains(i)
+                        && let Some(parent) = j.dst.parent()
+                        && dirs.exists(parent)
+                    {
+                        let _ = std::fs::remove_file(part_name(&j.dst, &tag));
+                    }
+                    continue;
                 }
+                let dst_there = dirs.file_exists(&j.dst);
                 if dst_there && finished.contains(i) {
-                    let _ = std::fs::remove_file(&tmp);
+                    if j.replace {
+                        let _ = std::fs::remove_file(part_name(&j.dst, &tag));
+                    }
                     already.push((j.src.clone(), j.dst.clone()));
                     continue;
                 }
-                if j.size >= RESTARTABLE_MIN && (if j.replace { std::fs::symlink_metadata(&tmp).is_ok() } else { dst_there }) {
+                if j.size >= RESTARTABLE_MIN && (if j.replace { dirs.file_exists(&part_name(&j.dst, &tag)) } else { dst_there }) {
                     // a big copy cut off mid-way: it carries on where it stopped
                     j.resume = true;
                 } else {
-                    let _ = std::fs::remove_file(&tmp);
-                    // a small partial copy from the cut (or a file the plan replaces): again
+                    // a small partial copy from the cut (or a file the plan replaces): again.
+                    // run_job removes a stale temporary copy before writing one (replace jobs).
                     j.replace = j.replace || dst_there;
                 }
             }
@@ -3341,6 +3412,288 @@ mod tests {
         let found = interrupted().into_iter().find(|i| i.journal == journal).expect("found");
         assert_eq!((found.files, found.done), (3, 3));
         discard(&journal);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// SF-027-B follow-up: a second resume of the same journal is refused before loading or
+    /// preparing, and its journal is neither deleted nor offered while the first holds it.
+    #[test]
+    fn sf027b_second_resume_of_a_locked_journal_is_refused() {
+        let b = base("sf027b-locked");
+        let src = b.join("src");
+        let dst = b.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("a.txt"), b"locked").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let p = plan(std::slice::from_ref(&src), &dst, false);
+        let jr = journal_start(Transfer::Copy, false, Verify::Off, std::slice::from_ref(&src), &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        drop(jr);
+        let lock = crate::journal::Writer::lock(&journal).expect("lock");
+        let err = resume(&journal, Arc::new(tracker())).unwrap_err().to_string();
+        assert_eq!(err, ALREADY_RUNNING);
+        assert!(journal.exists(), "a refused resume leaves the journal for the active one");
+        assert!(interrupted().iter().all(|i| i.journal != journal), "a locked journal is in use");
+        discard(&journal);
+        assert!(journal.exists(), "a discard prompt cannot delete the active journal");
+        drop(lock);
+        assert!(resume(&journal, Arc::new(tracker())).unwrap());
+        assert_eq!(std::fs::read(dst.join("src/a.txt")).unwrap(), b"locked");
+        assert!(!journal.exists());
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// Runs `count` planned jobs without flushing any `F` batch (a crash before the batch of 64
+    /// reaches the journal); `recorded` indices are written as one synced batch.
+    fn run_before_batch_flush(jr: &Jr, t: &Tracker, p: &Plan, count: usize, recorded: &[usize]) {
+        for d in &p.dirs {
+            let _ = std::fs::create_dir(d);
+        }
+        let tag = jr.path.file_stem().unwrap().to_string_lossy().into_owned();
+        let run = Run {
+            tracker: t,
+            tag,
+            restartable: true,
+            total: 1,
+            done: AtomicU64::new(0),
+            cancel: AtomicI32::new(0),
+            clock: Mutex::new((Instant::now(), 0)),
+            last_report: Mutex::new(Instant::now()),
+        };
+        for j in p.jobs.iter().take(count) {
+            run_job(j, &run).unwrap();
+        }
+        if !recorded.is_empty() {
+            let mut batch = recorded.to_vec();
+            jr.done_batch(&mut batch);
+            jr.sync();
+        }
+    }
+
+    fn no_rfpart(root: &Path) -> usize {
+        let mut n = 0;
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                if e.file_type().is_ok_and(|f| f.is_dir()) {
+                    stack.push(e.path());
+                } else if e.file_name().to_string_lossy().ends_with(".rfpart") {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// SF-027-B follow-up: a copy cut off before its `F` batch is flushed redoes the unrecorded
+    /// files without duplicating them, leaves the source intact and cleans temporary copies.
+    #[test]
+    fn sf027b_crash_before_batch_f_copy_redoes_without_duplicates() {
+        let b = base("sf027b-copy-batch");
+        let src = b.join("src");
+        let dst = b.join("dst");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(src.join("sub/b.txt"), b"beta").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let t = tracker();
+        let mut p = plan(std::slice::from_ref(&src), &dst, false);
+        p.jobs = order(std::mem::take(&mut p.jobs));
+        let jr = journal_start(Transfer::Copy, false, Verify::Off, std::slice::from_ref(&src), &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        run_before_batch_flush(&jr, &t, &p, p.jobs.len(), &[]);
+        drop(jr); // the process dies before any `F` record reaches the disk
+        assert_eq!(std::fs::read(dst.join("src/a.txt")).unwrap(), b"alpha");
+        assert_eq!(std::fs::read(dst.join("src/sub/b.txt")).unwrap(), b"beta");
+        assert!(resume(&journal, Arc::new(tracker())).unwrap());
+        same(&src, &dst.join("src"));
+        assert_eq!(std::fs::read(src.join("a.txt")).unwrap(), b"alpha", "copy keeps its source");
+        assert_eq!(no_rfpart(&dst), 0);
+        assert!(!journal.exists());
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// SF-027-B follow-up: a move across volumes cut off before its `F` batch keeps every source
+    /// until the copy is verified again; resuming finishes the move without duplicates.
+    #[test]
+    fn sf027b_crash_before_batch_f_move_keeps_sources_until_verified() {
+        let b = base("sf027b-move-batch");
+        let src = b.join("src");
+        let dst = b.join("dst");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::create_dir_all(src.join("empty")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(src.join("sub/b.txt"), b"beta").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let t = tracker();
+        let mut p = plan(std::slice::from_ref(&src), &dst, false);
+        p.jobs = order(std::mem::take(&mut p.jobs));
+        let jr = journal_start(Transfer::Move, false, Verify::Quick, std::slice::from_ref(&src), &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        run_before_batch_flush(&jr, &t, &p, p.jobs.len(), &[]);
+        drop(jr);
+        assert!(src.join("a.txt").exists() && src.join("sub/b.txt").exists(), "no source is deleted before finish");
+        assert!(resume(&journal, Arc::new(tracker())).unwrap());
+        assert_eq!(std::fs::read(dst.join("src/a.txt")).unwrap(), b"alpha");
+        assert_eq!(std::fs::read(dst.join("src/sub/b.txt")).unwrap(), b"beta");
+        assert!(dst.join("src/empty").is_dir());
+        assert!(!src.exists(), "the verified move removes its source folders");
+        assert_eq!(no_rfpart(&dst), 0);
+        assert!(!journal.exists());
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// SF-027-B follow-up: a move cut off during source removal (after `F` was synced) skips
+    /// sources already gone, verifies the rest and deletes only what checks out.
+    #[test]
+    fn sf027b_resume_after_partial_move_source_removal() {
+        let b = base("sf027b-move-partial");
+        let src = b.join("src");
+        let dst = b.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(src.join("b.txt"), b"beta").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let t = tracker();
+        let mut p = plan(std::slice::from_ref(&src), &dst, false);
+        p.jobs = order(std::mem::take(&mut p.jobs));
+        let jr = journal_start(Transfer::Move, false, Verify::Quick, std::slice::from_ref(&src), &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        let all: Vec<usize> = (0..p.jobs.len()).collect();
+        run_before_batch_flush(&jr, &t, &p, p.jobs.len(), &all);
+        drop(jr);
+        std::fs::remove_file(src.join("a.txt")).unwrap(); // finish got this far before the cut
+        assert!(resume(&journal, Arc::new(tracker())).unwrap());
+        assert_eq!(std::fs::read(dst.join("src/a.txt")).unwrap(), b"alpha");
+        assert_eq!(std::fs::read(dst.join("src/b.txt")).unwrap(), b"beta");
+        assert!(!src.exists(), "the remaining verified source is removed too");
+        assert_eq!(no_rfpart(&dst), 0);
+        assert!(!journal.exists());
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// SF-027-B follow-up: a finished move copy that no longer matches its source is reported
+    /// and the source is kept.
+    #[test]
+    fn sf027b_resume_keeps_a_move_source_when_the_copy_does_not_match() {
+        let b = base("sf027b-move-bad");
+        let src = b.join("src");
+        let dst = b.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("a.txt"), b"good").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let t = tracker();
+        let mut p = plan(std::slice::from_ref(&src), &dst, false);
+        p.jobs = order(std::mem::take(&mut p.jobs));
+        let jr = journal_start(Transfer::Move, false, Verify::Quick, std::slice::from_ref(&src), &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        let all: Vec<usize> = (0..p.jobs.len()).collect();
+        run_before_batch_flush(&jr, &t, &p, p.jobs.len(), &all);
+        drop(jr);
+        std::fs::write(dst.join("src/a.txt"), b"changed!").unwrap();
+        let err = resume(&journal, Arc::new(tracker())).unwrap_err().to_string();
+        assert!(err.contains(NOT_VERIFIED), "{err}");
+        assert_eq!(std::fs::read(src.join("a.txt")).unwrap(), b"good", "the source stays when its copy does not match");
+        assert!(!journal.exists());
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// SF-027-B follow-up: a same-volume move cut off before its `F` batch skips already renamed
+    /// files and finishes the rest.
+    #[test]
+    fn sf027b_crash_before_batch_f_rename_move_finishes_the_rest() {
+        let b = base("sf027b-rename-batch");
+        let src = b.join("src");
+        let dst = b.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let sources: Vec<PathBuf> = ["a.txt", "b.txt", "c.txt"].iter().map(|n| src.join(n)).collect();
+        for (i, s) in sources.iter().enumerate() {
+            std::fs::write(s, format!("file {i}")).unwrap();
+        }
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let t = tracker();
+        let mut p = plan(&sources, &dst, true);
+        p.jobs = order(std::mem::take(&mut p.jobs));
+        let jr = journal_start(Transfer::Move, true, Verify::Off, &sources, &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        run_before_batch_flush(&jr, &t, &p, 2, &[]);
+        drop(jr);
+        assert!(!sources[0].exists() && !sources[1].exists(), "two renames happened before the cut");
+        assert!(sources[2].exists());
+        assert!(resume(&journal, Arc::new(tracker())).unwrap());
+        for (i, s) in sources.iter().enumerate() {
+            let name = s.file_name().unwrap();
+            assert_eq!(std::fs::read(dst.join(name)).unwrap(), format!("file {i}").into_bytes());
+            assert!(!s.exists());
+        }
+        assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 3, "no duplicate destinations");
+        assert!(!journal.exists());
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// SF-027-B follow-up: a torn `F` batch is dropped in place; recorded files are skipped and
+    /// the rest copied, with no duplicate or temporary left behind.
+    #[test]
+    fn sf027b_torn_f_batch_keeps_recorded_files_and_redoes_the_rest() {
+        let b = base("sf027b-torn-f");
+        let src = b.join("src");
+        let dst = b.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(src.join("b.txt"), b"beta").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let t = tracker();
+        let mut p = plan(std::slice::from_ref(&src), &dst, false);
+        p.jobs = order(std::mem::take(&mut p.jobs));
+        let jr = journal_start(Transfer::Copy, false, Verify::Off, std::slice::from_ref(&src), &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        run_before_batch_flush(&jr, &t, &p, 1, &[0]);
+        drop(jr);
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&journal).unwrap();
+            f.write_all(b"deadbeef\tF\t1,1").unwrap(); // torn while appending the next batch
+        }
+        let found = interrupted().into_iter().find(|i| i.journal == journal).expect("found");
+        assert_eq!((found.files, found.done), (2, 1));
+        assert!(resume(&journal, Arc::new(tracker())).unwrap());
+        same(&src, &dst.join("src"));
+        assert_eq!(no_rfpart(&dst), 0);
+        assert!(!journal.exists());
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// SF-027-B follow-up: a journaled copy with a replaced file records exactly the destination
+    /// files in its undo pairs (the temporary replace copy is not undoable).
+    #[test]
+    fn sf027b_journaled_copy_keeps_exact_undo_pairs() {
+        let b = base("sf027b-undo");
+        let src = b.join("src");
+        let dst = b.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let (x, y) = (src.join("x.txt"), src.join("y.txt"));
+        std::fs::write(&x, b"new x").unwrap();
+        std::fs::write(&y, b"new y").unwrap();
+        std::fs::write(dst.join("x.txt"), b"old x").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let t = Arc::new(answering(Resolve::Replace));
+        assert!(transfer(Transfer::Copy, &[x.clone(), y.clone()], &dst, t.clone()).unwrap());
+        let mut pairs = t.take_finished_results();
+        pairs.sort();
+        let mut expected = vec![(x.clone(), dst.join("x.txt")), (y.clone(), dst.join("y.txt"))];
+        expected.sort();
+        assert_eq!(pairs, expected, "undo pairs name exactly the destination files");
+        assert_eq!(std::fs::read(dst.join("x.txt")).unwrap(), b"new x");
+        assert_eq!(std::fs::read(dst.join("y.txt")).unwrap(), b"new y");
+        assert_eq!(no_rfpart(&dst), 0);
         let _ = std::fs::remove_dir_all(&b);
     }
 

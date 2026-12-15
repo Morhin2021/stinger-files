@@ -47,7 +47,19 @@ impl Writer {
     /// An existing journal cut back to its last intact record, appended to (SF-027-B). The valid
     /// records are not rewritten: a crash tail is dropped in place and the file keeps its data.
     pub fn append_at(path: &Path, valid_len: u64) -> std::io::Result<Self> {
-        let mut f = OpenOptions::new().write(true).share_mode(FILE_SHARE_READ).open(path)?;
+        let f = OpenOptions::new().write(true).share_mode(FILE_SHARE_READ).open(path)?;
+        Self::from_file_at(f, valid_len)
+    }
+
+    /// Opens an existing journal for resuming: the handle keeps its writer's share mode (readers
+    /// only), so a second process trying to resume the same journal gets a sharing error instead
+    /// of loading the plan and running it twice (SF-027-B follow-up).
+    pub fn lock(path: &Path) -> std::io::Result<File> {
+        OpenOptions::new().read(true).write(true).share_mode(FILE_SHARE_READ).open(path)
+    }
+
+    /// Cuts an already locked journal back to its last intact record and returns a writer on it.
+    pub fn from_file_at(mut f: File, valid_len: u64) -> std::io::Result<Self> {
         f.set_len(valid_len)?;
         f.seek(SeekFrom::Start(valid_len))?;
         Ok(Self::new(f))

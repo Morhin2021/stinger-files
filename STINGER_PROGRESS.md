@@ -712,3 +712,58 @@ stingerfiles -j 2` (6 м 39 с), SHA-256 `target/release/stingerfiles.exe` и
 лишних/временных файлов нет, журнал удалён. Не проверялись: кросс-процессная
 гонка resume, ARM64, живые диалоги оболочки, матрица трея/выхода на этой
 сборке. Установка, изменение пользовательского профиля и push не выполнялись.
+
+## SF-027-B — финальная проверка перед релизом, 2026-12-16
+
+Профилирование Resume (Release x64, `sf027b_journal_bench`, 200 000 заданий,
+исходники отсутствуют): всего 9.57 с; `read_head`+`claim` 0.08 мс,
+`load_resume` 109 мс, `append_at` 0.12 мс, цикл подготовки 8.79 с,
+`threads_for` 0.7 мс, `run_jobs` 3.6 мс, `finish` <0.1 мс. В подготовке
+600 000 файловых обращений (по `symlink_metadata` источника и назначения и
+`remove_file` временного `.rfpart` на задание) заняли 8.64 с: источник 2.71 с,
+назначение 2.75 с, удаление временного 3.18 с.
+
+Исправления: `journal::Writer::lock` (read+write, `FILE_SHARE_READ`) берётся до
+`read_head`/`load_resume`; sharing violation → `ALREADY_RUNNING`; блокировка
+снимается перед `discard`; тот же хэндл использует `Writer::from_file_at` для
+обрезки оборванного хвоста. `interrupted()`/`discard()` не могут удалить или
+предложить активный журнал. В подготовке resume добавлен кэш отсутствующих
+родительских папок `DirPresence`, `dst` проверяется только для Copy после
+наличия источника (Rename не использует), очистка `.rfpart` пропускается при
+отсутствии родителя или записи `finished` (для finished replace чистится),
+убран дублирующий `remove_file` (его делает `run_job`). Resume 200 000 заданий
+9.57 → 0.25 с; размер журнала, запись и `interrupted()` не изменились.
+
+Добавлены 8 тестов `sf027b_*`: блокировка журнала, обрыв до батча `F` для
+Copy/Move/Rename, частичное удаление источников Move, несовпавшая копия Move
+сохраняет источник, оборванный батч `F`, Undo-пары журналируемого Copy.
+
+Кросс-процессная проверка временным стендом (два дочерних процесса вызывают
+`resume` одного `.jrn2`, 4×1 MiB, лимит 1 MiB/s, старт через 150 мс): один
+`OK true` за 1.017 с, второй `ERR Bu işlem zaten çalışıyor` за 0.000 с;
+назначение 4/4 совпало, `.rfpart` нет, журнал удалён.
+
+Три environmental-теста подтверждены на базовом `37120aba` в изолированном
+detached worktree (отдельный target, затем удалён): `default_fm.rs:372`
+(`assertion failed: is_enabled(&root)`), `dock/island.rs:299` (`(960, 720,
+1266, 966)` vs `(640, 480, 844, 644)`), `look/pdf.rs:139` (`(560, 280)` vs
+`(400, 200)`). На изменённом дереве падают те же три, новых нет.
+
+Stinger-Reviewer: критичных/средних замечаний нет. Low: сторонний читатель
+без `FILE_SHARE_WRITE` может дать ложное «занято» (тот же best-effort
+share-probe, что и раньше); кэш отсутствующей папки может пропустить
+best-effort очистку `.rfpart` при конкурентном пересоздании папки; Undo для
+пропущенных при resume файлов не восстанавливается (предсуществующее,
+в журнале нет undo-записей).
+
+Stinger-Tester: `cargo check` rf-app all-targets и rf-win examples — 0;
+journal 2/0/0; fastcopy 59/0/2; rf-win targeted fastdelete 1/0, fileops 6/0/2,
+engine_guard 11/0; rf-app targeted status_center 26/0/2, conflict_dialog 14/0,
+last_window 2/0, transfer_view 5/0, i18n 4/0; полный rf-app 1352/0/18; полный
+rf-win 2522/3/43 (три environmental выше). `git diff --check` чист, новых
+зависимостей нет.
+
+Release x64: `cargo build --offline --locked --release -p rf-app --bin
+stingerfiles -j 2` (6 м 42 с), SHA-256 `target/release/stingerfiles.exe`:
+`79761d5033ac2cd2d7f1effe01e156fc7749bf1f6335a452f746e0d9edfa260a`. Push,
+установка и изменение пользовательского профиля не выполнялись.

@@ -326,3 +326,9 @@ on top.
   rewriting the journal, and the startup scan no longer loads every record into
   memory (200,000 synthetic jobs: 76.6 MB -> 17.4 MB, scan 177 ms -> 14 ms).
   Resuming an old journal no longer lets a concurrent prompt offer or discard it.
+  Pre-release audit: two processes resuming one journal are serialized by holding the
+  journal handle before reading it (the second gets ALREADY_RUNNING); crash before a
+  batched F record re-copies/renames safely without deleting sources early or
+  duplicating files; torn F batches and undo pairs are covered by tests. Resume
+  preparation no longer stats/removes every missing source, destination and temp
+  path individually (200,000 synthetic jobs: 9.57 s -> 0.25 s).
