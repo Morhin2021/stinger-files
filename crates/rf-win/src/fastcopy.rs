@@ -758,16 +758,16 @@ fn execute(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: &Track
     if p.stopping() { return stopped(); }
     let jr = journal_start(kind, rename, tracker.verify_mode(), sources, dest_dir, &p);
     if p.stopping() { return (stopped().0, jr); }
-    let n = p.jobs.len();
-    let out = run_jobs(p, tracker, threads, jr.as_ref().map(|j| (j, (0..n).collect::<Vec<_>>())), Vec::new());
+    let out = run_jobs(p, tracker, threads, jr.as_ref().map(|j| (j, None)), Vec::new());
     (out, jr)
 }
 
 /// Creates the plan's folders and runs its jobs (already ordered) on `threads` threads.
-/// `journal`: where finished jobs are recorded, with each job's index in the journal.
+/// `journal`: where finished jobs are recorded, and (for a resumed job) each run index's index in
+/// the journal; `None` means the run order is the journal order.
 /// `already`: (source, copy) pairs done before (a resumed job), checked and finished like the
 /// rest.
-fn run_jobs(mut p: Plan, tracker: &Tracker, threads: usize, journal: Option<(&Jr, Vec<usize>)>, already: Vec<(PathBuf, PathBuf)>) -> Outcome {
+fn run_jobs(mut p: Plan, tracker: &Tracker, threads: usize, journal: Option<(&Jr, Option<Vec<u32>>)>, already: Vec<(PathBuf, PathBuf)>) -> Outcome {
     for (i, d) in p.dirs.iter().enumerate() {
         if i % 1024 == 0 {
             (tracker.on_progress)(0, 0, Some(d.display().to_string()));
@@ -800,18 +800,23 @@ fn run_jobs(mut p: Plan, tracker: &Tracker, threads: usize, journal: Option<(&Jr
     std::thread::scope(|s| {
         for _ in 0..threads.clamp(1, jobs.len().max(1)) {
             s.spawn(|| {
+                let mut batch = Vec::with_capacity(JOURNAL_BATCH);
                 loop {
                     run.wait_if_paused();
                     if run.cancelled() {
-                        return;
+                        break;
                     }
                     let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(j) = jobs.get(i) else { return };
+                    let Some(j) = jobs.get(i) else { break };
                     match run_job(j, &run) {
                         Ok(()) => {
                             done.lock().unwrap().push(i);
                             if let Some((jr, ix)) = &journal {
-                                jr.done(ix[i]);
+                                let ji = ix.as_ref().map_or(i, |v| v[i] as usize);
+                                batch.push(ji);
+                                if batch.len() >= JOURNAL_BATCH {
+                                    jr.done_batch(&mut batch);
+                                }
                             }
                         }
                         Err(e) => {
@@ -821,6 +826,9 @@ fn run_jobs(mut p: Plan, tracker: &Tracker, threads: usize, journal: Option<(&Jr
                             }
                         }
                     }
+                }
+                if let Some((jr, _)) = &journal {
+                    jr.done_batch(&mut batch);
                 }
             });
         }
@@ -1073,12 +1081,16 @@ fn absorb_no_shell(r: anyhow::Result<bool>, items: usize, left: &mut usize) -> a
 
 // ---------------------------------------------------------------- crash-safe job journal
 //
-// One file per running plan in the journal folder, records (see `journal`):
+// One file per running plan in the journal folder. Old `.jrn` journals (v1) keep loading:
 //   B kind(c|m) rename(0|1) verify(0|1|2) dest sources…   the job
 //   D dir · N src dst · S src_dir · W whole                 the plan's folders and shell items
 //   J op(c|r) replace(0|1) size src dst                    one per job, in run order
 //   P                                                       the plan is complete (synced)
 //   F index                                                 job `index` finished (batched)
+// New `.jrn2` journals (SF-027-B) use the same records, but paths are encoded as `@root:rel`
+// (or `!absolute` when outside every root), `J`/`N` store one token when the destination is
+// the source's usual place under the destination folder, and batched `F` records list indices
+// separated by commas. `.jrn2` keeps old builds from misreading (and deleting) a new journal.
 // A journal without P never started copying. Closing a journal deletes it, so what's left in the
 // folder is exactly the jobs that were cut off.
 
@@ -1086,6 +1098,8 @@ static JOURNAL_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// Finished-file records are flushed to disk at most this often (a lost one only means that
 /// file is checked again on resume).
 const JOURNAL_SYNC: Duration = Duration::from_millis(250);
+/// How many finished indices a worker collects before writing one `F` record (SF-027-B).
+const JOURNAL_BATCH: usize = 64;
 
 /// Where journals live; set once at startup. Without it nothing is journaled.
 pub fn set_journal_dir(dir: PathBuf) {
@@ -1093,26 +1107,62 @@ pub fn set_journal_dir(dir: PathBuf) {
     let _ = JOURNAL_DIR.set(dir);
 }
 
+struct JrState {
+    w: crate::journal::Writer,
+    last_sync: Instant,
+}
+
 struct Jr {
-    w: Mutex<(crate::journal::Writer, Instant)>,
+    w: Mutex<JrState>,
     path: PathBuf,
+    /// New `.jrn2` format; a resumed old `.jrn` keeps its v1 single-index `F` records (SF-027-B).
+    v2: bool,
 }
 
 impl Jr {
-    fn done(&self, index: usize) {
+    fn done_batch(&self, batch: &mut Vec<usize>) {
+        if batch.is_empty() {
+            return;
+        }
         let mut g = self.w.lock().unwrap();
-        let _ = g.0.record(&["F", &index.to_string()]);
-        if g.1.elapsed() >= JOURNAL_SYNC {
-            let _ = g.0.sync();
-            g.1 = Instant::now();
+        if self.v2 {
+            let mut line = String::new();
+            {
+                use std::fmt::Write as _;
+                for (i, index) in batch.iter().enumerate() {
+                    if i > 0 {
+                        line.push(',');
+                    }
+                    let _ = write!(&mut line, "{index}");
+                }
+            }
+            let _ = g.w.record(&["F", &line]);
+        } else {
+            for index in batch.iter() {
+                let _ = g.w.record(&["F", &index.to_string()]);
+            }
+        }
+        batch.clear();
+        if g.last_sync.elapsed() >= JOURNAL_SYNC {
+            let _ = g.w.sync();
+            g.last_sync = Instant::now();
         }
     }
-    fn sync(&self) {
-        let _ = self.w.lock().unwrap().0.sync();
+
+    #[cfg(test)]
+    fn done(&self, index: usize) {
+        self.done_batch(&mut vec![index]);
     }
+
+    fn sync(&self) {
+        let mut g = self.w.lock().unwrap();
+        let _ = g.w.sync();
+        g.last_sync = Instant::now();
+    }
+
     /// The job ended (done, failed or cancelled by the user): nothing to resume.
     fn close(self) {
-        let Jr { w, path } = self;
+        let Jr { w, path, .. } = self;
         drop(w);
         let _ = std::fs::remove_file(&path);
     }
@@ -1122,13 +1172,126 @@ fn ps(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
+/// Encodes paths of a v2 journal relative to the transfer's sources and destination. The
+/// source roots are `0..sources.len()` and the destination is the last root.
+struct Roots<'a> {
+    roots: Vec<&'a Path>,
+    map: HashMap<PathBuf, usize>,
+    /// For each source root: `dest\<source name>`, where its usual destination starts.
+    bases: Vec<Option<PathBuf>>,
+    last: Option<usize>,
+    dest_index: usize,
+}
+
+fn token_at(root: usize, rel: &Path) -> String {
+    format!("@{root}:{}", rel.to_string_lossy())
+}
+
+fn implied_dst(root: &Path, rel: &Path, dest: &Path) -> Option<PathBuf> {
+    let name = root.file_name()?;
+    let base = dest.join(name);
+    Some(if rel.as_os_str().is_empty() { base } else { base.join(rel) })
+}
+
+impl<'a> Roots<'a> {
+    fn new(sources: &'a [PathBuf], dest: &'a Path) -> Self {
+        let mut roots: Vec<&'a Path> = sources.iter().map(PathBuf::as_path).collect();
+        let dest_index = roots.len();
+        roots.push(dest);
+        let mut map = HashMap::with_capacity(roots.len());
+        for (i, r) in roots.iter().enumerate() {
+            map.insert((*r).to_path_buf(), i);
+        }
+        let bases = roots.iter().enumerate().map(|(i, r)| (i < dest_index).then(|| r.file_name().map(|n| dest.join(n))).flatten()).collect();
+        Self { roots, map, bases, last: None, dest_index }
+    }
+
+    fn usual_dest(&self, i: usize, rel: &Path, dst: &Path) -> bool {
+        self.bases.get(i).and_then(|b| b.as_ref()).is_some_and(|base| dst.strip_prefix(base).ok() == Some(rel))
+    }
+
+    fn token(&mut self, p: &Path) -> String {
+        if let Some(i) = self.last
+            && let Ok(rel) = p.strip_prefix(self.roots[i])
+        {
+            return token_at(i, rel);
+        }
+        let mut cur = p;
+        loop {
+            if let Some(&i) = self.map.get(cur) {
+                self.last = Some(i);
+                let rel = p.strip_prefix(cur).unwrap_or(Path::new(""));
+                return token_at(i, rel);
+            }
+            match cur.parent() {
+                Some(parent) => cur = parent,
+                None => break,
+            }
+        }
+        format!("!{}", ps(p))
+    }
+
+    /// One token when `dst` is exactly `dest\<source name>\<rel>`; `None` for a renamed
+    /// destination (`KeepBoth`) or a path outside the source roots.
+    fn compact_pair(&mut self, src: &Path, dst: &Path) -> Option<String> {
+        if let Some(i) = self.last
+            && i < self.dest_index
+            && let Ok(rel) = src.strip_prefix(self.roots[i])
+            && self.usual_dest(i, rel, dst)
+        {
+            return Some(token_at(i, rel));
+        }
+        let mut cur = src;
+        loop {
+            if let Some(&i) = self.map.get(cur)
+                && i < self.dest_index
+            {
+                let rel = src.strip_prefix(cur).unwrap_or(Path::new(""));
+                if self.usual_dest(i, rel, dst) {
+                    self.last = Some(i);
+                    return Some(token_at(i, rel));
+                }
+            }
+            match cur.parent() {
+                Some(parent) => cur = parent,
+                None => break,
+            }
+        }
+        None
+    }
+}
+
+fn decode_token(tok: &str, roots: &[PathBuf]) -> Option<PathBuf> {
+    if let Some(rest) = tok.strip_prefix('!') {
+        return Some(PathBuf::from(rest));
+    }
+    let rest = tok.strip_prefix('@')?;
+    let (idx, rel) = rest.split_once(':')?;
+    let root = roots.get(idx.parse::<usize>().ok()?)?;
+    Some(if rel.is_empty() { root.clone() } else { root.join(rel) })
+}
+
+fn decode_compact(tok: &str, roots: &[PathBuf], dest: &Path) -> Option<(PathBuf, PathBuf)> {
+    let rest = tok.strip_prefix('@')?;
+    let (idx, rel) = rest.split_once(':')?;
+    let i = idx.parse::<usize>().ok()?;
+    if i >= roots.len().checked_sub(1)? {
+        return None;
+    }
+    let root = &roots[i];
+    let src = if rel.is_empty() { root.clone() } else { root.join(rel) };
+    let dst = implied_dst(root, Path::new(rel), dest)?;
+    Some((src, dst))
+}
+
 fn journal_start(kind: Transfer, rename: bool, verify: Verify, sources: &[PathBuf], dest: &Path, p: &Plan) -> Option<Jr> {
     let dir = JOURNAL_DIR.get()?;
     static N: AtomicUsize = AtomicUsize::new(0);
     let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-    let path = dir.join(format!("{}-{stamp}-{}.jrn", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let path = dir.join(format!("{}-{stamp}-{}.jrn2", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
     let mut w = crate::journal::Writer::create(&path).map_err(|e| log::warn!("journal: {}: {e}", path.display())).ok()?;
     let b = |x: bool| if x { "1" } else { "0" };
+    let mut roots = Roots::new(sources, dest);
     let written = (|| -> std::io::Result<()> {
         let checkpoint = || if p.stopping() { Err(std::io::ErrorKind::Interrupted.into()) } else { Ok::<_, std::io::Error>(()) };
         checkpoint()?;
@@ -1140,27 +1303,46 @@ fn journal_start(kind: Transfer, rename: bool, verify: Verify, sources: &[PathBu
         w.record(&head.iter().map(String::as_str).collect::<Vec<_>>())?;
         for d in &p.dirs {
             checkpoint()?;
-            w.record(&["D", &ps(d)])?;
+            let tok = roots.token(d);
+            w.record(&["D", &tok])?;
         }
         for (a, c) in &p.new_dirs {
             checkpoint()?;
-            w.record(&["N", &ps(a), &ps(c)])?;
+            if let Some(tok) = roots.compact_pair(a, c) {
+                w.record(&["N", &tok])?;
+            } else {
+                let at = roots.token(a);
+                let ct = roots.token(c);
+                w.record(&["N", &at, &ct])?;
+            }
         }
         for d in &p.src_dirs {
             checkpoint()?;
-            w.record(&["S", &ps(d)])?;
+            let tok = roots.token(d);
+            w.record(&["S", &tok])?;
         }
         for x in &p.whole {
             checkpoint()?;
-            w.record(&["W", &ps(x)])?;
+            let tok = roots.token(x);
+            w.record(&["W", &tok])?;
         }
         for x in &p.skipped {
             checkpoint()?;
-            w.record(&["K", &ps(x)])?;
+            let tok = roots.token(x);
+            w.record(&["K", &tok])?;
         }
         for j in &p.jobs {
             checkpoint()?;
-            w.record(&["J", if j.op == Op::Copy { "c" } else { "r" }, b(j.replace), &j.size.to_string(), &ps(&j.src), &ps(&j.dst)])?;
+            let op = if j.op == Op::Copy { "c" } else { "r" };
+            let replace = b(j.replace);
+            let size = j.size.to_string();
+            if let Some(tok) = roots.compact_pair(&j.src, &j.dst) {
+                w.record(&["J", op, replace, &size, &tok])?;
+            } else {
+                let st = roots.token(&j.src);
+                let dt = roots.token(&j.dst);
+                w.record(&["J", op, replace, &size, &st, &dt])?;
+            }
         }
         checkpoint()?;
         w.record(&["P"])?;
@@ -1172,7 +1354,7 @@ fn journal_start(kind: Transfer, rename: bool, verify: Verify, sources: &[PathBu
         let _ = std::fs::remove_file(&path);
         return None;
     }
-    Some(Jr { w: Mutex::new((w, Instant::now())), path })
+    Some(Jr { w: Mutex::new(JrState { w, last_sync: Instant::now() }), path, v2: true })
 }
 
 /// A job that was cut off (the app closed or crashed while it ran).
@@ -1188,31 +1370,102 @@ pub struct Interrupted {
     pub done: usize,
 }
 
-struct Loaded {
-    info: Interrupted,
-    rename: bool,
-    records: Vec<Vec<String>>,
+/// Finished job indices without the memory of a hash set: about 0.7 MiB for 5.5 million files.
+#[derive(Default)]
+struct DoneSet {
+    bits: Vec<u64>,
+    count: usize,
 }
 
-fn load(path: &Path) -> Option<Loaded> {
-    let records = crate::journal::read(path).ok()?;
-    let head = records.first().filter(|r| r.len() >= 5 && r[0] == "B")?;
-    if !records.iter().any(|r| r[0] == "P") {
+impl DoneSet {
+    fn insert(&mut self, i: usize) {
+        let word = i / 64;
+        if word >= self.bits.len() {
+            self.bits.resize(word + 1, 0);
+        }
+        let mask = 1u64 << (i % 64);
+        if self.bits[word] & mask == 0 {
+            self.bits[word] |= mask;
+            self.count += 1;
+        }
+    }
+
+    fn contains(&self, i: usize) -> bool {
+        self.bits.get(i / 64).is_some_and(|w| w & (1u64 << (i % 64)) != 0)
+    }
+
+    fn len(&self) -> usize {
+        self.count
+    }
+}
+
+fn parse_f(fields: &[&str], done: &mut DoneSet, files: usize) {
+    for field in &fields[1..] {
+        for part in field.split(',') {
+            if let Ok(i) = part.parse::<usize>()
+                && i < files
+            {
+                done.insert(i);
+            }
+        }
+    }
+}
+
+struct Summary {
+    head: Vec<String>,
+    files: usize,
+    done: usize,
+}
+
+/// Reads just what the resume prompt needs, streaming the journal (no record list in memory).
+fn summarize(path: &Path) -> Option<Summary> {
+    let mut first = true;
+    let mut head: Option<Vec<String>> = None;
+    let mut files = 0usize;
+    let mut done = DoneSet::default();
+    let mut has_p = false;
+    crate::journal::scan(path, |r| {
+        if first {
+            first = false;
+            if r.len() >= 5 && r[0] == "B" {
+                head = Some(r.iter().map(|s| s.to_string()).collect());
+            } else {
+                return false;
+            }
+        }
+        match r.first().copied() {
+            Some("J") => files += 1,
+            Some("F") => parse_f(r, &mut done, files),
+            Some("P") => has_p = true,
+            _ => {}
+        }
+        true
+    })
+    .ok()?;
+    let head = head?;
+    if !has_p {
         return None;
     }
+    Some(Summary { head, files, done: done.len() })
+}
+
+fn summary_info(path: &Path, s: &Summary) -> Interrupted {
+    let head = &s.head;
     let kind = if head[1] == "m" { Transfer::Move } else { Transfer::Copy };
     let verify = match head[3].as_str() {
         "1" => Verify::Quick,
         "2" => Verify::Full,
         _ => Verify::Off,
     };
-    let files = records.iter().filter(|r| r[0] == "J").count();
-    let done = records.iter().filter(|r| r[0] == "F").filter_map(|r| r.get(1)?.parse::<usize>().ok()).collect::<HashSet<_>>().len();
-    Some(Loaded {
-        rename: head[2] == "1",
-        info: Interrupted { journal: path.to_path_buf(), kind, verify, sources: head[5..].iter().map(PathBuf::from).collect(), dest: PathBuf::from(&head[4]), files, done },
-        records,
-    })
+    Interrupted {
+        journal: path.to_path_buf(),
+        kind,
+        verify,
+        sources: head[5..].iter().map(PathBuf::from).collect(),
+        dest: PathBuf::from(&head[4]),
+        files: s.files,
+        done: s.done,
+    }
 }
 
 /// Jobs left unfinished by an earlier run. Journals that never got past planning (nothing was
@@ -1226,26 +1479,31 @@ pub fn interrupted() -> Vec<Interrupted> {
     let mut by_op: HashMap<String, Interrupted> = HashMap::new();
     for e in rd.flatten() {
         let path = e.path();
-        if path.extension().and_then(|x| x.to_str()) != Some("jrn") || crate::journal::in_use(&path) {
+        let ext = path.extension().and_then(|x| x.to_str());
+        if !matches!(ext, Some("jrn") | Some("jrn2")) || crate::journal::in_use(&path) {
             continue;
         }
-        match load(&path) {
-            Some(l) => {
-                let key = op_fingerprint(l.info.kind, &l.info.dest, &l.info.sources);
+        match summarize(&path) {
+            Some(s) => {
+                let info = summary_info(&path, &s);
+                let key = op_fingerprint(info.kind, &info.dest, &info.sources);
+                if is_running(&key) {
+                    continue; // an active resume owns it; never offer or delete it as interrupted
+                }
                 match by_op.get_mut(&key) {
                     // keep the attempt that got furthest (it skips the most already-done work); with
                     // nothing done in either, keep the first one seen
-                    Some(prev) if prev.done >= l.info.done => {
-                        log::info!("journal: {} repeats the operation of {} ({} done against {}); dropped", path.display(), prev.journal.display(), l.info.done, prev.done);
+                    Some(prev) if prev.done >= info.done => {
+                        log::info!("journal: {} repeats the operation of {} ({} done against {}); dropped", path.display(), prev.journal.display(), info.done, prev.done);
                         let _ = std::fs::remove_file(&path);
                     }
                     Some(prev) => {
-                        log::info!("journal: {} repeats the operation of {} ({} done against {}); that one is dropped", prev.journal.display(), path.display(), prev.done, l.info.done);
-                        let old = std::mem::replace(prev, l.info);
+                        log::info!("journal: {} repeats the operation of {} ({} done against {}); that one is dropped", prev.journal.display(), path.display(), prev.done, info.done);
+                        let old = std::mem::replace(prev, info);
                         let _ = std::fs::remove_file(&old.journal);
                     }
                     None => {
-                        by_op.insert(key, l.info);
+                        by_op.insert(key, info);
                     }
                 }
             }
@@ -1290,9 +1548,8 @@ struct RunTicket(String);
 
 impl Drop for RunTicket {
     fn drop(&mut self) {
-        if let Ok(mut g) = RUNNING.lock()
-            && let Some(set) = g.as_mut()
-        {
+        let mut g = RUNNING.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(set) = g.as_mut() {
             set.remove(&self.0);
         }
     }
@@ -1307,9 +1564,172 @@ fn claim(kind: Transfer, dest: &Path, sources: &[PathBuf]) -> Option<RunTicket> 
     Some(RunTicket(key))
 }
 
+fn is_running(key: &str) -> bool {
+    RUNNING.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|s| s.contains(key))
+}
+
 /// Forget an interrupted job (what it copied stays).
 pub fn discard(journal: &Path) {
     let _ = std::fs::remove_file(journal);
+}
+
+struct Parsed {
+    plan: Plan,
+    done: DoneSet,
+    valid_len: u64,
+}
+
+enum LoadedJournal {
+    Valid(Parsed),
+    Invalid,
+    Cancelled,
+}
+
+fn read_head(path: &Path) -> Option<Vec<String>> {
+    let mut head = None;
+    let _ = crate::journal::scan(path, |r| {
+        if r.len() >= 5 && r[0] == "B" {
+            head = Some(r.iter().map(|s| s.to_string()).collect());
+        }
+        false
+    });
+    head
+}
+
+/// Streams the plan straight into a `Plan` (no `Vec<Vec<String>>` copy) and keeps the offset of
+/// the last intact record so a torn tail can be cut off before appending (SF-027-B).
+fn load_resume(path: &Path, v2: bool, cancel: &AtomicBool) -> LoadedJournal {
+    let mut first = true;
+    let mut head: Option<Vec<String>> = None;
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut plan = Plan::default();
+    let mut done = DoneSet::default();
+    let mut files = 0usize;
+    let mut has_p = false;
+    let mut malformed = false;
+    let mut cancelled = false;
+    let scan = crate::journal::scan(path, |r| {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            return false;
+        }
+        if first {
+            first = false;
+            if r.len() >= 5 && r[0] == "B" {
+                let h: Vec<String> = r.iter().map(|s| s.to_string()).collect();
+                if v2 {
+                    let mut rs: Vec<PathBuf> = h[5..].iter().map(PathBuf::from).collect();
+                    rs.push(PathBuf::from(&h[4]));
+                    roots = rs;
+                }
+                head = Some(h);
+            } else {
+                return false;
+            }
+        }
+        let decode = |tok: &str| -> Option<PathBuf> {
+            if v2 {
+                decode_token(tok, &roots)
+            } else {
+                Some(PathBuf::from(tok))
+            }
+        };
+        match (r[0], r.len()) {
+            ("D", 2) => match decode(r[1]) {
+                Some(p) => plan.dirs.push(p),
+                None => {
+                    malformed = true;
+                    return false;
+                }
+            },
+            ("N", 2) if v2 => {
+                let dest = roots.last().cloned().unwrap_or_default();
+                match decode_compact(r[1], &roots, &dest) {
+                    Some(pair) => plan.new_dirs.push(pair),
+                    None => {
+                        malformed = true;
+                        return false;
+                    }
+                }
+            }
+            ("N", 3) => match (decode(r[1]), decode(r[2])) {
+                (Some(a), Some(c)) => plan.new_dirs.push((a, c)),
+                _ => {
+                    malformed = true;
+                    return false;
+                }
+            },
+            ("S", 2) => match decode(r[1]) {
+                Some(p) => plan.src_dirs.push(p),
+                None => {
+                    malformed = true;
+                    return false;
+                }
+            },
+            ("W", 2) => match decode(r[1]) {
+                Some(p) => plan.whole.push(p),
+                None => {
+                    malformed = true;
+                    return false;
+                }
+            },
+            ("K", 2) => match decode(r[1]) {
+                Some(p) => plan.skipped.push(p),
+                None => {
+                    malformed = true;
+                    return false;
+                }
+            },
+            ("J", 5) if v2 => {
+                let dest = roots.last().cloned().unwrap_or_default();
+                let Some((src, dst)) = decode_compact(r[4], &roots, &dest) else {
+                    malformed = true;
+                    return false;
+                };
+                plan.jobs.push(Job {
+                    op: if r[1] == "r" { Op::Rename } else { Op::Copy },
+                    replace: r[2] == "1",
+                    size: r[3].parse().unwrap_or(0),
+                    src,
+                    dst,
+                    resume: false,
+                });
+                files += 1;
+            }
+            ("J", 6) => match (decode(r[4]), decode(r[5])) {
+                (Some(src), Some(dst)) => {
+                    plan.jobs.push(Job {
+                        op: if r[1] == "r" { Op::Rename } else { Op::Copy },
+                        replace: r[2] == "1",
+                        size: r[3].parse().unwrap_or(0),
+                        src,
+                        dst,
+                        resume: false,
+                    });
+                    files += 1;
+                }
+                _ => {
+                    malformed = true;
+                    return false;
+                }
+            },
+            ("F", n) if n >= 2 => parse_f(r, &mut done, files),
+            ("P", _) => has_p = true,
+            _ => {}
+        }
+        true
+    });
+    if cancelled {
+        return LoadedJournal::Cancelled;
+    }
+    let Ok(scan) = scan else { return LoadedJournal::Invalid };
+    if head.is_none() {
+        return LoadedJournal::Invalid;
+    }
+    if !has_p || malformed {
+        return LoadedJournal::Invalid;
+    }
+    LoadedJournal::Valid(Parsed { plan, done, valid_len: scan.valid_len })
 }
 
 /// Carries an interrupted job on with its original plan: no conflict is asked again. A file is
@@ -1318,45 +1738,40 @@ pub fn discard(journal: &Path) {
 /// replaced (through a temporary name, as always). Moves delete sources only after the check.
 pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
-    let Some(l) = load(journal) else {
+    let Some(head) = read_head(journal) else {
         discard(journal);
         return Ok(true);
     };
+    let kind = if head[1] == "m" { Transfer::Move } else { Transfer::Copy };
+    let verify = match head[3].as_str() {
+        "1" => Verify::Quick,
+        "2" => Verify::Full,
+        _ => Verify::Off,
+    };
+    let sources: Vec<PathBuf> = head[5..].iter().map(PathBuf::from).collect();
+    let dest = PathBuf::from(&head[4]);
+    let rename = head[2] == "1";
     // the same job must not run twice at once (two prompts, a resumed job and its duplicate journal)
-    let Some(_ticket) = claim(l.info.kind, &l.info.dest, &l.info.sources) else {
+    let Some(_ticket) = claim(kind, &dest, &sources) else {
         log::warn!("fastcopy: {} is already running here; it is not started again", journal.display());
         anyhow::bail!("{}", ALREADY_RUNNING);
     };
-    let tag = journal.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut p = Plan::default();
-    let mut finished: HashSet<usize> = HashSet::new();
-    let mut jobs: Vec<Job> = Vec::new();
-    for r in &l.records {
-        if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
-        match (r[0].as_str(), r.len()) {
-            ("D", 2) => p.dirs.push(PathBuf::from(&r[1])),
-            ("N", 3) => p.new_dirs.push((PathBuf::from(&r[1]), PathBuf::from(&r[2]))),
-            ("S", 2) => p.src_dirs.push(PathBuf::from(&r[1])),
-            ("W", 2) => p.whole.push(PathBuf::from(&r[1])),
-            ("K", 2) => p.skipped.push(PathBuf::from(&r[1])),
-            ("J", 6) => jobs.push(Job {
-                op: if r[1] == "r" { Op::Rename } else { Op::Copy },
-                replace: r[2] == "1",
-                size: r[3].parse().unwrap_or(0),
-                src: PathBuf::from(&r[4]),
-                dst: PathBuf::from(&r[5]),
-                resume: false,
-            }),
-            ("F", 2) => {
-                if let Ok(i) = r[1].parse() {
-                    finished.insert(i);
-                }
-            }
-            _ => {}
+    let v2 = journal.extension().and_then(|x| x.to_str()) == Some("jrn2");
+    let Parsed { plan: mut p, done: finished, valid_len } = match load_resume(journal, v2, &tracker.cancel) {
+        LoadedJournal::Cancelled => return Ok(false),
+        LoadedJournal::Invalid => {
+            discard(journal);
+            return Ok(true);
         }
-    }
+        LoadedJournal::Valid(parsed) => parsed,
+    };
+    // Open the journal before the preparation loop so it counts as in use (`in_use`), cannot be
+    // offered again or discarded while this resume prepares, and a torn tail is cut in place.
+    let w = crate::journal::Writer::append_at(journal, valid_len)?;
+    let tag = journal.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let jobs = std::mem::take(&mut p.jobs);
     let mut already = Vec::new();
-    let mut index = Vec::new();
+    let mut index: Vec<u32> = Vec::new();
     for (i, mut j) in jobs.into_iter().enumerate() {
         if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
         let src_there = std::fs::symlink_metadata(&j.src).is_ok();
@@ -1373,7 +1788,7 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
                     let _ = std::fs::remove_file(&tmp);
                     continue; // a move that already deleted it: its copy checked out then
                 }
-                if dst_there && finished.contains(&i) {
+                if dst_there && finished.contains(i) {
                     let _ = std::fs::remove_file(&tmp);
                     already.push((j.src.clone(), j.dst.clone()));
                     continue;
@@ -1388,21 +1803,22 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
                 }
             }
         }
-        index.push(i);
+        let Ok(ix) = u32::try_from(i) else {
+            anyhow::bail!("too many jobs in one journal");
+        };
+        index.push(ix);
         p.jobs.push(j);
     }
     if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
-    // a clean journal (no torn tail) to go on recording into
-    let w = crate::journal::rewrite(journal, &l.records)?;
-    let jr = Jr { w: Mutex::new((w, Instant::now())), path: journal.to_path_buf() };
-    tracker.set_verify(l.info.verify);
-    let threads = if l.rename { 4 } else { threads_for(&l.info.sources, &l.info.dest) };
-    let out = run_jobs(p, &tracker, threads, Some((&jr, index)), already);
-    let kind = if l.rename { Transfer::Move } else { l.info.kind };
-    let r = finish(kind, &l.info.sources, &l.info.dest, &tracker, out);
+    let jr = Jr { w: Mutex::new(JrState { w, last_sync: Instant::now() }), path: journal.to_path_buf(), v2 };
+    tracker.set_verify(verify);
+    let threads = if rename { 4 } else { threads_for(&sources, &dest) };
+    let out = run_jobs(p, &tracker, threads, Some((&jr, Some(index))), already);
+    let kind = if rename { Transfer::Move } else { kind };
+    let r = finish(kind, &sources, &dest, &tracker, out);
     // done, failed or cancelled by the user: either way nothing is left to resume
     jr.close();
-    notify_folders(l.info.sources.iter().filter_map(|s| s.parent()), &l.info.dest);
+    notify_folders(sources.iter().filter_map(|s| s.parent()), &dest);
     r
 }
 
@@ -1725,6 +2141,62 @@ mod tests {
             assert_eq!(out.copied.len(), 512);
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// SF-027-B: synthetic journal size, plan write, startup scan and resume load.
+    /// Run alone (`--ignored --nocapture`) because `set_journal_dir` is process-wide.
+    #[test]
+    #[ignore = "manual SF-027-B journaling benchmark, synthetic data only"]
+    fn sf027b_journal_bench() {
+        let base = std::env::temp_dir().join(format!("sf027b-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let jobs_dir = base.join("jobs");
+        let src = base.join("source-with-a-reasonably-long-folder-name");
+        let dst = base.join("destination-with-a-reasonably-long-folder-name");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        set_journal_dir(jobs_dir);
+        let n = 200_000;
+        let mut p = Plan::default();
+        for i in 0..n {
+            let rel = format!(r"folder-{:03}\subfolder-{:03}\some-rather-long-file-name-{i:07}.bin", i % 1000, i % 100);
+            let s = src.join(&rel);
+            let d = dst.join("source-with-a-reasonably-long-folder-name").join(&rel);
+            p.jobs.push(Job { src: s, dst: d, size: 4096, op: Op::Copy, replace: false, resume: false });
+        }
+        let start = Instant::now();
+        let jr = journal_start(Transfer::Copy, false, Verify::Quick, std::slice::from_ref(&src), &dst, &p).expect("journal");
+        let write = start.elapsed();
+        let journal = jr.path.clone();
+        let bytes = std::fs::metadata(&journal).unwrap().len();
+        drop(jr);
+        let start = Instant::now();
+        let found = interrupted();
+        let scan = start.elapsed();
+        let entry = found.iter().find(|i| i.journal == journal).expect("found");
+        eprintln!("SF027B plan: jobs={n} journal={bytes} bytes write={write:?} interrupted={scan:?} files={} done={}", entry.files, entry.done);
+        let start = Instant::now();
+        let r = resume(&journal, Arc::new(tracker()));
+        let resume_time = start.elapsed();
+        eprintln!("SF027B resume: {resume_time:?} result={r:?} journal_left={}", journal.exists());
+
+        // end-to-end small-file copy with the journal enabled
+        let cs = base.join("copysrc");
+        std::fs::create_dir_all(&cs).unwrap();
+        for i in 0..2000 {
+            std::fs::write(cs.join(format!("f{i:04}.bin")), [7; 4096]).unwrap();
+        }
+        let mut times = Vec::new();
+        for i in 0..3 {
+            let cd = base.join(format!("copydst{i}"));
+            std::fs::create_dir_all(&cd).unwrap();
+            let start = Instant::now();
+            let out = copy(std::slice::from_ref(&cs), &cd, &tracker(), 4);
+            times.push(start.elapsed());
+            assert_eq!(out.copied.len(), 2000);
+        }
+        eprintln!("SF027B copy 2000x4KiB with journal: {times:?}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     fn tracker() -> Tracker {
@@ -2668,6 +3140,208 @@ mod tests {
         discard(&mine[0].journal);
         // The journal folder is process-wide and set only once; the resume tests that run after this one write
         // their journals here too, so it has to stay (removing it made all three of them fail in a full run).
+    }
+
+    /// SF-027-B: compact v2 records round-trip both the usual destination and `KeepBoth` names
+    /// (including a folder that had to be renamed around an existing file).
+    #[test]
+    fn sf027b_keep_both_journal_resumes_with_explicit_destinations() {
+        let b = base("sf027b-keepboth");
+        let src = b.join("kaynak");
+        let dst = b.join("hedef");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::create_dir_all(dst.join("kaynak")).unwrap();
+        std::fs::write(src.join("a.txt"), b"new").unwrap();
+        std::fs::write(src.join("sub/child.txt"), b"kid").unwrap();
+        std::fs::write(dst.join("kaynak/a.txt"), b"old").unwrap();
+        std::fs::write(dst.join("kaynak/sub"), b"blocker").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let mut p = plan(std::slice::from_ref(&src), &dst, false);
+        let len = p.conflicts.len();
+        assert_eq!(len, 2);
+        p.resolve(&vec![Resolve::KeepBoth; len]);
+        let file_kept = dst.join("kaynak/a (2).txt");
+        let dir_kept = dst.join("kaynak/sub (2)");
+        assert!(p.jobs.iter().any(|j| j.dst == file_kept));
+        assert!(p.jobs.iter().any(|j| j.dst == dir_kept.join("child.txt")));
+        let jr = journal_start(Transfer::Copy, false, Verify::Off, std::slice::from_ref(&src), &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        assert_eq!(journal.extension().and_then(|x| x.to_str()), Some("jrn2"));
+        drop(jr);
+        assert!(resume(&journal, Arc::new(tracker())).unwrap());
+        assert_eq!(std::fs::read(dst.join("kaynak/a.txt")).unwrap(), b"old");
+        assert_eq!(std::fs::read(&file_kept).unwrap(), b"new");
+        assert_eq!(std::fs::read(dst.join("kaynak/sub")).unwrap(), b"blocker");
+        assert_eq!(std::fs::read(dir_kept.join("child.txt")).unwrap(), b"kid");
+        assert!(!journal.exists());
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// SF-027-B: an old `.jrn` journal (absolute paths, single-index `F`) still loads and resumes.
+    #[test]
+    fn sf027b_old_jrn_journal_still_loads_and_resumes() {
+        let b = base("sf027b-legacy");
+        let src_dir = b.join("src");
+        let dst = b.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let src = src_dir.join("a.txt");
+        std::fs::write(&src, b"legacy").unwrap();
+        // The journal folder is process-wide: in a full run an earlier test may already have set it.
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let jdir = JOURNAL_DIR.get().expect("journal dir").clone();
+        let journal = jdir.join(format!("legacy-{}.jrn", std::process::id()));
+        let _ = std::fs::remove_file(&journal);
+        {
+            let mut w = crate::journal::Writer::create(&journal).unwrap();
+            let dest = ps(&dst);
+            let source = ps(&src_dir);
+            w.record(&["B", "c", "0", "0", &dest, &source]).unwrap();
+            w.record(&["J", "c", "0", "6", &ps(&src), &ps(&dst.join("a.txt"))]).unwrap();
+            w.record(&["P"]).unwrap();
+            w.sync().unwrap();
+        }
+        let found = interrupted().into_iter().find(|i| i.journal == journal).expect("legacy journal found");
+        assert_eq!((found.files, found.done), (1, 0));
+        assert!(resume(&journal, Arc::new(tracker())).unwrap());
+        assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"legacy");
+        assert!(!journal.exists());
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// SF-027-B: resuming an old `.jrn` keeps writing v1 single-index `F` records into it.
+    #[test]
+    fn sf027b_old_jrn_resume_keeps_single_index_f_records() {
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let jdir = JOURNAL_DIR.get().expect("journal dir").clone();
+        let journal = jdir.join(format!("legacy-f-{}.jrn", std::process::id()));
+        let _ = std::fs::remove_file(&journal);
+        let w = crate::journal::Writer::create(&journal).unwrap();
+        let jr = Jr { w: Mutex::new(JrState { w, last_sync: Instant::now() }), path: journal.clone(), v2: false };
+        let mut batch = vec![0, 1, 0];
+        jr.done_batch(&mut batch);
+        jr.sync();
+        drop(jr);
+        let records = crate::journal::read(&journal).unwrap();
+        assert_eq!(
+            records,
+            vec![vec!["F".to_string(), "0".into()], vec!["F".to_string(), "1".into()], vec!["F".to_string(), "0".into()]]
+        );
+        let _ = std::fs::remove_file(&journal);
+    }
+
+    /// SF-027-B: an active resume is not offered again (and its journal is not deleted as a duplicate).
+    #[test]
+    fn sf027b_interrupted_skips_a_running_resume() {
+        let b = base("sf027b-running");
+        let src = b.join("src");
+        let dst = b.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("a.txt"), b"x").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let p = plan(std::slice::from_ref(&src), &dst, false);
+        let jr = journal_start(Transfer::Copy, false, Verify::Off, std::slice::from_ref(&src), &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        drop(jr);
+        let ticket = claim(Transfer::Copy, &dst, std::slice::from_ref(&src)).expect("claim");
+        assert!(interrupted().iter().all(|i| i.journal != journal), "a running resume is not offered again");
+        assert!(journal.exists(), "its journal stays");
+        drop(ticket);
+        assert!(interrupted().iter().any(|i| i.journal == journal), "offered again once the claim ends");
+        discard(&journal);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// SF-027-B: an out-of-range `F` index cannot grow the done bitset or crash the scan.
+    #[test]
+    fn sf027b_out_of_range_f_index_is_ignored() {
+        let b = base("sf027b-frange");
+        let src = b.join("src");
+        let dst = b.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("a.txt"), b"x").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let p = plan(std::slice::from_ref(&src), &dst, false);
+        let jr = journal_start(Transfer::Copy, false, Verify::Off, std::slice::from_ref(&src), &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        drop(jr);
+        {
+            let mut w = crate::journal::Writer::append(&journal).unwrap();
+            w.record(&["F", "18446744073709551615"]).unwrap();
+            w.sync().unwrap();
+        }
+        let found = interrupted().into_iter().find(|i| i.journal == journal).expect("found");
+        assert_eq!((found.files, found.done), (1, 0));
+        discard(&journal);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// SF-027-B: a torn tail after `P` is cut off in place; the plan stays and resume completes.
+    #[test]
+    fn sf027b_torn_tail_after_p_is_dropped_without_losing_the_plan() {
+        let b = base("sf027b-torn");
+        let src = b.join("src");
+        let dst = b.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("a.txt"), b"data").unwrap();
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let p = plan(std::slice::from_ref(&src), &dst, false);
+        let jr = journal_start(Transfer::Copy, false, Verify::Off, std::slice::from_ref(&src), &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        drop(jr);
+        let intact = std::fs::metadata(&journal).unwrap().len();
+        {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new().append(true).open(&journal).unwrap();
+            file.write_all(b"deadbeef\tF\t0").unwrap();
+        }
+        let scan = crate::journal::scan(&journal, |_| true).unwrap();
+        assert!(!scan.clean);
+        assert_eq!(scan.valid_len, intact);
+        let found = interrupted().into_iter().find(|i| i.journal == journal).expect("plan survives the torn tail");
+        assert_eq!((found.files, found.done), (1, 0));
+        assert!(resume(&journal, Arc::new(tracker())).unwrap());
+        assert_eq!(std::fs::read(dst.join("src/a.txt")).unwrap(), b"data");
+        assert!(!journal.exists());
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// SF-027-B: worker batches become one `F` record and duplicate indices count once.
+    #[test]
+    fn sf027b_batched_f_records_are_deduplicated_and_counted() {
+        let b = base("sf027b-fbatch");
+        let src = b.join("src");
+        let dst = b.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(src.join(name), b"x").unwrap();
+        }
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let p = plan(std::slice::from_ref(&src), &dst, false);
+        let jr = journal_start(Transfer::Copy, false, Verify::Off, std::slice::from_ref(&src), &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        let mut batch = vec![0, 1, 0, 2];
+        jr.done_batch(&mut batch);
+        jr.sync();
+        drop(jr);
+        let mut f_records = 0;
+        crate::journal::scan(&journal, |r| {
+            if r[0] == "F" {
+                f_records += 1;
+                assert_eq!(r[1], "0,1,0,2");
+            }
+            true
+        })
+        .unwrap();
+        assert_eq!(f_records, 1);
+        let found = interrupted().into_iter().find(|i| i.journal == journal).expect("found");
+        assert_eq!((found.files, found.done), (3, 3));
+        discard(&journal);
+        let _ = std::fs::remove_dir_all(&b);
     }
 
     #[test]

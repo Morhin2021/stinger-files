@@ -1008,3 +1008,32 @@ drain without a way to resume. Tests: locked nested source, simulated shell
 success, changed source, cancellation inside scan and on a second volume,
 `sf027_close_background_cancel_and_exit_are_distinct` and isolated GUI runs.
 Tests: `sf027_` plus related suites, GUI acceptance in BENCHMARKS.md.
+
+## SF-027-B — compact crash-safe operation journal (local)
+
+Cause: the v1 journal repeated absolute paths on every `D`/`N`/`J`/`S`/`W`/`K` record and wrote one
+`F index` record per finished file (76,600,221 bytes for a synthetic 200,000-job plan; the SF-026
+incident left 2,951,543,586 bytes for 5,548,215 files). `interrupted()` loaded every record into
+memory, and `resume()` rewrote the whole journal before appending again.
+
+`rf-win/src/journal.rs`: `Writer` reuses a scratch buffer; `scan()` streams records with CRC checks
+and returns `{records, valid_len, clean}`; `append_at(path, valid_len)` cuts a torn tail in place
+(`set_len` + seek) instead of rewriting the file; `read()` is built on `scan`.
+`rf-win/src/fastcopy.rs`: new operations write `.jrn2` while old `.jrn` files still load and resume.
+v2 paths use relative tokens `@root:rel` (or `!absolute`), `J`/`N` store one token when the
+destination is the usual `dest\<source name>\<rel>`, finished indices are batched per worker
+(`JOURNAL_BATCH=64`, e.g. `F 0,1,0,2`; a resumed v1 `.jrn` keeps single-index `F` records), and
+`DoneSet` is a bitset that ignores out-of-range indices. `summarize`, `summary_info`, `load_resume`
+and `read_head` stream instead of building a record list; `resume` opens the journal with
+`append_at(valid_len)` before preparing jobs; `interrupted()` scans both extensions and skips
+operations currently claimed in `RUNNING`; `resume_race.rs` accepts both extensions. Older builds
+do not pick up `.jrn2`; old journals without v2 records stay readable. Tests:
+`journal::tests::scan_reports_valid_len_and_append_at_drops_the_torn_tail`; `fastcopy::tests`
+`sf027b_keep_both_journal_resumes_with_explicit_destinations`,
+`sf027b_old_jrn_journal_still_loads_and_resumes`,
+`sf027b_old_jrn_resume_keeps_single_index_f_records`,
+`sf027b_interrupted_skips_a_running_resume`,
+`sf027b_out_of_range_f_index_is_ignored`,
+`sf027b_torn_tail_after_p_is_dropped_without_losing_the_plan`,
+`sf027b_batched_f_records_are_deduplicated_and_counted`, and manual `sf027b_journal_bench`.
+Measurements, test counts and GUI crash/resume acceptance are in BENCHMARKS.md and STINGER_PROGRESS.md.

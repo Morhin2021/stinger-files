@@ -750,3 +750,46 @@ that test process was terminated with consent. Final Release:
 128 originals present, no extra destination entries or journal jobs in each
 case. Explicit Exit and tray policy tested in logic, not via a live tray.
 No live shell partial-failure dialog, full regression or ARM64 run.
+
+### SF-027-B — journal size, scan and resume, 2026-12-15/16
+
+`cargo test --offline --locked --release -p rf-win --lib sf027b_journal_bench -- --ignored --nocapture`
+(synthetic 200,000-job plan, 4 KiB jobs, no source files created; `resume` therefore times streaming
+load + plan preparation with missing sources, not the copy itself; the copy row is a separate
+2,000 × 4 KiB end-to-end copy with journaling enabled, three passes on one local temp volume).
+Before: `37120aba`; after: final SF-027-B tree.
+
+| Metric | Before (`37120aba`) | After |
+|---|---:|---:|
+| Plan journal bytes (200,000 jobs) | 76,600,221 | 17,400,223 |
+| Plan write | 151.3 ms | 155.4 ms |
+| `interrupted()` startup scan | 177.4 ms | 14.1 ms |
+| `resume()` load+prepare (sources absent) | 9.755 s | 9.767 s |
+| Copy 2,000 × 4 KiB with journal | 373.1 / 402.1 / 337.6 ms | 253.4 / 243.2 / 290.8 ms |
+
+Earlier after-Roots passes: 17,400,223 bytes, write 138.5–155.9 ms, interrupted 14.1–14.5 ms,
+resume 9.657–9.767 s; run-to-run noise on this machine is a few ms. `sf027b_journal_bench` does not
+measure a real resume copy; the GUI crash/resume check below does.
+
+Tests after review fixes: `journal::tests` 2 passed; `fastcopy::tests` 51 passed / 2 ignored / 0
+failed (old-journal test also 5/5 alone); rf-win targeted (`fastcopy fastdelete fileops engine_guard`)
+69 passed / 4 ignored; rf-app targeted (`status_center shellless conflict_dialog last_window
+transfer_view i18n`) 55 passed / 2 ignored; full rf-app 1,352 passed / 0 failed / 18 ignored; full
+rf-win 2,514 passed / 3 known environmental failures / 43 ignored (the same `default_fm`, dock island
+and PDF rasterization failures listed above, none in changed files). `cargo check --offline --locked
+-p rf-app --all-targets` and `-p rf-win --examples` passed with pre-existing warnings only.
+`git diff --check` clean; no manifest/dependency changes. Release x64
+`cargo build --offline --locked --release -p rf-app --bin stingerfiles -j 2` passed (6 m 39 s);
+SHA-256 of `target/release/stingerfiles.exe` and the isolated copy
+`%TEMP%\opencode\SF027-B-acceptance\bin\stingerfiles.exe`:
+`e7406c69ce384dcdf53eb8092cb4677d802ff5d0f59e79b6e097be570bcc7b2a`.
+
+Automated GUI acceptance (isolated `SF027_SMOKE=1`, synthetic 128 × 256 KiB, `copy_speed_limit=2`):
+dual-pane copy 128/128 SHA-256 identical and job folder empty; move to the other pane removed the
+source and wrote 128/128 identical, command-palette Undo restored 128 source files and removed the
+destination; killing the isolated test process mid-copy (16 files done) left a 5,266-byte `.jrn2`
+with compact `@root:rel` tokens, and `resumecopy` on that journal folder found 0/128 done (no batch
+flushed yet), completed 128/128 SHA-256 identical, kept the source intact, left no extra/temp files
+and emptied the journal folder. Not verified on this build: cross-process resume race during
+`load_resume` (in-process guarded by `RUNNING`), ARM64 build, live shell partial-failure dialogs,
+tray/explicit-exit matrix.

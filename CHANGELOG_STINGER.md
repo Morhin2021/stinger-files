@@ -319,3 +319,10 @@ on top.
   Windows actually removed delegated move sources before reporting success.
   With the tray disabled, closing the last window stops paused transfers
   instead of leaving an invisible process waiting for Resume.
+- SF-027-B (local): file-operation journals are compact and streamed. New
+  operations write `.jrn2` with paths relative to the operation roots and
+  batched completion records; old `.jrn` journals still load and resume (and
+  keep single-index records). A torn crash tail is cut in place instead of
+  rewriting the journal, and the startup scan no longer loads every record into
+  memory (200,000 synthetic jobs: 76.6 MB -> 17.4 MB, scan 177 ms -> 14 ms).
+  Resuming an old journal no longer lets a concurrent prompt offer or discard it.
