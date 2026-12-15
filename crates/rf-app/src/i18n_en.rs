@@ -255,6 +255,8 @@ pub const EN: &[(&str, &str)] = &[
     ("sn", "s"),
     ("Tamamlandı", "Completed"),
     ("İptal edildi", "Cancelled"),
+    ("Durduruluyor…", "Stopping…"),
+    ("Arka planda sürdür", "Continue in background"),
     ("Hata:", "Error:"),
     ("İşlemler", "Operations"),
     ("Geri alınıyor: yeniden adlandırma →", "Undoing rename →"),

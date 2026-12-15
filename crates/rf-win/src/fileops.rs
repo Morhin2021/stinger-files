@@ -118,6 +118,7 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path) -> anyhow:
 
 /// The engine part of every transfer: `flags` as the caller wants them, `tracker` the one the sink reports to.
 fn transfer_through_engine(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, flags: u32, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
+    if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
     let op_kind = if kind == Transfer::Copy { Op::Copy } else { Op::Move };
     needs_shell(op_kind)?;
     let run = move |sources: &[PathBuf], extra: u32, tracker: Arc<Tracker>| {
@@ -126,6 +127,7 @@ fn transfer_through_engine(kind: Transfer, sources: &[PathBuf], dest_dir: &Path,
             let op = new_op(flags | extra)?;
             let dest = item(&dest_dir)?;
             for s in &sources {
+                if tracker.cancel.load(Ordering::Relaxed) || life.expired() { return Ok(false); }
                 let it = item(s)?;
                 life.beat();
                 unsafe {
@@ -156,13 +158,15 @@ fn quietly(
     run: impl Fn(&[PathBuf], u32, Arc<Tracker>) -> anyhow::Result<bool>,
 ) -> anyhow::Result<bool> {
     loop {
+        if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
         tracker.failures.lock().unwrap().clear();
         let r = run(&items, FOF_NOERRORUI.0 as u32, tracker.clone());
         let failures = std::mem::take(&mut *tracker.failures.lock().unwrap());
-        if failures.is_empty() || tracker.cancel.load(Ordering::Relaxed) {
+        if failures.is_empty() || matches!(r, Ok(false)) || tracker.cancel.load(Ordering::Relaxed) || r.as_ref().is_err_and(|e| e.is::<guard::EngineStalled>()) {
             return r;
         }
-        let left: Vec<PathBuf> = items.iter().filter(|p| std::fs::symlink_metadata(p).is_ok()).cloned().collect();
+        let left: Vec<PathBuf> = items.iter().take_while(|_| !tracker.cancel.load(Ordering::Relaxed)).filter(|p| std::fs::symlink_metadata(p).is_ok()).cloned().collect();
+        if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
         log::info!("{held:?}: {} failure(s) {:?}, {} item(s) left", failures.len(), failures.iter().map(|(h, _)| h.0).collect::<Vec<_>>(), left.len());
         if left.is_empty() {
             return r;
@@ -189,6 +193,7 @@ pub fn delete(paths: &[PathBuf], permanent: bool) -> anyhow::Result<bool> {
 /// The engine part of every delete. With no shell: a permanent delete is our own parallel delete alone (what it cannot remove is an
 /// error that says so), the Recycle Bin is refused.
 fn delete_through_engine(paths: &[PathBuf], permanent: bool, flags: u32, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
+    if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
     let op_kind = if permanent { Op::PermanentDelete } else { Op::RecycleDelete };
     if guard::plan(op_kind, guard::shell_present()) == Plan::Own {
         let threads = crate::fastdelete::threads_for(paths);
@@ -205,6 +210,7 @@ fn delete_through_engine(paths: &[PathBuf], permanent: bool, flags: u32, tracker
         engine(op_kind, move |life| {
             let op = new_op(flags | extra)?;
             for p in &paths {
+                if tracker.cancel.load(Ordering::Relaxed) || life.expired() { return Ok(false); }
                 unsafe { op.DeleteItem(&item(p)?, None)? };
                 life.beat();
             }
@@ -461,6 +467,7 @@ struct Sink {
 impl Sink {
     fn check(&self) -> windows_core::Result<()> {
         self.life.signal();
+        if self.life.expired() { return Err(E_ABORT.into()); }
         // "Pause": the shell's engine has no pause of its own, but it calls its sink on the thread that does the work, before and
         // after every item and for its progress, so waiting here holds it. WHY (issue 322): the card's Pause button did nothing
         // for the copies this engine makes (to and from network shares and other places that are no plain disk path, and a paste
@@ -495,7 +502,7 @@ impl Sink {
 
 #[allow(non_snake_case)]
 impl IFileOperationProgressSink_Impl for Sink_Impl {
-    fn StartOperations(&self) -> windows_core::Result<()> { self.life.signal(); Ok(()) }
+    fn StartOperations(&self) -> windows_core::Result<()> { self.check() }
     fn FinishOperations(&self, _hr: HRESULT) -> windows_core::Result<()> { Ok(()) }
     fn PreRenameItem(&self, _f: u32, item: Ref<IShellItem>, _n: &PCWSTR) -> windows_core::Result<()> { self.item(item); self.check() }
     fn PostRenameItem(&self, _f: u32, i: Ref<IShellItem>, _n: &PCWSTR, hr: HRESULT, _c: Ref<IShellItem>) -> windows_core::Result<()> {
@@ -524,10 +531,11 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
 
 /// Performs the operation with the progress sink attached. Ok(true) when everything completed, Ok(false) when the user cancelled part of it.
 fn perform_tracked(op: &IFileOperation, tracker: Arc<Tracker>, life: Arc<Life>) -> anyhow::Result<bool> {
-    let sink: IFileOperationProgressSink = Sink { tracker: tracker.clone(), last: std::sync::Mutex::new((0, 0)), life }.into();
+    let sink: IFileOperationProgressSink = Sink { tracker: tracker.clone(), last: std::sync::Mutex::new((0, 0)), life: life.clone() }.into();
     let cookie = unsafe { op.Advise(&sink)? };
     let r = (|| -> anyhow::Result<bool> {
         unsafe {
+            if tracker.cancel.load(Ordering::Relaxed) || life.expired() { return Ok(false); }
             op.PerformOperations()?;
             Ok(!op.GetAnyOperationsAborted()?.as_bool())
         }
@@ -543,6 +551,7 @@ fn perform_tracked(op: &IFileOperation, tracker: Arc<Tracker>, life: Arc<Life>) 
 
 /// `transfer` with in-app progress (no shell progress window).
 pub fn transfer_tracked(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
+    if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
     let same_dir = sources.iter().all(|s| s.parent() == Some(dest_dir));
     if kind == Transfer::Move && same_dir {
         return Ok(true);

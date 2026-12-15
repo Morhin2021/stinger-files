@@ -61,10 +61,11 @@ fn remove_link_or_dir(p: &Path) -> std::io::Result<()> {
 
 /// Walks `root` without following links: files (including links to files), folder links,
 /// and real folders in walk order (parents before children).
-fn walk(root: &Path, files: &mut Vec<PathBuf>, links: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>) -> std::io::Result<()> {
+fn walk(root: &Path, files: &mut Vec<PathBuf>, links: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>, tracker: &Tracker) -> std::io::Result<()> {
     let mut stack = vec![root.to_path_buf()];
     while let Some(d) = stack.pop() {
         for e in std::fs::read_dir(&d)? {
+            if tracker.cancel.load(Ordering::Relaxed) { return Err(std::io::ErrorKind::Interrupted.into()); }
             let e = e?;
             let m = e.metadata()?;
             let p = e.path();
@@ -97,14 +98,24 @@ pub fn delete_without_shell(paths: &[PathBuf], tracker: Arc<Tracker>, threads: u
 /// destination, then `dirs` (parents before children in the list) deepest first, and only when
 /// empty. Something added to the source meanwhile is never touched; its folder then stays.
 /// No shell fallback. `true` when everything listed is gone.
-pub fn remove_verified(files: &[PathBuf], dirs: &[PathBuf]) -> bool {
+pub(crate) fn remove_verified(files: &[(PathBuf, PathBuf)], dirs: &[PathBuf], tracker: &Tracker) -> bool {
+    let stopping = || tracker.cancel.load(Ordering::Relaxed);
+    if stopping() { return false; }
     let next = AtomicUsize::new(0);
     let failed = AtomicUsize::new(0);
-    let threads = threads_for(dirs.first().map(std::slice::from_ref).unwrap_or(files)).min(files.len().max(1));
+    let first = dirs.first().or_else(|| files.first().map(|p| &p.0));
+    let threads = threads_for(first.map(std::slice::from_ref).unwrap_or_default()).min(files.len().max(1));
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| {
-                while let Some(f) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                while let Some((f, dst)) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if stopping() { break; }
+                    // The initial verification may have been millions of items ago.
+                    if !crate::fastcopy::same_meta(f, dst) {
+                        failed.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    if stopping() { break; }
                     if let Err(e) = remove_file(f) {
                         log::info!("move: source {} kept ({e})", f.display());
                         failed.fetch_add(1, Ordering::Relaxed);
@@ -114,12 +125,13 @@ pub fn remove_verified(files: &[PathBuf], dirs: &[PathBuf]) -> bool {
         }
     });
     for d in dirs.iter().rev() {
+        if stopping() { return false; }
         // remove_dir refuses a folder that isn't empty: whatever appeared there stays
         if remove_link_or_dir(d).is_err() {
             failed.fetch_add(1, Ordering::Relaxed);
         }
     }
-    failed.load(Ordering::Relaxed) == 0
+    !stopping() && failed.load(Ordering::Relaxed) == 0
 }
 
 fn delete_inner(paths: &[PathBuf], tracker: Arc<Tracker>, threads: usize, shell_fallback: bool) -> anyhow::Result<bool> {
@@ -128,6 +140,7 @@ fn delete_inner(paths: &[PathBuf], tracker: Arc<Tracker>, threads: usize, shell_
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut to_shell = Vec::new();
     for p in paths {
+        if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
         let m = match std::fs::symlink_metadata(p) {
             Ok(m) => m,
             // with no shell to hand it to, an item that is already gone is simply done
@@ -141,7 +154,8 @@ fn delete_inner(paths: &[PathBuf], tracker: Arc<Tracker>, threads: usize, shell_
             if dir_attr(&m) { links.push(p.clone()) } else { files.push(p.clone()) }
         } else if m.is_dir() {
             let (mut f, mut l, mut d) = (Vec::new(), Vec::new(), Vec::new());
-            if walk(p, &mut f, &mut l, &mut d).is_err() {
+            if walk(p, &mut f, &mut l, &mut d, &tracker).is_err() {
+                if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
                 // can't list it all (access denied somewhere): the shell handles the whole item
                 to_shell.push(p.clone());
                 continue;
@@ -181,6 +195,7 @@ fn delete_inner(paths: &[PathBuf], tracker: Arc<Tracker>, threads: usize, shell_
         return Ok(false);
     }
     for l in &links {
+        if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
         if let Err(e) = remove_link_or_dir(l) {
             log::info!("fastdelete: link {} ({e})", l.display());
         }
@@ -188,6 +203,7 @@ fn delete_inner(paths: &[PathBuf], tracker: Arc<Tracker>, threads: usize, shell_
     }
     // deepest first: walk order puts parents before their children
     for d in dirs.iter().rev() {
+        if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
         if let Err(e) = remove_link_or_dir(d) {
             log::info!("fastdelete: dir {} ({e})", d.display());
         }
@@ -195,7 +211,8 @@ fn delete_inner(paths: &[PathBuf], tracker: Arc<Tracker>, threads: usize, shell_
     }
     report(None);
     // whatever is still there goes to the shell (it shows what is wrong, offers elevation)
-    let left: Vec<PathBuf> = paths.iter().filter(|p| std::fs::symlink_metadata(p).is_ok() && !to_shell.contains(p)).cloned().collect();
+    let left: Vec<PathBuf> = paths.iter().take_while(|_| !tracker.cancel.load(Ordering::Relaxed)).filter(|p| std::fs::symlink_metadata(p).is_ok() && !to_shell.contains(p)).cloned().collect();
+    if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
     to_shell.extend(left);
     let mut ok = true;
     if !shell_fallback {

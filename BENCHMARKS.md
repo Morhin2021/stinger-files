@@ -678,3 +678,21 @@ elevate 6, shellguard 289 + 37, Win 2492/3/41. Both migration tests and the
 shortcut regression passed. Nonzero exit only for rf-win: default_fm:372
 `is_enabled`, island:299 (960,720,1266,966 vs 640,480,844,644), pdf:139
 (560x280 vs 400x200). No exclusions added or assertions relaxed.
+
+### SF-027-A — isolated Windows measurements, 2026-12-15
+
+`cargo test --offline -p rf-win --lib sf027_baseline -- --ignored --nocapture`.
+Debug, 512 synthetic files of 4096 bytes, 4 workers, one local temp volume,
+fresh destination each pass. Timed `copy` only, no journal directory set.
+606ff2f5 plus timing harness: 96.692, 92.192, 88.436, 86.295, 177.718 ms
+(median 92.192). Candidate: 96.732, 85.053, 78.025, 78.777, 85.143 ms
+(median 85.053). Not evidence about multi-million moves or removal overhead.
+
+Focused offline library tests (`-j 1 --test-threads=1`, filters fastcopy,
+fastdelete, engine_guard, fileops, status_center, conflict_dialog, last_window,
+transfer_view): rf-app 47 passed / 2 ignored; rf-win 54 passed / 3 ignored;
+zero failures. Same counts after adding a parallel stop, copy contents checks
+and 32 start/timeout races. Final synthetic stop-to-view model 12.4 µs,
+observer 58.1 µs (one sample, not a rendered frame or safe drain time).
+Release x64 `cargo build --offline --locked --release -p rf-app --bin stingerfiles -j 2`
+passed. No GUI timing, live shell abort, real cross-drive run, full suite or ARM64.

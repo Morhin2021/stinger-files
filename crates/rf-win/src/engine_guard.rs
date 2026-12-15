@@ -32,7 +32,7 @@
 //! real (on files the test creates in a temp folder) while Explorer is running.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The kinds of operation the shell engine does for the app.
@@ -195,7 +195,8 @@ pub const START_LIMIT: Duration = Duration::from_secs(60);
 /// Raised by the engine's progress sink; read by [`supervise`]. Before the engine starts, the job's own preparation beats too
 /// ([`Life::beat`]): every item it finds restarts the wait for the start.
 pub struct Life {
-    started: AtomicBool,
+    // A late COM callback must not revive an operation that timed out during setup.
+    state: AtomicU8,
     /// When the job last made progress of its own, in ms after `born`.
     beat_ms: AtomicU64,
     born: Instant,
@@ -203,16 +204,28 @@ pub struct Life {
 
 impl Life {
     pub fn new() -> Arc<Life> {
-        Arc::new(Life { started: AtomicBool::new(false), beat_ms: AtomicU64::new(0), born: Instant::now() })
+        Arc::new(Life { state: AtomicU8::new(Self::PREPARING), beat_ms: AtomicU64::new(0), born: Instant::now() })
     }
+
+    const PREPARING: u8 = 0;
+    const ACTIVE: u8 = 1;
+    const EXPIRED: u8 = 2;
 
     /// The engine did something.
     pub fn signal(&self) {
-        self.started.store(true, Ordering::Release);
+        let _ = self.state.compare_exchange(Self::PREPARING, Self::ACTIVE, Ordering::AcqRel, Ordering::Acquire);
     }
 
     pub fn alive(&self) -> bool {
-        self.started.load(Ordering::Acquire)
+        self.state.load(Ordering::Acquire) == Self::ACTIVE
+    }
+
+    pub(crate) fn expired(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::EXPIRED
+    }
+
+    fn expire(&self) -> bool {
+        self.state.compare_exchange(Self::PREPARING, Self::EXPIRED, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
 
     /// The job found one more of its items before handing them to the engine. WHY: a phone's items (MTP) are looked up one by one
@@ -246,7 +259,7 @@ pub fn supervise_with<T: Send + 'static>(op: Op, life: Arc<Life>, limit: Duratio
         match rx.recv_timeout(poll) {
             Ok(r) => return r,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if !life.alive() && began.elapsed() >= limit && life.quiet_for() >= limit {
+                if !life.alive() && began.elapsed() >= limit && life.quiet_for() >= limit && life.expire() {
                     let waited = began.elapsed();
                     log::warn!("shell engine: {} did not start in {} s; the caller is told, the engine's thread is left", op.what(), waited.as_secs());
                     return Err(EngineStalled { op, waited }.into());
@@ -314,6 +327,34 @@ mod tests {
             Ok("done")
         });
         assert_eq!(r.unwrap(), "done", "no limit once the engine has started");
+    }
+
+    #[test]
+    fn sf027_timeout_and_start_are_mutually_exclusive() {
+        let late = Life::new();
+        assert!(late.expire());
+        late.signal();
+        assert!(late.expired() && !late.alive());
+        let active = Life::new();
+        active.signal();
+        assert!(!active.expire() && active.alive());
+        for _ in 0..32 {
+            let life = Life::new();
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    start.wait();
+                    life.signal();
+                });
+                start.wait();
+                life.expire();
+            });
+            let expired = life.expired();
+            life.beat();
+            life.signal();
+            assert_eq!(life.alive(), !expired);
+            assert_eq!(life.expired(), expired);
+        }
     }
 
     #[test]

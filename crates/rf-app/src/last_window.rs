@@ -35,6 +35,7 @@ pub(crate) fn settle(cx: &mut App, switcher_preview: bool) {
     if what == Next::Nothing {
         return;
     }
+    crate::status_center::settle_file_ops(cx, crate::background::quitting());
     // menus / flyouts left behind go too
     for w in cx.windows() {
         let _ = w.update(cx, |_, window, _| window.remove_window());

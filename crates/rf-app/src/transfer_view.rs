@@ -378,7 +378,7 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, cx: &App) -> Opt
     if v.question.is_some() {
         let cancel = {
             let ops = ops.clone();
-            icon_button(("strip-cancel", id as usize), p, L::X, t!("İptal"), move |_, cx| ops.update(cx, |o, cx| o.cancel_op(id, cx)))
+            icon_button(("strip-cancel", id as usize), p, L::CircleSlash, t!("İptal"), move |_, cx| ops.update(cx, |o, cx| o.cancel_op(id, cx)))
         };
         // the copy stands still until this is answered: an accent-tinted bar, not a status line like the others (issue 95: the
         // question went unseen and the copy "would not begin")
@@ -416,7 +416,7 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, cx: &App) -> Opt
     };
     let cancel = {
         let ops = ops.clone();
-        icon_button(("strip-cancel", id as usize), p, L::X, t!("İptal"), move |_, cx| ops.update(cx, |o, cx| o.cancel_op(id, cx)))
+        icon_button(("strip-cancel", id as usize), p, L::CircleSlash, t!("İptal"), move |_, cx| ops.update(cx, |o, cx| o.cancel_op(id, cx)))
     };
     let chip = {
         let ops = ops.clone();
@@ -447,14 +447,14 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, cx: &App) -> Opt
         frame
             .child(
                 main()
-                    .when(fit.text, |d| d.child(words(text, p.text)))
+                    .when(fit.text || v.stopping, |d| d.child(words(text, p.text)))
                     .child(bar(p, v.frac, accent, Some(96.)))
                     .child(div().w(px(36.)).flex_shrink_0().text_right().text_color(p.text).child(pct))
                     // (fixed widths: the speed and the time change every moment, and the strip must not shake)
                     .children(speed.map(|s| div().w(px(xfer::SPEED_W)).flex_shrink_0().text_right().whitespace_nowrap().child(s)))
                     .children(eta.map(|s| div().w(px(xfer::ETA_W)).flex_shrink_0().whitespace_nowrap().overflow_hidden().text_ellipsis().child(s))),
             )
-            .when(fit.buttons, |d| d.child(pause).child(cancel))
+            .when(fit.buttons && !v.stopping, |d| d.child(pause).child(cancel))
             .when(fit.chip, |d| d.child(chip))
             .into_any_element(),
     )
@@ -541,7 +541,7 @@ fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView) -> Stateful<Div> {
     let cancel = {
         let ops = ops.clone();
         let vid = v.id;
-        icon_button(("card-cancel", id), p, L::X, t!("İptal"), move |_, cx| ops.update(cx, |o, cx| o.cancel_op(vid, cx)))
+        icon_button(("card-cancel", id), p, L::CircleSlash, t!("İptal"), move |_, cx| ops.update(cx, |o, cx| o.cancel_op(vid, cx)))
     };
     let green: Hsla = gpui_kit::rgb(0x30D158).into();
     match v.stage {
@@ -592,6 +592,11 @@ fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView) -> Stateful<Div> {
 fn running_card(ops: &Entity<Ops>, p: &Palette, v: &OpView, shell: Stateful<Div>, cancel: AnyElement) -> Stateful<Div> {
     let id = v.id as usize;
     let vid = v.id;
+    if v.stopping {
+        return shell.p_2().child(h_flex().gap_2().items_center()
+            .child(Icon::new(L::LoaderCircle).size(px(14.)).text_color(p.accent))
+            .child(v.words.clone()));
+    }
     let accent = if v.paused { p.text_tertiary } else { p.accent };
     let fold = {
         let ops = ops.clone();

@@ -980,3 +980,16 @@ bytes (retargeting kept the wrong AppUserModelID), and retain profiles.
 checks both transitions, repeat import, locked DLL, corrupt backup rejection,
 rollback and removal. See `STINGER_MIGRATION.md` for the separate manual
 user-data backup and approval gate. No update channel or UI changes.
+
+## SF-027-A — file operation cancellation (local acceptance build)
+
+The running row used X for cancellation but the UI kept showing Running until
+the worker finished. Scanning, journalling, mkdir and source removal lacked
+stop checks. `rf-app/src/{status_center,transfer_view,i18n_en}.rs` distinguish
+close, collapse, stop requested and completion. `background.rs`, `last_window.rs`,
+`lib.rs` and `conflict_dialog.rs` settle file operations and orphan questions.
+`rf-win/src/{fastcopy,fastdelete}.rs` check cancellation between work units,
+reject failed directory creation before cleanup and recheck metadata before
+unlinking. `fileops.rs` and `engine_guard.rs` guard delegation, callbacks and
+retries after abort/timeout. No forced thread termination or journal format change.
+Tests: `sf027_` plus related suites and manual timing in BENCHMARKS.md.

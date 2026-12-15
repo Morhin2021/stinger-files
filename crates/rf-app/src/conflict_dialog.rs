@@ -383,6 +383,15 @@ pub fn dismiss_if(reply: &Rc<RefCell<Option<Reply>>>, cx: &mut App) {
     }
 }
 
+pub(crate) fn window_closed(id: WindowId, cx: &mut App) {
+    // Host keeps the view alive independently of its window, even with other workspaces open.
+    let Some(Some((handle, view, _))) = cx.try_global::<Host>().map(|h| h.0.clone()) else { return };
+    if handle.window_id() == id {
+        view.update(cx, |v, _| v.send(None));
+        cx.set_global(Host(None));
+    }
+}
+
 pub fn current(window: &Window, cx: &App) -> Option<Entity<ConflictView>> {
     let (handle, view, _) = cx.try_global::<Host>()?.0.as_ref()?;
     (*handle == window.window_handle()).then(|| view.clone())
@@ -737,6 +746,7 @@ impl ConflictView {
 impl Drop for ConflictView {
     /// Closed any other way (the window went away): the copy must not wait forever.
     fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
         self.send(None);
     }
 }

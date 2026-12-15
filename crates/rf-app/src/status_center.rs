@@ -37,6 +37,7 @@ pub struct OpState {
     current: Option<String>,
     phase: OpPhase,
     cancel: Arc<AtomicBool>,
+    file_engine: bool,
     /// Our copy engine waits while set (the shell engine ignores it).
     paused: Arc<AtomicBool>,
     started: Instant,
@@ -97,6 +98,7 @@ impl OpState {
             current: None,
             phase: OpPhase::Running,
             cancel,
+            file_engine: false,
             paused,
             started: Instant::now(),
             action: None,
@@ -259,10 +261,18 @@ impl Ops {
     }
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
-        if self.open {
-            self.open = false;
+        if self.close_panel() {
             cx.notify();
         }
+    }
+
+    fn close_panel(&mut self) -> bool {
+        std::mem::take(&mut self.open)
+    }
+
+    fn stop_ids(&self, exiting: bool) -> Vec<u64> {
+        self.ops.iter().filter(|o| o.file_engine && o.phase == OpPhase::Running
+            && (exiting || o.question.as_ref().is_some_and(Question::pending))).map(|o| o.id).collect()
     }
 
     /// Takes away the finished operations that ended longer ago than Settings › Advanced › "Clear finished operations" allows
@@ -389,6 +399,7 @@ impl Ops {
 
     fn pause_toggled(&mut self, id: u64) {
         if let Some(op) = self.ops.iter_mut().find(|o| o.id == id) {
+            if op.phase != OpPhase::Running || op.cancel.load(Ordering::Relaxed) { return; }
             let now_paused = !op.paused.load(Ordering::Relaxed);
             op.paused.store(now_paused, Ordering::Relaxed);
             if now_paused {
@@ -404,7 +415,9 @@ impl Ops {
     /// (answered "cancel" here), so the dialog showing it can be taken away.
     fn cancelled(&mut self, id: u64) -> Option<std::rc::Rc<std::cell::RefCell<Option<crate::conflict_dialog::Reply>>>> {
         let op = self.ops.iter_mut().find(|o| o.id == id)?;
+        if op.phase != OpPhase::Running { return None; }
         op.cancel.store(true, Ordering::Relaxed);
+        op.paused.store(false, Ordering::Relaxed);
         let q = op.question.take()?;
         let reply = q.reply.borrow_mut().take()?;
         let _ = reply.send(None);
@@ -442,6 +455,13 @@ impl Ops {
     }
 
     pub(crate) fn cancel_op(&mut self, id: u64, cx: &mut Context<Self>) {
+        // Freeing millions of path buffers on the event loop would delay the first stopping frame.
+        if let Some(q) = self.ops.iter_mut().find(|o| o.id == id).and_then(|op| op.question.as_mut()) {
+            if q.list.len() > 1024 {
+                let list = std::mem::take(&mut q.list);
+                cx.background_spawn(async move { drop(list) }).detach();
+            }
+        }
         if let Some(reply) = self.cancelled(id) {
             // (not now: the click that got us here may be in the window holding the dialog)
             cx.defer(move |cx| crate::conflict_dialog::dismiss_if(&reply, cx));
@@ -471,9 +491,11 @@ impl Ops {
 
     /// "Seç…" on the strip or a card: the per-name dialog, in the window the click was in.
     pub(crate) fn choose_each(&mut self, id: u64, window: AnyWindowHandle, cx: &mut Context<Self>) {
-        let Some(q) = self.ops.iter().find(|o| o.id == id).and_then(|o| o.question.clone()).filter(Question::pending) else { return };
+        let Some(q) = self.ops.iter_mut().find(|o| o.id == id).and_then(|o| o.question.as_mut()) else { return };
+        if !q.pending() || q.list.is_empty() { return; }
+        let (list, reply) = (std::mem::take(&mut q.list), q.reply.clone());
         // (not now: the click is inside that window's update)
-        cx.defer(move |cx| crate::conflict_dialog::show_shared(q.list, q.reply, Some(window), cx));
+        cx.defer(move |cx| crate::conflict_dialog::show_shared(list, reply, Some(window), cx));
     }
 
     /// Opens the Status Center from a strip or card in `owner`.
@@ -512,6 +534,7 @@ pub(crate) struct OpView {
     /// The last minute's speed, 0 ..= 1 a bar.
     pub bars: Vec<f32>,
     pub paused: bool,
+    pub stopping: bool,
     /// Names waiting for an answer: how many.
     pub question: Option<usize>,
     pub stage: Stage,
@@ -525,6 +548,7 @@ pub(crate) struct OpView {
 impl OpState {
     fn view(&self) -> OpView {
         let running = self.phase == OpPhase::Running;
+        let stopping = running && self.cancel.load(Ordering::Relaxed);
         let paused = running && self.paused.load(Ordering::Relaxed);
         let b = self.bytes.get();
         let outcome = match &self.phase {
@@ -537,11 +561,11 @@ impl OpState {
         let since_end_ms = self.ended.map_or(0, |e| e.elapsed().as_millis() as u64);
         let question = self.question.as_ref().filter(|q| q.pending()).map(|q| q.count);
         let stage = xfer::card_stage(&xfer::CardIn { outcome, ran_ms, since_end_ms, asking: question.is_some(), dismissed: self.dismissed });
-        let pace = if running && !paused { self.stats.pace(self.secs(), (self.done, self.total), b) } else { Pace::default() };
+        let pace = if running && !paused && !stopping { self.stats.pace(self.secs(), (self.done, self.total), b) } else { Pace::default() };
         let can_undo = self.undo_mark.as_ref().and_then(|m| m.lock().ok().and_then(|g| g.clone())).is_some_and(|p| crate::undo::last_made(&p));
         OpView {
             id: self.id,
-            words: self.words.clone().unwrap_or_else(|| self.title.clone()),
+            words: if stopping { t!("Durduruluyor…").into() } else { self.words.clone().unwrap_or_else(|| self.title.clone()) },
             title: self.title.clone(),
             current: self.current.clone(),
             phase: self.phase.clone(),
@@ -550,6 +574,7 @@ impl OpState {
             pace,
             bars: if stage == Stage::Running { self.stats.bars(self.secs()) } else { Vec::new() },
             paused,
+            stopping,
             question,
             stage,
             collapsed: self.collapsed,
@@ -623,6 +648,27 @@ pub fn start_with(
     start_with_id(cx, title, work, on_done);
 }
 
+// Closing the last workspace leaves transfers running but cannot leave a question
+// waiting on a vanished window. Explicit Exit also stops paused and active workers.
+pub(crate) fn settle_file_ops(cx: &mut App, exiting: bool) {
+    let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return };
+    entity.update(cx, |ops, cx| {
+        ops.close(cx);
+        for id in ops.stop_ids(exiting) { ops.cancel_op(id, cx); }
+    });
+}
+
+fn start_file_op(cx: &mut App, title: String, work: impl FnOnce(Arc<Tracker>) -> anyhow::Result<bool> + Send + 'static, on_done: Option<OnDone>) -> u64 {
+    if crate::background::quitting() { return 0; }
+    let id = start_with_id(cx, title, work, on_done);
+    if let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) {
+        entity.update(cx, |ops, _| {
+            if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id) { op.file_engine = true; }
+        });
+    }
+    id
+}
+
 /// [`start_with`] giving the operation's id (0 when there is no Status Center), for
 /// [`set_result`].
 pub fn start_with_id(
@@ -662,9 +708,9 @@ pub fn start_with_id(
     let last = std::sync::Mutex::new(Instant::now() - Duration::from_secs(1));
     let mut tracker = Tracker::new(
         Box::new(move |t, d, cur| {
-            // ~20 updates/s max; item names always go through.
+            // Shell pre-item callbacks can arrive faster than the UI can draw.
             let mut l = last.lock().unwrap();
-            if cur.is_some() || l.elapsed() >= Duration::from_millis(50) || d >= t {
+            if l.elapsed() >= Duration::from_millis(50) || (t > 0 && d >= t) {
                 *l = Instant::now();
                 let _ = ptx.send(Ev::Progress(t, d, cur));
             }
@@ -676,7 +722,9 @@ pub fn start_with_id(
     let atx = tx.clone();
     tracker.ask = Some(Box::new(move |list| {
         let (rtx, rrx) = std::sync::mpsc::channel();
-        atx.send(Ev::Ask(list.to_vec(), rtx)).ok()?;
+        let owned = list.iter().take_while(|_| !asking_cancel.load(Ordering::Relaxed)).cloned().collect();
+        if asking_cancel.load(Ordering::Relaxed) { return None; }
+        atx.send(Ev::Ask(owned, rtx)).ok()?;
         // no reply (the dialog went away) or the operation cancelled meanwhile = cancel
         loop {
             match rrx.recv_timeout(Duration::from_millis(200)) {
@@ -720,19 +768,30 @@ pub fn start_with_id(
             let evs = std::mem::take(&mut pending.lock().events);
             let mut finished = false;
             let mut asks = Vec::new();
+            let mut dialog = false;
             let mut helds = Vec::new();
             let _ = entity.update(cx, |ops, cx| {
                 if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id) {
                     for e in evs {
                         match e {
                             Ev::Ask(list, reply) => {
+                                let has_window = crate::workspace::any_main_window(cx);
+                                if op.cancel.load(Ordering::Relaxed) || (op.file_engine && !has_window) {
+                                    let _ = reply.send(None);
+                                    cx.background_spawn(async move { drop(list) }).detach();
+                                    continue;
+                                }
+                                dialog = crate::transfer_view::question_in_dialog(cx.global::<crate::settings::Settings>().transfer_progress, has_window);
                                 op.current = Some(t!("Hedefte aynı adlı öğeler var").to_string());
                                 // shared with the dialog: the strip or card of any window can answer too, the first answer wins
                                 let reply = std::rc::Rc::new(std::cell::RefCell::new(Some(reply)));
-                                op.question = Some(Question { count: list.len(), list: list.clone(), reply: reply.clone() });
-                                asks.push((list, reply));
+                                let count = list.len();
+                                let (inline, modal) = if dialog { (Vec::new(), list) } else { (list, Vec::new()) };
+                                op.question = Some(Question { count, list: inline, reply: reply.clone() });
+                                asks.push((modal, reply));
                             }
                             Ev::InUse(items, held, reply) => {
+                                if op.cancel.load(Ordering::Relaxed) { let _ = reply.send(false); continue; }
                                 op.current = Some(t!("Kullanımda").to_string());
                                 helds.push((items, held, reply));
                             }
@@ -798,8 +857,7 @@ pub fn start_with_id(
             }
             for (list, reply) in asks {
                 cx.update(|cx| {
-                    let mode = cx.global::<crate::settings::Settings>().transfer_progress;
-                    if crate::transfer_view::question_in_dialog(mode, !cx.windows().is_empty()) {
+                    if dialog {
                         crate::conflict_dialog::show_shared(list, reply, origin, cx);
                     } else if let Some(w) = origin.or_else(|| cx.active_window()).or_else(|| cx.windows().first().copied()) {
                         // the question is on the strip or the card (every window's); the app comes forward as the dialog would have brought it
@@ -1075,16 +1133,18 @@ fn transfer_inner(
             }
             reread(cx);
         });
-        start_with(
+        start_file_op(
             cx,
             title,
-            move |_| {
+            move |t| {
                 noted.note(kind, &sources, &dest);
                 for s in &sources {
+                    if t.cancel.load(Ordering::Relaxed) { return Ok(false); }
                     rf_win::ftp::upload_tree(s, &url)?;
                 }
+                if t.cancel.load(Ordering::Relaxed) { return Ok(false); }
                 if kind == Transfer::Move {
-                    fileops::delete(&sources, false)?;
+                    return fileops::delete_tracked(&sources, false, t);
                 }
                 Ok(true)
             },
@@ -1124,7 +1184,7 @@ fn transfer_inner(
     let mark = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
     let marker = mark.clone();
     let listed = card_names(&sources);
-    let id = start_with_id(cx, title, move |t| {
+    let id = start_file_op(cx, title, move |t| {
         // (the name index waits while this runs: SF-008)
         let _busy = rf_win::activity::begin();
         let _arriving = Arriving::bringing(&dest, &sources);
@@ -1144,10 +1204,11 @@ fn transfer_inner(
         let pairs = t.take_finished_results();
         // what now sits directly in the destination: the new item, or the folder a merge went into
         let mut tops: Vec<std::path::PathBuf> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for (_, dst) in &pairs {
             if let Some(first) = dst.strip_prefix(&top).ok().and_then(|rel| rel.components().next()) {
                 let p = top.join(first);
-                if !tops.contains(&p) {
+                if seen.insert(p.clone()) {
                     tops.push(p);
                 }
             }
@@ -1332,7 +1393,7 @@ pub fn resume_job(cx: &mut App, job: rf_win::fastcopy::Interrupted) {
     let limit = u64::from(cx.global::<crate::settings::Settings>().copy_speed_limit) << 20;
     let (reread, noted) = reread_after();
     let on_done: OnDone = Box::new(move |_, cx: &mut App| reread(cx));
-    start_with(cx, title, move |t| {
+    start_file_op(cx, title, move |t| {
         let _busy = rf_win::activity::begin();
         noted.note(job.kind, &job.sources, &job.dest);
         t.limit.store(limit, Ordering::Relaxed);
@@ -1691,7 +1752,7 @@ fn is_shell_name(p: &std::path::Path) -> bool {
 /// Items of a shell folder (a phone's) deleted for good by Windows' engine (the device has no recycle bin), then `after`.
 pub fn delete_in_shell(cx: &mut App, paths: Vec<std::path::PathBuf>, after: impl FnOnce(&mut App) + 'static) {
     let title = format!("{} {}", t!("Kalıcı olarak siliniyor:"), named(&paths));
-    start_with_id(cx, title, move |t| {
+    start_file_op(cx, title, move |t| {
         let _busy = rf_win::activity::begin();
         fileops::delete_tracked(&paths, true, t)
     }, Some(Box::new(move |_, cx| after(cx))));
@@ -1763,7 +1824,7 @@ pub(crate) fn delete_recorded(
         }
     });
     let record = !matches!(history, DeleteRecord::Skip) && !permanent;
-    let id = start_with_id(cx, title, move |t| {
+    let id = start_file_op(cx, title, move |t| {
         // (the name index waits while this runs: SF-008)
         let _busy = rf_win::activity::begin();
         noted.note_delete(&paths);
@@ -1782,7 +1843,7 @@ pub(crate) fn delete_recorded(
             // the Recycle Bin by renaming where that is sure (rf_win::fastrecycle: 20,000 files in a moment instead of ~47 s); the
             // rest, and every case it is not sure of, through Windows' engine as before
             let rest = rf_win::fastrecycle::recycle(&paths, &t);
-            if rest.is_empty() { Ok(true) } else { fileops::delete_tracked(&rest, false, t.clone()) }
+            if t.cancel.load(Ordering::Relaxed) { Ok(false) } else if rest.is_empty() { Ok(true) } else { fileops::delete_tracked(&rest, false, t.clone()) }
         } else {
             fileops::delete_tracked(&paths, permanent, t.clone())
         };
@@ -1997,7 +2058,8 @@ pub fn render_flyout(ops: &Entity<Ops>, p: &Palette, top: Pixels, cx: &App) -> O
                                             .on_click(move |_, _, cx| clear_e.update(cx, |o, cx| o.clear_finished(cx)))
                                     })
                                     .child(t!("Tamamlananları temizle")),
-                            ),
+                            )
+                            .child(panel_close(ops, p, o.running() > 0)),
                     )
                     .children(update)
                     .child(body),
@@ -2006,12 +2068,22 @@ pub fn render_flyout(ops: &Entity<Ops>, p: &Palette, top: Pixels, cx: &App) -> O
     )
 }
 
+fn panel_close(ops: &Entity<Ops>, p: &Palette, busy: bool) -> impl IntoElement {
+    let ops = ops.clone();
+    div().id("sc-close").p_1().rounded(theme::RADIUS_SM).hover(|s| s.bg(p.hover))
+        .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(if busy { t!("Arka planda sürdür") } else { t!("Kapat") }).build(w, cx))
+        .child(Icon::new(L::X).size(px(14.)))
+        .on_click(move |_, _, cx| ops.update(cx, |o, cx| o.close(cx)))
+}
+
 fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette) -> AnyElement {
     let frac = if op.total > 0 { op.done as f32 / op.total as f32 } else { 0.0 };
     let is_paused = op.paused.load(Ordering::Relaxed);
     let running = op.phase == OpPhase::Running;
+    let stopping = running && op.cancel.load(Ordering::Relaxed);
     let (ops_e, op_id) = (ops.clone(), op.id);
     let (status, color, icon) = match &op.phase {
+        OpPhase::Running if stopping => (t!("Durduruluyor…").to_string(), p.text_secondary, L::LoaderCircle),
         OpPhase::Running if is_paused => (t!("Duraklatıldı").to_string(), p.text_secondary, L::Pause),
         OpPhase::Running => {
             let elapsed = op.started.elapsed().as_secs_f32();
@@ -2107,7 +2179,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette) -> AnyElement {
                         })),
                 ),
         )
-        .when(running, |d| {
+        .when(running && !stopping, |d| {
             d.child(
                 div()
                     .id(("op-pause", op.id as usize))
@@ -2141,7 +2213,7 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette) -> AnyElement {
                     gpui_kit::component::tooltip::Tooltip::new(if running { t!("İptal") } else { t!("Kapat") }).build(w, cx)
                 })
                 .hover(|s| s.bg(p.pressed))
-                .child(Icon::new(L::X).size(px(12.)))
+                .child(Icon::new(if stopping { L::LoaderCircle } else if running { L::CircleSlash } else { L::X }).size(px(12.)))
                 .on_click(move |_, _, cx| {
                     if running {
                         ops_e.update(cx, |o, cx| o.cancel_op(op_id, cx));
@@ -2704,6 +2776,48 @@ mod tests {
     }
 
     #[test]
+    fn sf027_close_background_cancel_and_exit_are_distinct() {
+        let mut o = Ops::blank();
+        o.ops = vec![op(1, "move", OpPhase::Running, 0, 5_548_215), op(2, "other", OpPhase::Running, 0, 1)];
+        o.ops[0].file_engine = true;
+        let stop = o.ops[0].cancel.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let bound = Instant::now();
+            while !stop.load(Ordering::Relaxed) && bound.elapsed() < std::time::Duration::from_secs(5) {
+                std::thread::yield_now();
+            }
+            let _ = tx.send(stop.load(Ordering::Relaxed));
+        });
+        o.open = true;
+        assert!(o.close_panel());
+        assert!(!o.close_panel());
+        o.collapsed_toggled(1);
+        assert!(o.stop_ids(false).is_empty() && o.ops[0].collapsed);
+        assert_eq!(o.stop_ids(true), vec![1]);
+        assert!(!o.ops[0].cancel.load(Ordering::Relaxed));
+        o.pause_toggled(1);
+        let start = Instant::now();
+        o.cancelled(1);
+        o.cancelled(1);
+        o.pause_toggled(1);
+        let v = o.ops[0].view();
+        let elapsed = start.elapsed();
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap());
+        let observed = start.elapsed();
+        worker.join().unwrap();
+        eprintln!("stop request to view model: {elapsed:?}; observer: {observed:?}");
+        assert!(elapsed < std::time::Duration::from_millis(100));
+        assert!(observed < std::time::Duration::from_secs(1));
+        assert!(v.stopping && !v.paused);
+        assert_eq!(o.running(), 2, "a request is not worker completion");
+        assert!(!o.ops[1].cancel.load(Ordering::Relaxed));
+        o.ops[0].phase = OpPhase::Cancelled;
+        assert!(!o.ops[0].view().stopping);
+        assert!(o.stop_ids(true).is_empty());
+    }
+
+    #[test]
     fn pausing_flips_the_operation_and_hides_its_pace() {
         let mut o = Ops::blank();
         let mut running = op(1, "copy", OpPhase::Running, 0, 1000);
@@ -2896,6 +3010,12 @@ struct ScView {
 
 impl ScView {
     fn new(ops: Entity<Ops>, explorer_style: bool, liquid: bool, dark: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let close = ops.clone();
+        window.on_window_should_close(cx, move |_, cx| {
+            // Let sync_popup remove it and clear the stored handle, just like Escape.
+            close.update(cx, |o, cx| o.close(cx));
+            false
+        });
         let subs = vec![
             cx.observe(&ops, |_, _, cx| cx.notify()),
             // clicking anywhere else closes it, like a Windows 11 flyout
@@ -3013,7 +3133,8 @@ fn panel(ops: &Entity<Ops>, p: &Palette, cx: &App) -> Div {
                             d.hover(|s| s.bg(p.hover)).active(|s| s.bg(p.pressed)).on_click(move |_, _, cx| clear_e.update(cx, |o, cx| o.clear_finished(cx)))
                         })
                         .child(t!("Tamamlananları temizle")),
-                ),
+                )
+                .child(panel_close(ops, p, o.running() > 0)),
         )
         .children(update)
         .child(body)
