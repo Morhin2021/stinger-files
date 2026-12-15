@@ -714,6 +714,9 @@ palette showed Copying 8.25/32 MB → Completed, 128/128 SHA-256 identical, sour
 128 intact; cancel showed Stopping… → Cancelled, 33 complete copies, no temp or
 partial files, source intact; closing the window mid-copy waited 6.22 s, finished
 128/128 identical, journal folder empty, process exited; second window open on
-target updated to show the new `source` folder without refresh. Not verified in
+target updated to show the new `source` folder without refresh; move to the
+other pane deleted the 128-file source and wrote 128/128 identical files, and
+command-palette Undo restored the source folder and removed the destination
+copy. Not verified in
 GUI: tray/background mode, system Windows dialog, cross-drive real move,
 shell-delegated file undo path (unit test only), manual acceptance.
