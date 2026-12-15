@@ -80,7 +80,7 @@ pub fn op_failure_text(err: &anyhow::Error) -> String {
     }
     if let Some(m) = err.downcast_ref::<rf_win::fastcopy::MoveIncomplete>() {
         let n = m.left.to_string();
-        return crate::t!("{n} kaynağın kopyası hedefte duruyor ama kaynağı kaldırılamadı (kilitli, değişmiş ya da klasör boş değil).").replace("{n}", &n);
+        return crate::t!("{n} öğenin taşındığı doğrulanamadı. Kaynağı ve hedefi kontrol edin.").replace("{n}", &n);
     }
     if let Some(s) = err.downcast_ref::<EngineStalled>() {
         return crate::t!("Windows'un dosya motoru {n} saniyede başlamadı; Explorer kapanmış ya da takılmış olabilir. İşlem yine de bitebilir: Windows'un kendi penceresine bakın.").replace("{n}", &s.waited.as_secs().to_string());
@@ -129,7 +129,7 @@ mod tests {
         assert!(!text.contains("Hiçbir şey değiştirilmedi"), "{text}");
         let d: anyhow::Error = PartlyDone { op: Op::PermanentDelete, left: None }.into();
         assert!(op_failure_text(&d).contains("geri kalanı silindi"));
-        // a move that could not remove some sources says their copies stay and gives the count
+        // Windows may not have copied the item at all.
         let m: anyhow::Error = rf_win::fastcopy::MoveIncomplete { left: 4 }.into();
         let text = op_failure_text(&m);
         assert!(text.contains('4') && !text.contains("{n}"), "{text}");

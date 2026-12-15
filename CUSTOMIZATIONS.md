@@ -998,4 +998,13 @@ are persisted as optional journal record `K` for resume. Shell-delegated
 failed files drain their tracker results into the parent undo record.
 `shellless.rs` and `i18n_en.rs` give the new failure a sentence. No forced
 thread termination; old journals without `K` still load.
+Audit after `51e50635`: `fastdelete.rs` returns failed paths so `fastcopy.rs`
+can exclude their ancestors (H1). After a successful shell move of a whole
+item or fallback file, only NotFound confirms source removal (H3). The
+`shellless.rs` / `i18n_en.rs` message no longer promises a destination copy.
+`background.rs`, `last_window.rs` and `status_center.rs` distinguish explicit
+exit, draining without a tray and background mode: a paused operation cannot
+drain without a way to resume. Tests: locked nested source, simulated shell
+success, changed source, cancellation inside scan and on a second volume,
+`sf027_close_background_cancel_and_exit_are_distinct` and isolated GUI runs.
 Tests: `sf027_` plus related suites, GUI acceptance in BENCHMARKS.md.

@@ -31,11 +31,14 @@ pub(crate) fn settle(cx: &mut App, switcher_preview: bool) {
     let main = crate::workspace::any_main_window(cx);
     let desktop = crate::shell::desktop::window_open(cx);
     let background = cx.global::<crate::settings::Settings>().run_in_background;
-    let what = next(main, desktop, background, crate::background::quitting(), switcher_preview);
+    let quitting = crate::background::quitting();
+    let what = next(main, desktop, background, quitting, switcher_preview);
     if what == Next::Nothing {
         return;
     }
-    crate::status_center::settle_file_ops(cx, crate::background::quitting());
+    use crate::status_center::FileOpExit;
+    let action = if quitting { FileOpExit::Explicit } else if what == Next::Quit { FileOpExit::Drain } else { FileOpExit::Background };
+    crate::status_center::settle_file_ops(cx, action);
     // menus / flyouts left behind go too
     for w in cx.windows() {
         let _ = w.update(cx, |_, window, _| window.remove_window());

@@ -315,3 +315,7 @@ on top.
   count instead of success; a source folder kept only for a conflict the
   user chose to skip is not counted (and survives crash resume). Files that
   fall back to the Windows engine now keep their undo pairs.
+  Final audit: count a locked file once, not once per parent. Check that
+  Windows actually removed delegated move sources before reporting success.
+  With the tray disabled, closing the last window stops paused transfers
+  instead of leaving an invisible process waiting for Resume.

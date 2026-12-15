@@ -143,6 +143,8 @@ struct Job {
 /// What a transfer will do, worked out before anything is written.
 #[derive(Default)]
 struct Plan {
+    #[cfg(test)]
+    stop_after_jobs: Option<usize>,
     cancel: Arc<AtomicBool>,
     /// Folders to create (copies), parents first.
     dirs: Vec<PathBuf>,
@@ -336,6 +338,10 @@ impl Plan {
                     stack.push((a, b));
                 } else {
                     self.jobs.push(Job { src: a, dst: b, size: m.len(), op: Op::Copy, replace: false, resume: false });
+                    #[cfg(test)]
+                    if self.stop_after_jobs == Some(self.jobs.len()) {
+                        self.cancel.store(true, Ordering::Relaxed);
+                    }
                 }
             }
         }
@@ -939,6 +945,11 @@ pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: A
 /// After our engine: the shell for the leftovers, verification, and for moves the removal of
 /// what was moved.
 fn finish(kind: Transfer, _sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<Tracker>, out: Outcome) -> anyhow::Result<bool> {
+    finish_with_shell(kind, dest_dir, tracker, out, crate::fileops::transfer_tracked)
+}
+
+fn finish_with_shell(kind: Transfer, dest_dir: &Path, tracker: &Arc<Tracker>, out: Outcome,
+    shell: impl Fn(Transfer, &[PathBuf], &Path, Arc<Tracker>) -> anyhow::Result<bool>) -> anyhow::Result<bool> {
     if let Some((dir, error)) = out.directory_error {
         return Err(anyhow::Error::new(error).context(dir.display().to_string()));
     }
@@ -955,10 +966,14 @@ fn finish(kind: Transfer, _sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<T
     // counted and the verification and (for a move) the removal of the verified sources still happen, then the user is told how many
     // items are left (`PartlyDone`), instead of being told nothing changed while the copies sit at the destination.
     let mut left = 0usize;
+    let mut unconfirmed = Vec::new();
     if !out.whole.is_empty() {
-        let r = crate::fileops::transfer_tracked(kind, &out.whole, dest_dir, tracker.clone());
+        let r = shell(kind, &out.whole, dest_dir, tracker.clone());
         if matches!(r, Ok(false)) { return Ok(false); }
         ok &= absorb_no_shell(r, out.whole.len(), &mut left)?;
+        if kind == Transfer::Move && left == 0 {
+            unconfirmed.extend(unconfirmed_moves(&out.whole, tracker));
+        }
     }
     // failed single files: one shell call per destination folder
     let mut by_dir: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
@@ -973,10 +988,14 @@ fn finish(kind: Transfer, _sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<T
         if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
         // progress is isolated per folder, but the finished pairs still belong to the parent's undo record
         let t = Arc::new(Tracker::new(Box::new(|_, _, _| {}), tracker.cancel.clone()));
-        let r = crate::fileops::transfer_tracked(kind, &fs, &d, t.clone());
+        let r = shell(kind, &fs, &d, t.clone());
         tracker.results.lock().unwrap().extend(t.take_finished_results());
         if matches!(r, Ok(false)) { return Ok(false); }
-        ok &= absorb_no_shell(r, fs.len(), &mut left)?;
+        let completed = absorb_no_shell(r, fs.len(), &mut left)?;
+        ok &= completed;
+        if kind == Transfer::Move && completed {
+            unconfirmed.extend(unconfirmed_moves(&fs, tracker));
+        }
     }
     // A shell abort is a stop even when it did not originate in our UI.
     if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
@@ -996,13 +1015,21 @@ fn finish(kind: Transfer, _sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<T
         // folders emptied by the move: merged ones, and whole ones copied across volumes
         let mut dirs = out.src_dirs;
         if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
-        dirs.sort_by_key(|d| d.components().count());
+        dirs.sort_by(|a, b| a.components().count().cmp(&b.components().count()).then_with(|| a.cmp(b)));
         dirs.dedup();
         let (files_stayed, dirs_stayed) = crate::fastdelete::remove_verified(&files, &dirs, tracker);
         if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
-        // a source folder kept only because it still holds an item the user chose to skip is not a failure
-        let unexplained_dirs = dirs_stayed.iter().filter(|d| !out.skipped.iter().any(|s| s.starts_with(d))).count();
-        let stayed = files_stayed + unexplained_dirs;
+        // A locked file can keep a whole chain of parents non-empty. Count the cause once.
+        unconfirmed.extend(files_stayed);
+        let mut stayed = unconfirmed.len();
+        if !dirs_stayed.is_empty() {
+            let mut parents = HashSet::new();
+            for path in unconfirmed.iter().chain(&out.skipped).chain(&dirs_stayed) {
+                if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
+                parents.extend(path.ancestors().skip(1));
+            }
+            stayed += dirs_stayed.iter().filter(|d| !parents.contains(d.as_path())).count();
+        }
         if stayed > 0 {
             log::info!("fastcopy: {stayed} move source(s) stay (failed or changed meanwhile)");
             // a verification failure or items left for a missing shell are reported below with their own message
@@ -1022,6 +1049,14 @@ fn finish(kind: Transfer, _sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<T
         return Err(crate::engine_guard::PartlyDone { op, left: Some(left) }.into());
     }
     Ok(ok)
+}
+
+/// Windows can finish without aborting even when individual items did not move.
+/// Only NotFound confirms removal; an inaccessible source is not proof of success.
+fn unconfirmed_moves<'a>(sources: &'a [PathBuf], tracker: &'a Tracker) -> impl Iterator<Item = PathBuf> + 'a {
+    sources.iter().take_while(|_| !tracker.cancel.load(Ordering::Relaxed)).filter(|p| {
+        !std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    }).cloned()
 }
 
 /// The answer of a leftover hand-over to the shell's engine, with "no shell is running" turned into a count of items left (`false`: not
@@ -1373,17 +1408,16 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
 
 /// Error text for copies that didn't verify (translated by the app).
 pub const NOT_VERIFIED: &str = "Doğrulanamayan dosyalar";
-/// A move copied its files to the destination but some sources stayed (locked, changed
-/// meanwhile, or a folder that is no longer empty). The copies remain at the destination.
+/// Some sources stayed or Windows did not confirm their removal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MoveIncomplete {
-    /// How many source files or folders stayed behind.
+    /// Unconfirmed sources, excluding parents retained by those items.
     pub left: usize,
 }
 
 impl std::fmt::Display for MoveIncomplete {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Some sources could not be moved; {} stayed at the source (copies remain at the destination)", self.left)
+        write!(f, "Could not confirm the move of {} item(s); check the source and destination", self.left)
     }
 }
 
@@ -2203,11 +2237,28 @@ mod tests {
         assert!(!finish(Transfer::Move, &[], &root, &t, out).unwrap());
         assert!(t.cancel.load(Ordering::Relaxed));
         let (f, d) = crate::fastdelete::remove_verified(&pairs, &[], &t);
-        assert!(f > 0 || !d.is_empty());
+        assert!(f.is_empty() && d.is_empty() && src.exists());
         std::fs::remove_file(dst).unwrap();
         let (f, d) = crate::fastdelete::remove_verified(&pairs, &[], &tracker());
-        assert!(f > 0 || !d.is_empty());
+        assert_eq!(f, [src.clone()]);
+        assert!(d.is_empty());
         assert_eq!(std::fs::read(src).unwrap(), b"before");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sf027_cancel_inside_directory_scan() {
+        let root = base("sf027-scan");
+        let (src, dst) = (root.join("src"), root.join("dst"));
+        std::fs::create_dir(&src).unwrap();
+        for i in 0..32 { std::fs::write(src.join(i.to_string()), b"scan").unwrap(); }
+        let t = tracker();
+        let mut plan = Plan { cancel: t.cancel.clone(), stop_after_jobs: Some(3), ..Default::default() };
+        assert!(plan.new_tree(&src, &dst).is_ok());
+        assert_eq!(plan.jobs.len(), 3);
+        assert!(run_jobs(plan, &t, 2, None, vec![]).cancelled);
+        assert!(!dst.exists());
+        assert_eq!(std::fs::read_dir(src).unwrap().count(), 32);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2216,7 +2267,13 @@ mod tests {
         let root = base("sf027-workers");
         let (src, dst) = (root.join("src"), root.join("dst"));
         std::fs::create_dir_all(&src).unwrap();
-        std::fs::create_dir_all(&dst).unwrap();
+        let other = std::env::var_os("SF027_TEST_VOLUME");
+        let dst = if let Some(volume) = &other {
+            let path = PathBuf::from(volume).join(format!("sf027-synthetic-{}", std::process::id()));
+            assert!(!same_volume(&src, &path));
+            path
+        } else { dst };
+        std::fs::create_dir(&dst).unwrap();
         let mut files = vec![];
         for i in 0..64 {
             let f = src.join(i.to_string());
@@ -2227,30 +2284,44 @@ mod tests {
         let paused = Arc::new(AtomicBool::new(false));
         let pause = paused.clone();
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut t = Tracker::new(Box::new(move |_, _, _| {
+        // The first CopyFile2 callback can precede even the first completed file.
+        let cross = other.is_some();
+        let mut t = Tracker::new(Box::new(move |_, done, _| {
+            if cross && done < 500 { return; }
             pause.store(true, Ordering::Relaxed);
             let _ = tx.send(());
         }), cancel.clone());
+        if cross { t.limit.store(128 * 1024, Ordering::Relaxed); }
         t.paused = paused;
         let t = Arc::new(t);
-        let (out, jr) = std::thread::scope(|scope| {
-            let job = scope.spawn(|| execute(Transfer::Move, &files, &dst, &t, 4, false));
+        std::thread::scope(|scope| {
+            let job = scope.spawn(|| {
+                if other.is_some() {
+                    return transfer(Transfer::Move, &files, &dst, t.clone());
+                }
+                let (out, jr) = execute(Transfer::Move, &files, &dst, &t, 4, false);
+                assert!(out.cancelled);
+                let result = finish(Transfer::Move, &files, &dst, &t, out);
+                if let Some(j) = jr { j.close(); }
+                result
+            });
             let active = rx.recv_timeout(Duration::from_secs(10));
             // Cancel from outside the worker, including while its peers are paused.
             cancel.store(true, Ordering::Relaxed);
-            cancel.store(true, Ordering::Relaxed);
             active.unwrap();
-            job.join().unwrap()
+            assert!(!job.join().unwrap().unwrap());
         });
-        assert!(out.cancelled);
-        assert!(!finish(Transfer::Move, &files, &dst, &t, out).unwrap());
-        if let Some(j) = jr { j.close(); }
         assert!(files.iter().all(|p| std::fs::read(p).unwrap() == [1; 4096]));
         let entries = std::fs::read_dir(&dst).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
         assert!(entries.len() < files.len());
+        if other.is_some() {
+            eprintln!("{} -> {}: {} complete of {}", src.display(), dst.display(), entries.len(), files.len());
+            assert!(!entries.is_empty());
+        }
         for entry in entries {
             assert_eq!(std::fs::read(entry.path()).unwrap(), [1; 4096]);
         }
+        if other.is_some() { std::fs::remove_dir_all(dst).unwrap(); }
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2331,6 +2402,54 @@ mod tests {
         assert!(dst.join("done.txt").exists());
         assert!(src.join("locked.txt").exists() && src.join("tree").exists(), "what was not moved stays where it was");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sf027_changed_source_after_verification_is_kept() {
+        let root = base("sf027-changed");
+        let (src, dst) = (root.join("src"), root.join("dst"));
+        std::fs::write(&src, b"before").unwrap();
+        std::fs::copy(&src, &dst).unwrap();
+        let pairs = [(src.clone(), dst)];
+        let t = tracker();
+        assert!(check(&pairs, Verify::Full, &t).is_empty());
+        std::fs::write(&src, b"new contents").unwrap();
+        assert_eq!(crate::fastdelete::remove_verified(&pairs, &[], &t).0, [src.clone()]);
+        assert_eq!(std::fs::read(src).unwrap(), b"new contents");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sf027_locked_file_does_not_count_its_parents() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = base("sf027-locked");
+        let src = root.join("A");
+        let sub = src.join("B");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file = sub.join("held");
+        let copy = root.join("copy");
+        std::fs::write(&file, b"held").unwrap();
+        std::fs::copy(&file, &copy).unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
+        let out = Outcome { copied: vec![(file.clone(), copy)], src_dirs: vec![src, sub], ..Default::default() };
+        let e = finish(Transfer::Move, &[], &root, &Arc::new(tracker()), out).unwrap_err();
+        assert_eq!(e.downcast_ref::<MoveIncomplete>().unwrap().left, 1);
+        assert_eq!(std::fs::read(file).unwrap(), b"held");
+        drop(lock);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sf027_shell_success_does_not_prove_a_move() {
+        let root = base("sf027-whole");
+        let dir = root.join("whole");
+        std::fs::create_dir(&dir).unwrap();
+        let file = root.join("failed");
+        std::fs::write(&file, b"held").unwrap();
+        let out = Outcome { whole: vec![dir, root.join("gone")], failed: vec![(file, root.clone())], ..Default::default() };
+        let e = finish_with_shell(Transfer::Move, &root, &Arc::new(tracker()), out, |_, _, _, _| Ok(true)).unwrap_err();
+        assert_eq!(e.downcast_ref::<MoveIncomplete>().unwrap().left, 2);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

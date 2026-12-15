@@ -270,9 +270,10 @@ impl Ops {
         std::mem::take(&mut self.open)
     }
 
-    fn stop_ids(&self, exiting: bool) -> Vec<u64> {
+    fn stop_ids(&self, action: FileOpExit) -> Vec<u64> {
         self.ops.iter().filter(|o| o.file_engine && o.phase == OpPhase::Running
-            && (exiting || o.question.as_ref().is_some_and(Question::pending))).map(|o| o.id).collect()
+            && (action == FileOpExit::Explicit || o.question.as_ref().is_some_and(Question::pending)
+                || (action == FileOpExit::Drain && o.paused.load(Ordering::Relaxed)))).map(|o| o.id).collect()
     }
 
     /// Takes away the finished operations that ended longer ago than Settings › Advanced › "Clear finished operations" allows
@@ -648,13 +649,15 @@ pub fn start_with(
     start_with_id(cx, title, work, on_done);
 }
 
-// Closing the last workspace leaves transfers running but cannot leave a question
-// waiting on a vanished window. Explicit Exit also stops paused and active workers.
-pub(crate) fn settle_file_ops(cx: &mut App, exiting: bool) {
+// A paused worker cannot drain once the last window and the tray are both gone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileOpExit { Background, Drain, Explicit }
+
+pub(crate) fn settle_file_ops(cx: &mut App, action: FileOpExit) {
     let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return };
     entity.update(cx, |ops, cx| {
         ops.close(cx);
-        for id in ops.stop_ids(exiting) { ops.cancel_op(id, cx); }
+        for id in ops.stop_ids(action) { ops.cancel_op(id, cx); }
     });
 }
 
@@ -2777,6 +2780,7 @@ mod tests {
 
     #[test]
     fn sf027_close_background_cancel_and_exit_are_distinct() {
+        use super::FileOpExit;
         let mut o = Ops::blank();
         o.ops = vec![op(1, "move", OpPhase::Running, 0, 5_548_215), op(2, "other", OpPhase::Running, 0, 1)];
         o.ops[0].file_engine = true;
@@ -2793,10 +2797,14 @@ mod tests {
         assert!(o.close_panel());
         assert!(!o.close_panel());
         o.collapsed_toggled(1);
-        assert!(o.stop_ids(false).is_empty() && o.ops[0].collapsed);
-        assert_eq!(o.stop_ids(true), vec![1]);
+        assert!(o.stop_ids(FileOpExit::Background).is_empty() && o.ops[0].collapsed);
+        assert!(o.stop_ids(FileOpExit::Drain).is_empty());
+        assert_eq!(o.stop_ids(FileOpExit::Explicit), vec![1]);
         assert!(!o.ops[0].cancel.load(Ordering::Relaxed));
         o.pause_toggled(1);
+        assert!(o.stop_ids(FileOpExit::Background).is_empty());
+        assert_eq!(o.stop_ids(FileOpExit::Drain), vec![1]);
+        assert_eq!(o.stop_ids(FileOpExit::Explicit), vec![1]);
         let start = Instant::now();
         o.cancelled(1);
         o.cancelled(1);
@@ -2814,7 +2822,7 @@ mod tests {
         assert!(!o.ops[1].cancel.load(Ordering::Relaxed));
         o.ops[0].phase = OpPhase::Cancelled;
         assert!(!o.ops[0].view().stopping);
-        assert!(o.stop_ids(true).is_empty());
+        assert!(o.stop_ids(FileOpExit::Explicit).is_empty());
     }
 
     #[test]

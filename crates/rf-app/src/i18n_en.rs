@@ -780,7 +780,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Ağa veya USB belleğe kopyalarken bağlantıyı tıkamamak için.", "So copies to a network share or a USB stick don't choke the connection."),
     ("Sınırsız", "Unlimited"),
     ("Doğrulanamayan dosyalar", "Files that failed verification"),
-    ("{n} kaynağın kopyası hedefte duruyor ama kaynağı kaldırılamadı (kilitli, değişmiş ya da klasör boş değil).", "{n} source(s) could not be removed (locked, changed or the folder is not empty); their copies remain at the destination."),
+    ("{n} öğenin taşındığı doğrulanamadı. Kaynağı ve hedefi kontrol edin.", "Could not confirm the move of {n} item(s). Check the source and destination."),
     ("Doğrulanıyor…", "Verifying…"),
     ("Bu kopya kurulum programıyla kurulmadı: güncellemeleri GitHub'dan indirin.", "This copy wasn't installed with the setup: get updates from GitHub."),
     ("Güncellemeler GitHub'dan gelir.", "Updates come from GitHub."),

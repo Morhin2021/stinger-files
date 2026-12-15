@@ -720,3 +720,33 @@ command-palette Undo restored the source folder and removed the destination
 copy. Not verified in
 GUI: tray/background mode, system Windows dialog, cross-drive real move,
 shell-delegated file undo path (unit test only), manual acceptance.
+
+### SF-027-A final audit after 51e50635 — 2026-12-15
+
+Release x64, same offline locked build command as above. SHA-256 of both
+`target/release/stingerfiles.exe` and the isolated `audit-4584644b` copy:
+`4584644b34d118a1afc8635a5088632bde91f6cd2eceba8b9d9d15abec2a2c49`.
+Targeted tests: rf-win fastcopy/fastdelete/fileops/engine_guard 44/1/6/11
+passed, 3 ignored; rf-app shellless/status_center/last_window/transfer_view/i18n
+4/26/2/5/4 passed, 2 ignored. No failures. Scan cancelled after 3/32 jobs
+planned, no destination created. H3 uses a simulated non-aborted shell reply.
+
+Extra `SF027_TEST_VOLUME=D:\` run of `sf027_worker_stop` (distinct NTFS
+volumes): first attempt stopped too early, failing the nonempty-target
+assertion (0 complete). Triggering pause at >=50% progress, then cancelling,
+twice left 24/64 complete files on D:, all 64 originals on C: unchanged;
+all contents checked. Only newly created synthetic directories used.
+
+GUI via existing smoke harness, 128 × 256 KiB, background disabled. Before
+the fix, closing while paused left a windowless process beyond 15 s; only
+that test process was terminated with consent. Final Release:
+
+| Action | Complete copies matching source SHA-256 | Process exit |
+|---|---:|---|
+| Pause → Cancel (card: Cancelled), then close | 32 | code 0 |
+| Close last window while paused | 32 | code 0, 1.05 s |
+| Close last window during active copy | 128 | code 0, 6.59 s |
+
+128 originals present, no extra destination entries or journal jobs in each
+case. Explicit Exit and tray policy tested in logic, not via a live tray.
+No live shell partial-failure dialog, full regression or ARM64 run.
