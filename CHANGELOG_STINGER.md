@@ -311,3 +311,7 @@ on top.
   worker returns. Exit requests a stop for tracked file operations. Check
   cancellation during planning, directory creation, transfers, verification
   and cleanup, and preserve sources when their destination is unavailable.
+  A move whose verified sources could not all be removed now reports the
+  count instead of success; a source folder kept only for a conflict the
+  user chose to skip is not counted (and survives crash resume). Files that
+  fall back to the Windows engine now keep their undo pairs.

@@ -696,3 +696,24 @@ and 32 start/timeout races. Final synthetic stop-to-view model 12.4 µs,
 observer 58.1 µs (one sample, not a rendered frame or safe drain time).
 Release x64 `cargo build --offline --locked --release -p rf-app --bin stingerfiles -j 2`
 passed. No GUI timing, live shell abort, real cross-drive run, full suite or ARM64.
+
+Follow-up fixes (2026-12-15, after review of `2b8f0408`): move reports
+`MoveIncomplete` when sources stay; skipped conflicts are excluded by path and
+journalled as `K`; shell-delegated failed files keep undo pairs. Focused
+offline tests after the fixes: rf-win fastcopy 40 passed / 1 ignored, fastdelete
+1 / 0, fileops 6 / 2 ignored, engine_guard 11 / 0; rf-app lib shellless 4 / 0,
+status_center 26 / 2 ignored, conflict_dialog 14 / 0, last_window 2 / 0,
+transfer_view 5 / 0, i18n 4 / 0; zero failures. Independent review found the
+plan-wide skip flag could hide an unrelated stayed folder; fixed by tracking
+skipped paths and covered by a new test. Release x64 SHA-256
+`8f150a826719db1504721b6c412c2eed68087645dfc861aeeab3741d4b1cfa5e`.
+
+Automated GUI acceptance (isolated `SF027_SMOKE=1` profile, synthetic 128 ×
+256 KiB, `copy_speed_limit=2`, same test build): panel-to-panel copy via command
+palette showed Copying 8.25/32 MB → Completed, 128/128 SHA-256 identical, source
+128 intact; cancel showed Stopping… → Cancelled, 33 complete copies, no temp or
+partial files, source intact; closing the window mid-copy waited 6.22 s, finished
+128/128 identical, journal folder empty, process exited; second window open on
+target updated to show the new `source` folder without refresh. Not verified in
+GUI: tray/background mode, system Windows dialog, cross-drive real move,
+shell-delegated file undo path (unit test only), manual acceptance.

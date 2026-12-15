@@ -154,6 +154,8 @@ struct Plan {
     new_dirs: Vec<(PathBuf, PathBuf)>,
     /// Source folders whose contents are taken file by file (moves remove them when empty).
     src_dirs: Vec<PathBuf>,
+    /// Source items the user chose to leave at the source (`Resolve::Skip`).
+    skipped: Vec<PathBuf>,
     /// Top-level sources for the shell engine.
     whole: Vec<PathBuf>,
     /// Destination paths this plan writes (lowercase), so "keep both" picks a free name.
@@ -348,7 +350,7 @@ impl Plan {
             // "keep newer"/"keep older" resolve to replace or skip here (the interface shows the same outcome)
             let r = c.effective(r);
             match r {
-                Resolve::Skip => {}
+                Resolve::Skip => { self.skipped.push(c.src.clone()); }
                 Resolve::Replace => {
                     job.replace = true;
                     self.undo.push((job.src.clone(), job.dst.clone()));
@@ -722,6 +724,7 @@ pub struct Outcome {
     pub whole: Vec<PathBuf>,
     copied: Vec<(PathBuf, PathBuf)>,
     src_dirs: Vec<PathBuf>,
+    skipped: Vec<PathBuf>,
     cancelled: bool,
 }
 
@@ -869,7 +872,7 @@ fn run_jobs(mut p: Plan, tracker: &Tracker, threads: usize, journal: Option<(&Jr
         // Only prune directories present in the plan, not new arrivals discovered by a second walk.
         p.src_dirs.extend(p.new_dirs.into_iter().map(|(src, _)| src));
     }
-    Outcome { undo, failed, whole: p.whole, copied, src_dirs: p.src_dirs, cancelled, directory_error: None }
+    Outcome { undo, failed, whole: p.whole, copied, src_dirs: p.src_dirs, skipped: p.skipped, cancelled, directory_error: None }
 }
 
 /// Tells the shell once about each folder a transfer changed: the sources' folders, then the destination. Once per folder, not per
@@ -968,9 +971,10 @@ fn finish(kind: Transfer, _sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<T
     }
     for (d, fs) in by_dir {
         if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
-        // the shell reports its own results; those files' undo is covered by their folder
+        // progress is isolated per folder, but the finished pairs still belong to the parent's undo record
         let t = Arc::new(Tracker::new(Box::new(|_, _, _| {}), tracker.cancel.clone()));
-        let r = crate::fileops::transfer_tracked(kind, &fs, &d, t);
+        let r = crate::fileops::transfer_tracked(kind, &fs, &d, t.clone());
+        tracker.results.lock().unwrap().extend(t.take_finished_results());
         if matches!(r, Ok(false)) { return Ok(false); }
         ok &= absorb_no_shell(r, fs.len(), &mut left)?;
     }
@@ -994,9 +998,19 @@ fn finish(kind: Transfer, _sources: &[PathBuf], dest_dir: &Path, tracker: &Arc<T
         if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
         dirs.sort_by_key(|d| d.components().count());
         dirs.dedup();
-        if !crate::fastdelete::remove_verified(&files, &dirs, tracker) {
-            if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
-            log::info!("fastcopy: some sources stay (skipped, failed or changed meanwhile)");
+        let (files_stayed, dirs_stayed) = crate::fastdelete::remove_verified(&files, &dirs, tracker);
+        if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
+        // a source folder kept only because it still holds an item the user chose to skip is not a failure
+        let unexplained_dirs = dirs_stayed.iter().filter(|d| !out.skipped.iter().any(|s| s.starts_with(d))).count();
+        let stayed = files_stayed + unexplained_dirs;
+        if stayed > 0 {
+            log::info!("fastcopy: {stayed} move source(s) stay (failed or changed meanwhile)");
+            // a verification failure or items left for a missing shell are reported below with their own message
+            if bad.is_empty() && left == 0 {
+                return Err(MoveIncomplete { left: stayed }.into());
+            }
+        } else if !dirs_stayed.is_empty() {
+            log::info!("fastcopy: {} source folder(s) stay for the user's skipped item(s)", dirs_stayed.len());
         }
     }
     if !bad.is_empty() {
@@ -1104,6 +1118,10 @@ fn journal_start(kind: Transfer, rename: bool, verify: Verify, sources: &[PathBu
         for x in &p.whole {
             checkpoint()?;
             w.record(&["W", &ps(x)])?;
+        }
+        for x in &p.skipped {
+            checkpoint()?;
+            w.record(&["K", &ps(x)])?;
         }
         for j in &p.jobs {
             checkpoint()?;
@@ -1285,6 +1303,7 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
             ("N", 3) => p.new_dirs.push((PathBuf::from(&r[1]), PathBuf::from(&r[2]))),
             ("S", 2) => p.src_dirs.push(PathBuf::from(&r[1])),
             ("W", 2) => p.whole.push(PathBuf::from(&r[1])),
+            ("K", 2) => p.skipped.push(PathBuf::from(&r[1])),
             ("J", 6) => jobs.push(Job {
                 op: if r[1] == "r" { Op::Rename } else { Op::Copy },
                 replace: r[2] == "1",
@@ -1354,6 +1373,21 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
 
 /// Error text for copies that didn't verify (translated by the app).
 pub const NOT_VERIFIED: &str = "Doğrulanamayan dosyalar";
+/// A move copied its files to the destination but some sources stayed (locked, changed
+/// meanwhile, or a folder that is no longer empty). The copies remain at the destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoveIncomplete {
+    /// How many source files or folders stayed behind.
+    pub left: usize,
+}
+
+impl std::fmt::Display for MoveIncomplete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Some sources could not be moved; {} stayed at the source (copies remain at the destination)", self.left)
+    }
+}
+
+impl std::error::Error for MoveIncomplete {}
 /// Error text for a job asked to resume while the same job runs (translated by the app).
 pub const ALREADY_RUNNING: &str = "Bu işlem zaten çalışıyor";
 /// Shown while copies are read back.
@@ -2168,9 +2202,11 @@ mod tests {
         let out = Outcome { copied: pairs.clone(), ..Default::default() };
         assert!(!finish(Transfer::Move, &[], &root, &t, out).unwrap());
         assert!(t.cancel.load(Ordering::Relaxed));
-        assert!(!crate::fastdelete::remove_verified(&pairs, &[], &t));
+        let (f, d) = crate::fastdelete::remove_verified(&pairs, &[], &t);
+        assert!(f > 0 || !d.is_empty());
         std::fs::remove_file(dst).unwrap();
-        assert!(!crate::fastdelete::remove_verified(&pairs, &[], &tracker()));
+        let (f, d) = crate::fastdelete::remove_verified(&pairs, &[], &tracker());
+        assert!(f > 0 || !d.is_empty());
         assert_eq!(std::fs::read(src).unwrap(), b"before");
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -2259,6 +2295,7 @@ mod tests {
             whole: vec![src.join("tree")],
             copied: vec![pair],
             src_dirs: Vec::new(),
+            skipped: Vec::new(),
             cancelled: false,
             directory_error: None,
         };
@@ -2293,6 +2330,71 @@ mod tests {
         assert!(!src.join("done.txt").exists(), "the move is not left half done: the checked copy's source is gone");
         assert!(dst.join("done.txt").exists());
         assert!(src.join("locked.txt").exists() && src.join("tree").exists(), "what was not moved stays where it was");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sf027_move_whose_source_folder_stays_is_reported_as_incomplete() {
+        let base = base("sf027-move-incomplete");
+        let (src, dst) = (base.join("kaynak"), base.join("hedef"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("moved.txt"), b"moved by our engine").unwrap();
+        std::fs::copy(src.join("moved.txt"), dst.join("moved.txt")).unwrap();
+        // something new appeared in the source folder while the move ran: the folder must stay
+        std::fs::write(src.join("new.txt"), b"arrived meanwhile").unwrap();
+        let pair = (src.join("moved.txt"), dst.join("moved.txt"));
+        let out = Outcome { undo: vec![pair.clone()], copied: vec![pair.clone()], src_dirs: vec![src.clone()], ..Default::default() };
+        let t = Arc::new(tracker());
+        let r = finish(Transfer::Move, &[src.clone()], &dst, &t, out);
+        let e = r.expect_err("a source folder stayed, so the move is not done");
+        assert_eq!(e.downcast_ref::<MoveIncomplete>().map(|m| m.left), Some(1), "{e}");
+        assert!(dst.join("moved.txt").exists() && !src.join("moved.txt").exists(), "the verified copy's source was removed");
+        assert!(src.join("new.txt").exists(), "what appeared in the folder meanwhile stays");
+        assert!(t.results.lock().unwrap().contains(&pair), "the completed copy stays undoable");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sf027_a_skip_elsewhere_does_not_hide_an_unexpected_source_folder() {
+        let base = base("sf027-skip-unrelated");
+        let (src, other, dst) = (base.join("kaynak"), base.join("baska"), base.join("hedef"));
+        for d in [&src, &other, &dst] { std::fs::create_dir_all(d).unwrap(); }
+        std::fs::write(src.join("moved.txt"), b"moved").unwrap();
+        std::fs::copy(src.join("moved.txt"), dst.join("moved.txt")).unwrap();
+        std::fs::write(src.join("new.txt"), b"arrived meanwhile").unwrap();
+        std::fs::write(other.join("kept.txt"), b"the user skipped this one").unwrap();
+        let pair = (src.join("moved.txt"), dst.join("moved.txt"));
+        let out = Outcome {
+            undo: vec![pair.clone()],
+            copied: vec![pair],
+            src_dirs: vec![src.clone()],
+            skipped: vec![other.join("kept.txt")],
+            ..Default::default()
+        };
+        let t = Arc::new(tracker());
+        let e = finish(Transfer::Move, &[src.clone()], &dst, &t, out).expect_err("an unrelated source folder stayed");
+        assert_eq!(e.downcast_ref::<MoveIncomplete>().map(|m| m.left), Some(1), "{e}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sf027_shell_delegated_failed_file_keeps_its_undo_pair() {
+        if crate::engine_guard::not_run_without_shell("fastcopy::tests::sf027_shell_delegated_failed_file_keeps_its_undo_pair") {
+            return;
+        }
+        let base = base("sf027-shell-undo");
+        let (src, dst) = (base.join("kaynak"), base.join("hedef"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("f.txt"), b"shell copies this one").unwrap();
+        let out = Outcome { failed: vec![(src.join("f.txt"), dst.clone())], ..Default::default() };
+        let t = Arc::new(tracker());
+        let r = finish(Transfer::Copy, &[src.join("f.txt")], &dst, &t, out);
+        assert!(r.unwrap());
+        assert!(dst.join("f.txt").exists());
+        let pairs = t.take_finished_results();
+        assert!(pairs.iter().any(|(s, d)| s.file_name().is_some_and(|n| n == "f.txt") && d.file_name().is_some_and(|n| n == "f.txt") && d.exists()), "{pairs:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -2368,6 +2470,34 @@ mod tests {
         assert!(resume(&journal, Arc::new(tracker())).unwrap());
         assert_eq!(std::fs::read(dst.join("kaynak/sub/f.txt")).unwrap(), b"data");
         assert!(!src.exists(), "resumed cross-volume move must remove empty source folders");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sf027_resumed_move_keeps_a_skipped_conflict_out_of_the_failure() {
+        let base = base("sf027-resume-skip");
+        let (src, dst) = (base.join("kaynak"), base.join("hedef"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(dst.join("kaynak")).unwrap();
+        std::fs::write(src.join("a.txt"), b"moved").unwrap();
+        std::fs::write(src.join("b.txt"), b"skip me").unwrap();
+        std::fs::write(dst.join("kaynak/b.txt"), b"kept").unwrap();
+
+        set_journal_dir(std::env::temp_dir().join("rf-journals-test"));
+        let mut p = plan(std::slice::from_ref(&src), &dst, false);
+        let len = p.conflicts.len();
+        assert_eq!(len, 1);
+        p.resolve(&[Resolve::Skip]);
+        assert_eq!(p.skipped.len(), 1);
+        assert!(p.skipped[0].ends_with("b.txt"));
+        let jr = journal_start(Transfer::Move, false, Verify::Quick, std::slice::from_ref(&src), &dst, &p).expect("journal");
+        let journal = jr.path.clone();
+        drop(jr);
+
+        assert!(resume(&journal, Arc::new(tracker())).unwrap(), "the user's skip is not a failed move");
+        assert_eq!(std::fs::read(dst.join("kaynak/a.txt")).unwrap(), b"moved");
+        assert_eq!(std::fs::read(dst.join("kaynak/b.txt")).unwrap(), b"kept");
+        assert_eq!(std::fs::read(src.join("b.txt")).unwrap(), b"skip me");
         let _ = std::fs::remove_dir_all(&base);
     }
 

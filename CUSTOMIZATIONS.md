@@ -991,5 +991,11 @@ close, collapse, stop requested and completion. `background.rs`, `last_window.rs
 `rf-win/src/{fastcopy,fastdelete}.rs` check cancellation between work units,
 reject failed directory creation before cleanup and recheck metadata before
 unlinking. `fileops.rs` and `engine_guard.rs` guard delegation, callbacks and
-retries after abort/timeout. No forced thread termination or journal format change.
-Tests: `sf027_` plus related suites and manual timing in BENCHMARKS.md.
+retries after abort/timeout. A finished move reports `MoveIncomplete` when
+verified sources stay (locked, changed or folder not empty); source folders
+kept only for a `Resolve::Skip` conflict are not failures, and skipped paths
+are persisted as optional journal record `K` for resume. Shell-delegated
+failed files drain their tracker results into the parent undo record.
+`shellless.rs` and `i18n_en.rs` give the new failure a sentence. No forced
+thread termination; old journals without `K` still load.
+Tests: `sf027_` plus related suites, GUI acceptance in BENCHMARKS.md.

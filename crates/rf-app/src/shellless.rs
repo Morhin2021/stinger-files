@@ -78,6 +78,10 @@ pub fn op_failure_text(err: &anyhow::Error) -> String {
             _ => crate::t!("Bazı öğeler silinemedi (kilitli, salt okunur ya da izin yok); geri kalanı silindi. Ayrıntıyı gösterecek Windows kabuğu (Explorer) çalışmıyor.").to_string(),
         };
     }
+    if let Some(m) = err.downcast_ref::<rf_win::fastcopy::MoveIncomplete>() {
+        let n = m.left.to_string();
+        return crate::t!("{n} kaynağın kopyası hedefte duruyor ama kaynağı kaldırılamadı (kilitli, değişmiş ya da klasör boş değil).").replace("{n}", &n);
+    }
     if let Some(s) = err.downcast_ref::<EngineStalled>() {
         return crate::t!("Windows'un dosya motoru {n} saniyede başlamadı; Explorer kapanmış ya da takılmış olabilir. İşlem yine de bitebilir: Windows'un kendi penceresine bakın.").replace("{n}", &s.waited.as_secs().to_string());
     }
@@ -125,6 +129,10 @@ mod tests {
         assert!(!text.contains("Hiçbir şey değiştirilmedi"), "{text}");
         let d: anyhow::Error = PartlyDone { op: Op::PermanentDelete, left: None }.into();
         assert!(op_failure_text(&d).contains("geri kalanı silindi"));
+        // a move that could not remove some sources says their copies stay and gives the count
+        let m: anyhow::Error = rf_win::fastcopy::MoveIncomplete { left: 4 }.into();
+        let text = op_failure_text(&m);
+        assert!(text.contains('4') && !text.contains("{n}"), "{text}");
         // anything else is its own text
         assert_eq!(op_failure_text(&anyhow::anyhow!("disk full")), "disk full");
     }

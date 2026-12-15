@@ -97,12 +97,14 @@ pub fn delete_without_shell(paths: &[PathBuf], tracker: Arc<Tracker>, threads: u
 /// Removes the source of a finished move: exactly the `files` that were verified at the
 /// destination, then `dirs` (parents before children in the list) deepest first, and only when
 /// empty. Something added to the source meanwhile is never touched; its folder then stays.
-/// No shell fallback. `true` when everything listed is gone.
-pub(crate) fn remove_verified(files: &[(PathBuf, PathBuf)], dirs: &[PathBuf], tracker: &Tracker) -> bool {
+/// No shell fallback. Returns how many listed files stayed and which listed folders stayed
+/// (0, empty when everything listed is gone); a stop request returns early and the caller
+/// checks the cancel flag.
+pub(crate) fn remove_verified(files: &[(PathBuf, PathBuf)], dirs: &[PathBuf], tracker: &Tracker) -> (usize, Vec<PathBuf>) {
     let stopping = || tracker.cancel.load(Ordering::Relaxed);
-    if stopping() { return false; }
+    if stopping() { return (files.len(), dirs.to_vec()); }
     let next = AtomicUsize::new(0);
-    let failed = AtomicUsize::new(0);
+    let failed_files = AtomicUsize::new(0);
     let first = dirs.first().or_else(|| files.first().map(|p| &p.0));
     let threads = threads_for(first.map(std::slice::from_ref).unwrap_or_default()).min(files.len().max(1));
     std::thread::scope(|s| {
@@ -112,26 +114,27 @@ pub(crate) fn remove_verified(files: &[(PathBuf, PathBuf)], dirs: &[PathBuf], tr
                     if stopping() { break; }
                     // The initial verification may have been millions of items ago.
                     if !crate::fastcopy::same_meta(f, dst) {
-                        failed.fetch_add(1, Ordering::Relaxed);
+                        failed_files.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     if stopping() { break; }
                     if let Err(e) = remove_file(f) {
                         log::info!("move: source {} kept ({e})", f.display());
-                        failed.fetch_add(1, Ordering::Relaxed);
+                        failed_files.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             });
         }
     });
+    let mut stayed_dirs = Vec::new();
     for d in dirs.iter().rev() {
-        if stopping() { return false; }
+        if stopping() { return (files.len(), dirs.to_vec()); }
         // remove_dir refuses a folder that isn't empty: whatever appeared there stays
         if remove_link_or_dir(d).is_err() {
-            failed.fetch_add(1, Ordering::Relaxed);
+            stayed_dirs.push(d.clone());
         }
     }
-    !stopping() && failed.load(Ordering::Relaxed) == 0
+    (failed_files.load(Ordering::Relaxed), stayed_dirs)
 }
 
 fn delete_inner(paths: &[PathBuf], tracker: Arc<Tracker>, threads: usize, shell_fallback: bool) -> anyhow::Result<bool> {
