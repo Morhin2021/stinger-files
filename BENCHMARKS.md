@@ -983,3 +983,60 @@ foreign destination skipped with partial-Undo warning and left untouched; replac
 Undo removing the new file and reporting `ReplacedOriginal`; legacy `.jrn3`/`.jrn2` warning and
 no automatic Undo; Cancel during Resume stopping cleanly; regular NTFS Replace+Undo). No defects
 found. Evidence and scripts: `%TEMP%\opencode\SF027-C.1-acceptance2\`.
+
+### SF-027-D+E — scale, memory and UI responsiveness, 2026-12-16
+
+Base: `c7345a2e` (SF-027-C.1). Command (Release, offline, locked, `-j 2`, run alone):
+
+```
+cargo test --offline --locked --release -p rf-win --lib sf027de_scale_bench -j 2 -- --ignored --nocapture
+```
+
+The benchmark is synthetic (in-memory plans/jobs; it creates only the two temp root folders and one
+journal file, never thousands of files). `SF027DE_SIZES=10000,100000,1000000` overrides sizes.
+Baseline run: 146.9 s total (including 109 s compile), log `%TEMP%\opencode\sf027de-baseline.log`.
+After the change: 155.1 s total (including 2 m 34 s compile; test itself 0.75 s), log
+`%TEMP%\opencode\sf027de-after.log`.
+
+| Metric | Before n=10,000 | After n=10,000 | Before n=100,000 | After n=100,000 |
+|---|---:|---:|---:|---:|
+| `order_until` | 5.5 ms | 6.0 ms | 48.4 ms | 48.1 ms |
+| `collect_undo` | 225.0 ms | 13.5 ms | 35,849.7 ms | 126.4 ms |
+| `collect_undo` extra memory | +0.8 MB | +0.9 MB | +15.4 MB | +11.3 MB |
+| `Run::add` from 4 threads | 1.1 ms | 0.3 ms | 13.8 ms | 2.5 ms |
+| Journal bytes | 650,223 B | 650,223 B | 6,500,223 B | 6,500,223 B |
+| Journal write | 10.3 ms | 9.7 ms | 113.6 ms | 80.9 ms |
+| `interrupted()` scan | 0.9 ms | 1.0 ms | 7.5 ms | 6.9 ms |
+| `resume()` load+prepare | 65.1 ms | 71.1 ms | 210.2 ms | 159.8 ms |
+| `resume()` extra memory | +8.8 MB | +8.0 MB | +73.1 MB | +73.6 MB |
+
+`collect_undo` at 100,000 jobs (1,000 folder roots) dropped from 35.8 s to 126 ms (~284×) with the
+same output order and proof rules; the 10,000-job case dropped from 225 ms to 13.5 ms. The
+`resume()` difference at 10,000 jobs is within run-to-run noise; at 100,000 jobs the preparation
+maps are dropped earlier (memory at that point unchanged, as preparation is the peak). Journal size
+and format are identical.
+
+Targeted tests after the change (debug, offline, locked): `fastcopy::tests` 112 passed / 0 failed /
+3 ignored (the ignored one is `sf027de_scale_bench`), `fileid::tests` 10/0/0, `undofs::tests`
+12/0/0, `journal::tests` 2/0/0, `fileops::tests` 6/0/2 ignored, `undo::tests` 7/0/1 ignored,
+`status_center::tests` 26/0/2 ignored; `cargo check --offline --locked -p rf-win --tests -j 2` and
+`-p rf-app --tests -j 2` exit 0; `git diff --check` clean.
+
+Independent tester re-run on the final tree (after the review round 1 guard `if roots_len > 0` in
+`collect_undo`; Release test binary compiled in 3 m 02 s, benchmark body 0.83 s): n=10,000
+order=5.8 ms, collect_undo=11.7 ms (+0.6 MB), run_add=0.5 ms, journal=650,223 B, write=12.3 ms,
+interrupted=0.9 ms, resume=92.2 ms (+8.2 MB), ok=true, left=false; n=100,000 order=62.5 ms,
+collect_undo=120.5 ms (+11.0 MB), run_add=3.6 ms, journal=6,500,223 B, write=89.2 ms,
+interrupted=7.1 ms, resume=185.3 ms (+74.4 MB), ok=true, left=false. All commands exit 0, all
+targeted tests pass, `git diff --check` clean, no Cargo.toml/Cargo.lock changes, journal sizes
+byte-identical to baseline.
+
+Review round 1 (stinger-reviewer): no High/Medium findings; 2 Low — (1) an Undo whose destinations
+are all gone now creates a short status entry (and may show a completion notification after >10 s
+of filtering); kept as an accepted compromise and documented in CUSTOMIZATIONS.md, (2) `collect_undo`
+walked `dir_ids` even when `undo_dirs` was empty; fixed by the `if roots_len > 0` guard. The tester
+independently confirmed the final tree (compilation, targeted tests, Release benchmark, contracts).
+
+Final Release build (offline, locked, `-j 2`): `cargo build --offline --locked --release -p rf-app
+--bin stingerfiles -j 2` exit 0 in 412.5 s; `stingerfiles.exe` 59,674,112 bytes, SHA-256
+`6A7A71B07D658DDDEFA17E6AF5293929C70C429EDFCF557C6EAF7FCAE087E10B`.

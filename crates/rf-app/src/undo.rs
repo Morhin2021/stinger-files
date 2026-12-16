@@ -353,7 +353,6 @@ fn present_items(items: Vec<UndoItem>) -> Vec<UndoItem> {
 }
 
 fn undo_transferred(kind: Transfer, items: Vec<UndoItem>, cx: &mut App) {
-    let items = present_items(items);
     if items.is_empty() {
         return;
     }
@@ -371,6 +370,9 @@ fn undo_transferred(kind: Transfer, items: Vec<UndoItem>, cx: &mut App) {
         cx,
         prefix,
         move |t| {
+            // Checking every destination exists is disk work: do it on the worker instead of
+            // blocking the interface thread for a large undo (SF-027-D+E).
+            let items = present_items(items);
             let cancel = t.cancel.clone();
             let stopped = || cancel.load(std::sync::atomic::Ordering::Relaxed);
             let r = match kind {

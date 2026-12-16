@@ -548,7 +548,11 @@ struct Run<'a> {
     cancel: AtomicI32,
     /// Speed limit clock: (since, bytes counted since then).
     clock: Mutex<(Instant, u64)>,
-    last_report: Mutex<Instant>,
+    /// Report throttle (SF-027-D+E): `report_epoch` starts one second in the past so the first
+    /// chunk reports at once; `last_report_ms` is the elapsed millisecond of the last report.
+    /// An atomic compare-exchange replaces a mutex taken on every CopyFile2 callback.
+    report_epoch: Instant,
+    last_report_ms: AtomicU64,
 }
 
 impl Run<'_> {
@@ -586,10 +590,11 @@ impl Run<'_> {
                 std::thread::sleep(wait.min(Duration::from_millis(500)));
             }
         }
-        let mut last = self.last_report.lock().unwrap();
-        if last.elapsed() >= Duration::from_millis(50) {
-            *last = Instant::now();
-            drop(last);
+        let now = self.report_epoch.elapsed().as_millis() as u64;
+        let last = self.last_report_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(last) >= 50
+            && self.last_report_ms.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
             self.report(name);
         }
     }
@@ -1160,37 +1165,98 @@ fn run_jobs(p: Plan, tracker: &Tracker, threads: usize, journal: Option<(&Jr, Op
 /// the identity of every folder and file it holds, then each finished job with its own item.
 /// Only objects whose identity was recorded are offered to Undo; an unproven tree root leaves
 /// only its proven files (SF-027-C.1).
+/// `done` is sorted by job index. The undo roots are indexed once and every entry walks only its
+/// own ancestors, so many folder roots no longer rescan every folder and job per root
+/// (SF-027-D+E).
 fn collect_undo(
     p: &Plan,
     done: &[(usize, Option<FileId>)],
     prior_undo: Vec<UndoItem>,
     prior_done_ids: &[(PathBuf, PathBuf, FileId)],
 ) -> Vec<UndoItem> {
+    debug_assert!(done.windows(2).all(|w| w[0].0 < w[1].0), "done indices are sorted and unique");
     let mut undo = prior_undo;
-    let done_map: HashMap<usize, Option<FileId>> = done.iter().copied().collect();
-    for (src_root, dst_root) in &p.undo_dirs {
-        match p.dir_ids.get(dst_root).copied() {
+    let roots_len = p.undo_dirs.len();
+    let root_ids: Vec<Option<FileId>> = p.undo_dirs.iter().map(|(_, d)| p.dir_ids.get(d).copied()).collect();
+    let mut trees: Vec<Vec<TreeEntry>> = vec![Vec::new(); roots_len];
+    let mut plains: Vec<Vec<UndoItem>> = vec![Vec::new(); roots_len];
+    let mut root_index: HashMap<&Path, Vec<usize>> = HashMap::with_capacity(roots_len);
+    for (k, (_, dst_root)) in p.undo_dirs.iter().enumerate() {
+        root_index.entry(dst_root.as_path()).or_default().push(k);
+    }
+    if roots_len > 0 {
+        for (dir, id) in &p.dir_ids {
+            let mut cur = dir.parent();
+            while let Some(at) = cur {
+                if let Some(ks) = root_index.get(at) {
+                    for &k in ks {
+                        if root_ids[k].is_some()
+                            && let Ok(rel) = dir.strip_prefix(&p.undo_dirs[k].1)
+                        {
+                            trees[k].push(TreeEntry { rel: rel.to_path_buf(), id: *id, is_dir: true });
+                        }
+                    }
+                }
+                cur = at.parent();
+            }
+        }
+    }
+    let mut tail: Vec<UndoItem> = Vec::new();
+    {
+        let mut add_done = |src: &Path, dst: &Path, id: FileId| {
+            let mut cur = Some(dst);
+            while let Some(at) = cur {
+                if let Some(ks) = root_index.get(at) {
+                    for &k in ks {
+                        match root_ids[k] {
+                            Some(_) => {
+                                if let Ok(rel) = dst.strip_prefix(&p.undo_dirs[k].1) {
+                                    trees[k].push(TreeEntry { rel: rel.to_path_buf(), id, is_dir: false });
+                                }
+                            }
+                            None => {
+                                if dst.starts_with(&p.undo_dirs[k].1) {
+                                    plains[k].push(UndoItem::plain(src.to_path_buf(), dst.to_path_buf(), Some(id), false));
+                                }
+                            }
+                        }
+                    }
+                }
+                cur = at.parent();
+            }
+        };
+        let mut di = 0usize;
+        for (i, j) in p.jobs.iter().enumerate() {
+            while di < done.len() && done[di].0 < i {
+                di += 1;
+            }
+            let entry = match done.get(di) {
+                Some(&(d, proof)) if d == i => Some(proof),
+                _ => None,
+            };
+            let Some(proof) = entry else { continue };
+            if let Some(id) = proof
+                && roots_len > 0
+            {
+                add_done(&j.src, &j.dst, id);
+            }
+            if j.undo {
+                let mut item = UndoItem::plain(j.src.clone(), j.dst.clone(), proof, false);
+                item.replace = j.replace;
+                tail.push(item);
+            }
+        }
+        if roots_len > 0 {
+            for (src, dst, id) in prior_done_ids {
+                add_done(src, dst, *id);
+            }
+        }
+    }
+    for k in 0..roots_len {
+        let (src_root, dst_root) = &p.undo_dirs[k];
+        match root_ids[k] {
             Some(root_id) => {
-                let mut entries = Vec::new();
-                for (dir, id) in &p.dir_ids {
-                    if dir != dst_root
-                        && let Ok(rel) = dir.strip_prefix(dst_root)
-                    {
-                        entries.push(TreeEntry { rel: rel.to_path_buf(), id: *id, is_dir: true });
-                    }
-                }
-                for (i, j) in p.jobs.iter().enumerate() {
-                    if let Ok(rel) = j.dst.strip_prefix(dst_root)
-                        && let Some(Some(id)) = done_map.get(&i)
-                    {
-                        entries.push(TreeEntry { rel: rel.to_path_buf(), id: *id, is_dir: false });
-                    }
-                }
-                for (_, dst, id) in prior_done_ids {
-                    if let Ok(rel) = dst.strip_prefix(dst_root) {
-                        entries.push(TreeEntry { rel: rel.to_path_buf(), id: *id, is_dir: false });
-                    }
-                }
+                let entries = std::mem::take(&mut trees[k]);
                 undo.push(UndoItem {
                     src: src_root.clone(),
                     dst: dst_root.clone(),
@@ -1200,34 +1266,10 @@ fn collect_undo(
                     replace: false,
                 });
             }
-            None => {
-                // The root itself is not proven ours (a weak file system, a lost `T` record, or a
-                // folder that already existed): only files with their own proof are offered.
-                for (i, j) in p.jobs.iter().enumerate() {
-                    if j.dst.starts_with(dst_root)
-                        && let Some(Some(id)) = done_map.get(&i)
-                    {
-                        undo.push(UndoItem::plain(j.src.clone(), j.dst.clone(), Some(*id), false));
-                    }
-                }
-                for (src, dst, id) in prior_done_ids {
-                    if dst.starts_with(dst_root) {
-                        undo.push(UndoItem::plain(src.clone(), dst.clone(), Some(*id), false));
-                    }
-                }
-            }
+            None => undo.append(&mut plains[k]),
         }
     }
-    for (i, j) in p.jobs.iter().enumerate() {
-        if !j.undo {
-            continue;
-        }
-        if let Some(proof) = done_map.get(&i) {
-            let mut item = UndoItem::plain(j.src.clone(), j.dst.clone(), *proof, false);
-            item.replace = j.replace;
-            undo.push(item);
-        }
-    }
+    undo.extend(tail);
     undo
 }
 
@@ -1291,7 +1333,8 @@ fn run_jobs_prior(mut p: Plan, tracker: &Tracker, threads: usize, journal: Optio
         done: AtomicU64::new(0),
         cancel: AtomicI32::new(0),
         clock: Mutex::new((Instant::now(), 0)),
-        last_report: Mutex::new(Instant::now() - Duration::from_secs(1)),
+        report_epoch: Instant::now() - Duration::from_secs(1),
+        last_report_ms: AtomicU64::new(0),
     };
     let next = AtomicUsize::new(0);
     let failed = Mutex::new(Vec::new());
@@ -1299,12 +1342,14 @@ fn run_jobs_prior(mut p: Plan, tracker: &Tracker, threads: usize, journal: Optio
     let unverified_paths = Mutex::new(Vec::new());
     let done = Mutex::new(Vec::new());
     // Jobs already counted as failed or unverified while running, so the post-cancel check does
-    // not count the same stranded job twice (SF-027-C.1).
-    let counted = Mutex::new(Vec::new());
+    // not count the same stranded job twice (SF-027-C.1). A bitset (SF-027-D+E) keeps the
+    // post-cancel scan linear instead of a linear search per job.
+    let counted = Mutex::new(DoneSet::default());
     std::thread::scope(|s| {
         for _ in 0..threads.clamp(1, jobs.len().max(1)) {
             s.spawn(|| {
                 let mut batch: Vec<(usize, Option<FileId>)> = Vec::with_capacity(JOURNAL_BATCH);
+                let mut local_done: Vec<(usize, Option<FileId>)> = Vec::new();
                 loop {
                     run.wait_if_paused();
                     if run.cancelled() {
@@ -1315,7 +1360,7 @@ fn run_jobs_prior(mut p: Plan, tracker: &Tracker, threads: usize, journal: Optio
                     let started = journal.as_ref().map(|(jr, ix)| (*jr, ix.as_ref().map_or(i, |v| v[i] as usize)));
                     match run_job_started(j, &run, started) {
                         Ok(proof) => {
-                            done.lock().unwrap().push((i, proof.id));
+                            local_done.push((i, proof.id));
                             if let Some((jr, ix)) = &journal {
                                 let ji = ix.as_ref().map_or(i, |v| v[i] as usize);
                                 batch.push((ji, proof.id));
@@ -1339,11 +1384,11 @@ fn run_jobs_prior(mut p: Plan, tracker: &Tracker, threads: usize, journal: Optio
                                     set_limit(&tracker, UndoLimit::UnverifiedDestination);
                                     unverified.fetch_add(1, Ordering::Relaxed);
                                     unverified_paths.lock().unwrap().push(j.src.clone());
-                                    counted.lock().unwrap().push(i);
+                                    counted.lock().unwrap().insert(i);
                                 } else {
                                     log::info!("fastcopy: {} → shell ({e})", j.src.display());
                                     failed.lock().unwrap().push(i);
-                                    counted.lock().unwrap().push(i);
+                                    counted.lock().unwrap().insert(i);
                                 }
                             }
                         }
@@ -1355,10 +1400,13 @@ fn run_jobs_prior(mut p: Plan, tracker: &Tracker, threads: usize, journal: Optio
                                 set_limit(&tracker, UndoLimit::UnverifiedDestination);
                                 unverified.fetch_add(1, Ordering::Relaxed);
                                 unverified_paths.lock().unwrap().push(j.src.clone());
-                                counted.lock().unwrap().push(i);
+                                counted.lock().unwrap().insert(i);
                             }
                         }
                     }
+                }
+                if !local_done.is_empty() {
+                    done.lock().unwrap().extend(local_done);
                 }
                 if let Some((jr, _)) = &journal {
                     jr.done_batch(&mut batch);
@@ -1370,25 +1418,24 @@ fn run_jobs_prior(mut p: Plan, tracker: &Tracker, threads: usize, journal: Optio
     if let Some((jr, _)) = &journal {
         jr.sync();
     }
+    let mut done = done.into_inner().unwrap();
+    done.sort_unstable_by_key(|&(i, _)| i);
     if run.cancelled() {
         // Cancelling a resumed replace job whose original was already moved aside must not close
         // the journal and leave the original hidden under its temporary name: count it as left
         // so the journal stays for a later resume (SF-027-C.1). Jobs already counted while
         // running are not counted again.
-        let done_now = done.lock().unwrap();
-        let counted_now = counted.lock().unwrap();
+        let mut done_set = DoneSet::default();
+        for &(i, _) in &done {
+            done_set.insert(i);
+        }
+        let counted_now = counted.into_inner().unwrap();
         let stranded: Vec<PathBuf> = jobs
             .iter()
             .enumerate()
-            .filter(|(i, j)| {
-                !done_now.iter().any(|&(d, _)| d == *i)
-                    && !counted_now.contains(i)
-                    && stranded_old(j, &run.tag)
-            })
+            .filter(|(i, j)| !done_set.contains(*i) && !counted_now.contains(*i) && stranded_old(j, &run.tag))
             .map(|(_, j)| j.src.clone())
             .collect();
-        drop(counted_now);
-        drop(done_now);
         if !stranded.is_empty() {
             set_limit(tracker, UndoLimit::UnverifiedDestination);
             unverified.fetch_add(stranded.len(), Ordering::Relaxed);
@@ -1413,7 +1460,6 @@ fn run_jobs_prior(mut p: Plan, tracker: &Tracker, threads: usize, journal: Optio
         .into_iter()
         .filter_map(|i| jobs[i].dst.parent().map(|d| (jobs[i].src.clone(), d.to_path_buf())))
         .collect();
-    let done = done.into_inner().unwrap();
     p.jobs = jobs;
     let undo = collect_undo(&p, &done, prior_undo, &prior_done_ids);
     let mut copied = already;
@@ -1532,12 +1578,19 @@ fn finish_with_shell(kind: Transfer, dest_dir: &Path, tracker: &Arc<Tracker>, ou
     }
     // failed single files: one shell call per destination folder
     let mut by_dir: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+    let mut by_dir_ix: HashMap<PathBuf, usize> = HashMap::new();
     for (f, d) in &out.failed {
         if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
-        match by_dir.iter_mut().find(|(x, _)| x == d) {
-            Some((_, v)) => v.push(f.clone()),
-            None => by_dir.push((d.clone(), vec![f.clone()])),
-        }
+        let ix = match by_dir_ix.get(d) {
+            Some(&ix) => ix,
+            None => {
+                let ix = by_dir.len();
+                by_dir_ix.insert(d.clone(), ix);
+                by_dir.push((d.clone(), Vec::new()));
+                ix
+            }
+        };
+        by_dir[ix].1.push(f.clone());
     }
     for (d, fs) in by_dir {
         if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
@@ -2473,8 +2526,8 @@ fn load_resume(path: &Path, format: JournalFormat, cancel: &AtomicBool) -> Loade
                 }
             },
             ("N", 2) if v2 => {
-                let dest = roots.last().cloned().unwrap_or_default();
-                match decode_compact(r[1], &roots, &dest) {
+                let dest = roots.last().map(PathBuf::as_path).unwrap_or(Path::new(""));
+                match decode_compact(r[1], &roots, dest) {
                     Some(pair) => plan.new_dirs.push(pair),
                     None => {
                         malformed = true;
@@ -2511,8 +2564,8 @@ fn load_resume(path: &Path, format: JournalFormat, cancel: &AtomicBool) -> Loade
                 }
             },
             ("U", 2) if v3 => {
-                let dest = roots.last().cloned().unwrap_or_default();
-                match decode_compact(r[1], &roots, &dest) {
+                let dest = roots.last().map(PathBuf::as_path).unwrap_or(Path::new(""));
+                match decode_compact(r[1], &roots, dest) {
                     Some(pair) => {
                         plan.undo_dirs.push(pair);
                     }
@@ -2555,8 +2608,8 @@ fn load_resume(path: &Path, format: JournalFormat, cancel: &AtomicBool) -> Loade
                 }
             },
             ("J", 5) if v2 => {
-                let dest = roots.last().cloned().unwrap_or_default();
-                let Some((src, dst)) = decode_compact(r[4], &roots, &dest) else {
+                let dest = roots.last().map(PathBuf::as_path).unwrap_or(Path::new(""));
+                let Some((src, dst)) = decode_compact(r[4], &roots, dest) else {
                     malformed = true;
                     return false;
                 };
@@ -3113,6 +3166,14 @@ pub fn resume(journal: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
         index.push(ix);
         p.jobs.push(j);
     }
+    // The journal records are no longer needed once preparation is done; releasing the maps
+    // before running the remaining jobs lowers the memory held during a large resume
+    // (SF-027-D+E).
+    drop(ids);
+    drop(src_ids);
+    drop(planned_ids);
+    drop(created_ids);
+    drop(finished);
     // Items skipped while preparing keep their sources too: `finish` must not count their
     // parent folders as extra stayed items.
     p.skipped.extend(skipped_srcs);
@@ -3586,6 +3647,162 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// SF-027-D+E: synthetic scale benchmark (no physical files) for planning order, undo
+    /// collection, progress reporting, journal write and resume preparation.
+    /// Run alone (`--ignored --nocapture`). `SF027DE_SIZES=10000,100000,1000000` overrides sizes.
+    #[test]
+    #[ignore = "manual SF-027-D+E scale benchmark, synthetic data only"]
+    fn sf027de_scale_bench() {
+        let sizes: Vec<usize> = std::env::var("SF027DE_SIZES")
+            .ok()
+            .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+            .filter(|v: &Vec<usize>| !v.is_empty())
+            .unwrap_or_else(|| vec![10_000, 100_000]);
+        let base = std::env::temp_dir().join(format!("sf027de-bench-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("source-with-a-reasonably-long-folder-name");
+        let dst = base.join("destination-with-a-reasonably-long-folder-name");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        set_journal_dir(base.join("jobs"));
+        for &n in &sizes {
+            // 1. planning order: many folders, mixed sizes
+            let mut jobs = Vec::with_capacity(n);
+            for i in 0..n {
+                let folder = i % 500;
+                jobs.push(Job {
+                    src: src.join(format!("dir-{folder:03}/file-{i:07}.bin")),
+                    dst: dst.join(format!("dir-{folder:03}/file-{i:07}.bin")),
+                    size: if i % 97 == 0 { 16 << 20 } else { 4096 },
+                    op: Op::Copy,
+                    replace: false,
+                    resume: false,
+                    undo: true,
+                    src_id: None,
+                    planned_dst_id: None,
+                    started_id: None,
+                    undo_skipped: false,
+                    resumed: false,
+                });
+            }
+            let start = Instant::now();
+            let ordered = order_until(jobs, &AtomicBool::new(false));
+            let order_ms = start.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(ordered.len(), n);
+            drop(ordered);
+
+            // 2. undo collection: one folder tree root per 100 jobs, plus subfolders and files
+            let roots = (n / 100).max(1);
+            let mut p = Plan::default();
+            let mut done = Vec::with_capacity(n);
+            for r in 0..roots {
+                let s = src.join(format!("root-{r:05}"));
+                let d = dst.join(format!("root-{r:05}"));
+                p.undo_dirs.push((s, d.clone()));
+                p.dir_ids.insert(d.clone(), FileId { volume: 7, index: r as u64 + 1, created: 11 });
+                p.dir_ids.insert(d.join("sub"), FileId { volume: 7, index: 1_000_000 + r as u64, created: 11 });
+            }
+            for i in 0..n {
+                let r = i % roots;
+                let rel = if i % 10 == 0 { format!("sub/f-{i:07}.bin") } else { format!("f-{i:07}.bin") };
+                p.jobs.push(Job {
+                    src: src.join(format!("root-{r:05}/{rel}")),
+                    dst: dst.join(format!("root-{r:05}/{rel}")),
+                    size: 4096,
+                    op: Op::Copy,
+                    replace: false,
+                    resume: false,
+                    undo: false,
+                    src_id: None,
+                    planned_dst_id: None,
+                    started_id: None,
+                    undo_skipped: false,
+                    resumed: false,
+                });
+                done.push((i, Some(FileId { volume: 7, index: i as u64 + 1, created: 22 })));
+            }
+            let (undo_items, collect) = crate::bench::measure_in_process(|| collect_undo(&p, &done, Vec::new(), &[]));
+            eprintln!(
+                "SF027DE n={n} order={order_ms:.1}ms collect_undo={:.1}ms (+{:.1}MB) roots={roots} items={}",
+                collect.ms,
+                collect.extra_mb,
+                undo_items.len()
+            );
+            drop(undo_items);
+            drop(p);
+            drop(done);
+
+            // 3. progress reporting: Run::add from 4 threads
+            let t = tracker();
+            let run = Run {
+                tracker: &t,
+                tag: "bench".into(),
+                restartable: false,
+                total: u64::MAX,
+                done: AtomicU64::new(0),
+                cancel: AtomicI32::new(0),
+                clock: Mutex::new((Instant::now(), 0)),
+                report_epoch: Instant::now() - Duration::from_secs(1),
+                last_report_ms: AtomicU64::new(0),
+            };
+            let path = src.join("progress.bin");
+            let start = Instant::now();
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| {
+                        for _ in 0..n / 4 {
+                            run.add(4096, Some(&path));
+                        }
+                    });
+                }
+            });
+            let add_ms = start.elapsed().as_secs_f64() * 1000.0;
+            eprintln!("SF027DE n={n} run_add_4threads={add_ms:.1}ms");
+            drop(run);
+
+            // 4. journal write + startup scan + resume preparation (sources absent, cached by folder)
+            let mut p = Plan::default();
+            for i in 0..n {
+                let rel = format!("folder-{:03}/subfolder-{:03}/file-{i:07}.bin", i % 1000, i % 100);
+                p.jobs.push(Job {
+                    src: src.join(&rel),
+                    dst: dst.join("source-with-a-reasonably-long-folder-name").join(&rel),
+                    size: 4096,
+                    op: Op::Copy,
+                    replace: false,
+                    resume: false,
+                    undo: true,
+                    src_id: None,
+                    planned_dst_id: None,
+                    started_id: None,
+                    undo_skipped: false,
+                    resumed: false,
+                });
+            }
+            let start = Instant::now();
+            let jr = journal_start(Transfer::Copy, false, Verify::Off, std::slice::from_ref(&src), &dst, &p).expect("journal");
+            let write_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let journal = jr.path.clone();
+            let bytes = std::fs::metadata(&journal).unwrap().len();
+            drop(jr);
+            drop(p);
+            let start = Instant::now();
+            let found = interrupted();
+            let scan_ms = start.elapsed().as_secs_f64() * 1000.0;
+            assert!(found.iter().any(|i| i.journal == journal));
+            let (r, resume) = crate::bench::measure_in_process(|| resume(&journal, Arc::new(tracker())));
+            eprintln!(
+                "SF027DE n={n} journal={bytes}B write={write_ms:.1}ms interrupted={scan_ms:.1}ms resume={:.1}ms (+{:.1}MB) ok={} left={}",
+                resume.ms,
+                resume.extra_mb,
+                r.is_ok(),
+                journal.exists()
+            );
+            drop(found);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     fn tracker() -> Tracker {
         Tracker::new(Box::new(|_, _, _| {}), Arc::new(AtomicBool::new(false)))
     }
@@ -3626,7 +3843,7 @@ mod tests {
         jr.dirs_batch(&created);
         // the "crash": about a third of the files done (most recorded), one partial, one torn temp
         let tag = jr.path.file_stem().unwrap().to_string_lossy().into_owned();
-        let run = Run { tracker: &t, tag: tag.clone(), restartable: true, total: 1, done: AtomicU64::new(0), cancel: AtomicI32::new(0), clock: Mutex::new((Instant::now(), 0)), last_report: Mutex::new(Instant::now()) };
+        let run = Run { tracker: &t, tag: tag.clone(), restartable: true, total: 1, done: AtomicU64::new(0), cancel: AtomicI32::new(0), clock: Mutex::new((Instant::now(), 0)), report_epoch: Instant::now(), last_report_ms: AtomicU64::new(0) };
         let n = p.jobs.len();
         let rep_idx = p.jobs.iter().position(|j| j.replace).expect("the replace job");
         let pre: Vec<usize> = (0..n).filter(|&i| i != rep_idx).take(n / 3).collect();
@@ -4851,7 +5068,8 @@ mod tests {
             done: AtomicU64::new(0),
             cancel: AtomicI32::new(0),
             clock: Mutex::new((Instant::now(), 0)),
-            last_report: Mutex::new(Instant::now()),
+            report_epoch: Instant::now(),
+            last_report_ms: AtomicU64::new(0),
         };
         let mut proofs: Vec<Option<FileId>> = Vec::new();
         for j in p.jobs.iter().take(count) {
@@ -6701,7 +6919,8 @@ mod tests {
             done: AtomicU64::new(0),
             cancel: AtomicI32::new(0),
             clock: Mutex::new((Instant::now(), 0)),
-            last_report: Mutex::new(Instant::now()),
+            report_epoch: Instant::now(),
+            last_report_ms: AtomicU64::new(0),
         };
         // Its own partial file: carried on, same object.
         std::fs::write(&target, b"partial").unwrap();
@@ -6895,7 +7114,8 @@ mod tests {
             done: AtomicU64::new(0),
             cancel: AtomicI32::new(0),
             clock: Mutex::new((Instant::now(), 0)),
-            last_report: Mutex::new(Instant::now() - Duration::from_secs(1)),
+            report_epoch: Instant::now() - Duration::from_secs(1),
+            last_report_ms: AtomicU64::new(0),
         };
         let tmp = part_name(&target, "t");
         std::fs::write(&tmp, b"partial").unwrap();
@@ -7032,5 +7252,131 @@ mod tests {
         assert_eq!(std::fs::read(&old_name).unwrap(), b"old");
         assert_eq!(*t.undo_limited.lock().unwrap(), Some(UndoLimit::UnverifiedDestination));
         let _ = std::fs::remove_dir_all(&b);
+    }
+
+    fn undo_job(src: &str, dst: &str, undo: bool, replace: bool) -> Job {
+        Job {
+            src: PathBuf::from(src),
+            dst: PathBuf::from(dst),
+            size: 1,
+            op: Op::Copy,
+            replace,
+            resume: false,
+            undo,
+            src_id: None,
+            planned_dst_id: None,
+            started_id: None,
+            undo_skipped: false,
+            resumed: false,
+        }
+    }
+
+    /// SF-027-D+E: undo collection walks only each entry's ancestors, so nested roots and
+    /// many roots keep the documented order: prior undo items, then one item per root in plan
+    /// order (proven root as a tree, folder entries, finished job entries in job order, prior
+    /// finished destinations), then jobs with their own undo pair in job order.
+    #[test]
+    fn sf027de_collect_undo_nested_roots_keep_order() {
+        let id = |index: u64, created: u64| FileId { volume: 7, index, created };
+        let mut p = Plan::default();
+        let outer_dst = PathBuf::from(r"C:\d\outer");
+        let inner_dst = PathBuf::from(r"C:\d\outer\inner");
+        p.undo_dirs.push((PathBuf::from(r"C:\s\outer"), outer_dst.clone()));
+        p.undo_dirs.push((PathBuf::from(r"C:\s\inner"), inner_dst.clone()));
+        p.dir_ids.insert(outer_dst.clone(), id(1, 10));
+        p.dir_ids.insert(inner_dst.clone(), id(2, 10));
+        p.dir_ids.insert(outer_dst.join("sub"), id(3, 10));
+        p.dir_ids.insert(PathBuf::from(r"C:\d\elsewhere"), id(9, 10));
+        p.jobs.push(undo_job(r"C:\s\outer\a.txt", r"C:\d\outer\a.txt", false, false));
+        p.jobs.push(undo_job(r"C:\s\inner\b.txt", r"C:\d\outer\inner\b.txt", false, false));
+        p.jobs.push(undo_job(r"C:\s\outer\c.txt", r"C:\d\outer\c.txt", false, false));
+        p.jobs.push(undo_job(r"C:\s\outer\d.txt", r"C:\d\outer\d.txt", true, true));
+        let prior_undo = vec![UndoItem::plain(PathBuf::from(r"C:\s\p"), PathBuf::from(r"C:\d\p"), Some(id(50, 1)), false)];
+        // sorted by job index, sparse (job 2 was not finished)
+        let done = vec![(0, Some(id(11, 20))), (1, Some(id(12, 20))), (3, Some(id(13, 20)))];
+        let prior_done_ids = vec![
+            (PathBuf::from(r"C:\s\outer\old.txt"), outer_dst.join("old.txt"), id(14, 30)),
+            (PathBuf::from(r"C:\s\inner\old.txt"), inner_dst.join("old.txt"), id(15, 30)),
+        ];
+        let undo = collect_undo(&p, &done, prior_undo, &prior_done_ids);
+        assert_eq!(undo.len(), 4, "prior item, two root items, one job undo pair");
+        assert_eq!(undo[0].dst, PathBuf::from(r"C:\d\p"));
+
+        let outer = undo[1].tree.as_ref().expect("outer root tree");
+        assert_eq!(undo[1].src, PathBuf::from(r"C:\s\outer"));
+        assert_eq!(undo[1].dst, outer_dst);
+        assert_eq!(undo[1].proof, Some(id(1, 10)));
+        assert!(undo[1].is_dir && !undo[1].replace);
+        assert_eq!(outer.root, outer_dst);
+        assert_eq!(outer.root_id, id(1, 10));
+        // folder entries come from the identity map (unordered); the root itself is not an entry
+        let mut dirs: Vec<(PathBuf, FileId)> = outer
+            .entries
+            .iter()
+            .filter(|e| e.is_dir)
+            .map(|e| (e.rel.clone(), e.id))
+            .collect();
+        dirs.sort();
+        assert_eq!(dirs, vec![(PathBuf::from("inner"), id(2, 10)), (PathBuf::from("sub"), id(3, 10))]);
+        let files: Vec<&TreeEntry> = outer.entries.iter().filter(|e| !e.is_dir).collect();
+        assert_eq!(
+            files.iter().map(|e| (e.rel.clone(), e.id)).collect::<Vec<_>>(),
+            vec![
+                (PathBuf::from(r"a.txt"), id(11, 20)),
+                (PathBuf::from(r"inner\b.txt"), id(12, 20)),
+                (PathBuf::from(r"d.txt"), id(13, 20)),
+                (PathBuf::from(r"old.txt"), id(14, 30)),
+                (PathBuf::from(r"inner\old.txt"), id(15, 30)),
+            ]
+        );
+
+        let inner = undo[2].tree.as_ref().expect("nested root tree");
+        assert_eq!(inner.root_id, id(2, 10));
+        assert!(inner.entries.iter().all(|e| !e.is_dir));
+        assert_eq!(
+            inner.entries,
+            vec![
+                TreeEntry { rel: PathBuf::from("b.txt"), id: id(12, 20), is_dir: false },
+                TreeEntry { rel: PathBuf::from("old.txt"), id: id(15, 30), is_dir: false },
+            ]
+        );
+
+        assert_eq!(undo[3].dst, PathBuf::from(r"C:\d\outer\d.txt"));
+        assert_eq!(undo[3].proof, Some(id(13, 20)));
+        assert!(undo[3].replace && undo[3].tree.is_none());
+    }
+
+    /// SF-027-D+E: a root without its own recorded identity still offers only proven files:
+    /// a subfolder identity alone proves nothing, unfinished jobs are left out, and a job
+    /// with its own undo pair is recorded even without a proof (as before).
+    #[test]
+    fn sf027de_collect_undo_unproven_root_keeps_only_proven_files() {
+        let id = |index: u64| FileId { volume: 7, index, created: 10 };
+        let mut p = Plan::default();
+        p.undo_dirs.push((PathBuf::from(r"C:\s\u"), PathBuf::from(r"C:\d\u")));
+        p.dir_ids.insert(PathBuf::from(r"C:\d\u\sub"), id(2));
+        p.jobs.push(undo_job(r"C:\s\u\a.txt", r"C:\d\u\a.txt", false, false));
+        p.jobs.push(undo_job(r"C:\s\u\b.txt", r"C:\d\u\b.txt", true, false));
+        p.jobs.push(undo_job(r"C:\s\u\c.txt", r"C:\d\u\c.txt", true, true));
+        p.jobs.push(undo_job(r"C:\s\u\d.txt", r"C:\d\u\d.txt", true, false));
+        // sparse and sorted: job 3 unfinished; job 1 finished without a proof
+        let done = vec![(0, Some(id(10))), (1, None), (2, Some(id(11)))];
+        let prior_done_ids = vec![(PathBuf::from(r"C:\s\u\e.txt"), PathBuf::from(r"C:\d\u\e.txt"), id(12))];
+        let undo = collect_undo(&p, &done, Vec::new(), &prior_done_ids);
+        let plain: Vec<(PathBuf, Option<FileId>, bool)> = undo
+            .iter()
+            .map(|it| (it.dst.clone(), it.proof, it.replace))
+            .collect();
+        assert_eq!(
+            plain,
+            vec![
+                (PathBuf::from(r"C:\d\u\a.txt"), Some(id(10)), false),
+                (PathBuf::from(r"C:\d\u\c.txt"), Some(id(11)), false),
+                (PathBuf::from(r"C:\d\u\e.txt"), Some(id(12)), false),
+                (PathBuf::from(r"C:\d\u\b.txt"), None, false),
+                (PathBuf::from(r"C:\d\u\c.txt"), Some(id(11)), true),
+            ]
+        );
+        assert!(undo.iter().all(|it| it.tree.is_none() && !it.is_dir));
     }
 }

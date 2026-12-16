@@ -1264,3 +1264,54 @@ Replace/Skip/KeepBoth conflicts; all outputs SHA-256 verified, no leftover `.jrn
 copy in `backups\20261216-030040-8609835`; external backup in
 `%TEMP%\opencode\SF027-C-install-backup-20261216-025234`). Installed hashes match `target\release`;
 profile, associations, shortcut, ARP and manifest verified; `stinger-monitor.exe` untouched.
+
+## SF-027-D+E — scale, memory and UI responsiveness (local)
+
+Cause: large transfers and resumes spent time in repeated scans instead of useful work.
+`collect_undo` looped over every folder identity, job and prior destination for every folder-tree
+root (O(roots × records); 100,000 jobs with 1,000 roots took 35.8 s). The post-cancel stranded scan
+in `run_jobs_prior` searched the `done` and `counted` vectors linearly per job (O(n²)), each finished
+job locked `done`, and `Run::add` took a mutex on every `CopyFile2` progress callback just to
+throttle reports. `finish_with_shell` grouped failed files with a linear `by_dir` search,
+`load_resume` cloned the destination root for every `J`/`N`/`U` record, and `undo.rs` stat-ed every
+undo destination on the interface thread before starting the background Undo.
+
+`rf-win/src/fastcopy.rs`: `collect_undo` indexes the undo roots once (`HashMap<&Path, Vec<usize>>`)
+and each folder/file entry walks only its own ancestors, appending to per-root vectors; the output
+order and proof rules are unchanged (prior undo items, then one item per root in plan order — a
+proven root as a tree with folder entries, finished job entries in job index order and prior
+finished destinations, an unproven root as plain items for its proven files only — then jobs with
+their own undo pair in job index order with `replace` kept). `done` is sorted by job index after
+the workers finish (`debug_assert!` in `collect_undo`), and the merge scan replaces the
+`HashMap<usize, _>` of done indices. `run_jobs_prior`: workers collect finished jobs locally and
+extend `done` once after the loop; `counted` is a `DoneSet` bitset and the post-cancel stranded scan
+uses a `DoneSet` for `done` as well (no double counting, linear scan). `Run`: `last_report` mutex
+replaced by `report_epoch: Instant` + `last_report_ms: AtomicU64` with a compare-exchange and the
+same 50 ms threshold (first chunk still reports at once when the epoch starts 1 s in the past).
+`finish_with_shell` groups failed files through a `HashMap<PathBuf, usize>`. `load_resume` borrows
+the last root path instead of cloning it per record, and `resume` drops the preparation maps
+(`ids`, `src_ids`, `planned_ids`, `created_ids`, `finished`) before `skipped`/job execution to lower
+memory held during a large resume. `rf-app/src/undo.rs`: `undo_transferred` keeps the early return
+for an empty list and runs `present_items` (destination stat) inside the worker closure, so the
+interface thread no longer blocks on disk checks. Known Low compromise (review round 1): when every
+destination is already gone, the worker gets an empty list and the status entry is created and
+finishes immediately with no deletions (previously nothing was shown; a very large list whose
+destinations are gone can take over 10 s and show a completion notification); the list is still
+filtered before `undo_copy`/`undo_move`, and cancellation is checked only after filtering.
+Tests: `fastcopy::tests::sf027de_collect_undo_nested_roots_keep_order`,
+`sf027de_collect_undo_unproven_root_keeps_only_proven_files`, and the ignored synthetic benchmark
+`sf027de_scale_bench` (`SF027DE_SIZES` overrides sizes; no physical files, only one journal file in
+temp).
+Limits: `order_until` still does a `retain_mut` pass per folder (48 ms at 100,000 jobs — left as
+is); `load_resume` still keeps four identity maps during preparation (peak memory ~73 MB extra at
+100,000 jobs; the drops only release them before the copy stage); `redo` of a `Transferred`
+operation still calls `transfer_ex` per folder; `Ev::Ask` in `status_center.rs` and the speed-limit
+clock mutex in `Run::add` (only when a limit is set) were not changed. An Undo whose destinations
+are all already gone still creates a short status entry (see above); `present_items` does not check
+cancellation inside its loop. `collect_undo` skips the folder-identity walk when there are no undo
+roots (review round 1). Measurements and review are in BENCHMARKS.md and STINGER_PROGRESS.md.
+
+Release build (2026-12-16, offline, locked, `-j 2`): `cargo build --offline --locked --release -p
+rf-app --bin stingerfiles -j 2` exit 0 in 412.5 s; `target\release\stingerfiles.exe` 59,674,112
+bytes, SHA-256 `6A7A71B07D658DDDEFA17E6AF5293929C70C429EDFCF557C6EAF7FCAE087E10B`. Local commit only:
+no push, no installation, `stinger-monitor.exe` and the installed copy untouched.

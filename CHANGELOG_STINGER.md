@@ -355,3 +355,13 @@ on top.
   the previous name-based rule with a limited-Undo warning. Undo after Replace
   still removes the new file without restoring the overwritten original, now
   reported explicitly. Older journals stay resumable without automatic Undo.
+- SF-027-D+E (local): large transfers and resumes scale with the job count.
+  Undo collection walks only each entry's ancestors instead of rescanning every
+  folder and job per folder root (100,000 synthetic jobs: 35.8 s -> 126 ms, same
+  order and proof rules); the post-cancel stranded scan uses bitsets instead of
+  linear searches; finished jobs are batched before taking the `done` lock;
+  progress reporting uses an atomic throttle instead of a mutex per copy
+  callback; failed-file grouping uses a map; resume preparation no longer clones
+  the destination root per journal record and releases its maps before copying;
+  Undo checks destinations on the worker instead of the interface thread.
+  Journal formats, identities and Undo limits are unchanged.
