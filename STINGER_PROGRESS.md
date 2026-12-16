@@ -1244,3 +1244,52 @@ Release (2026-12-16): `cargo build --offline --locked --release -p rf-app --bin 
 -j 2` — exit 0, 412.5 с; `target\release\stingerfiles.exe` 59 674 112 байт, SHA-256
 `6A7A71B07D658DDDEFA17E6AF5293929C70C429EDFCF557C6EAF7FCAE087E10B`. Локальный коммит,
 без push, установки и изменений `stinger-monitor.exe`.
+
+## SF-027-D+E — приёмка и установка (2026-12-16)
+
+Приёмка Release-сборки `2b9c509f` (`stingerfiles.exe` SHA-256
+`6A7A71B07D658DDDEFA17E6AF5293929C70C429EDFCF557C6EAF7FCAE087E10B`, 59 674 112 байт)
+выполнена на изолированных синтетических профилях (`SFDE-*` в
+`%TEMP%\opencode\SF027-DE-acceptance`, `RUSTYFILES_MULTI_INSTANCE=1`,
+`RUSTYFILES_NO_INDEX=1`, отдельные профиль и `scratch`, язык `en`, лимит копии 2,
+карточка прогресса, `fast_file_ops = true`).
+
+- Copy → kill на 96 из 128 файлов → Resume → Undo (`SFDE-13089-4958`, `s1_phase1.log`,
+  `s1_phase2.log`): после kill `.jrn4` 16 240 B, `.rfpart` нет; после перезапуска показан
+  промпт Resume; Resume 128/128 SHA-256 идентичны, `.rfpart`/лишних файлов/журналов/jobs нет;
+  Undo за 1.52 с: назначение удалено, источник 128/128 SHA-256 идентичен исходному.
+  Status Center во время копии показывал «Copying: … 3.47 MB/s».
+- Move + Undo (`SFDE-13618-9495`, `move.log`): перенесено 128/128 идентичных, источник удалён,
+  журналов/jobs/`.rfpart` нет; Undo: 128/128 восстановлены в источнике, назначение удалено.
+- Cancel (`SFDE-13684-27855`, `cancel.log`): отмена на 32 файлах (кнопка Cancel не распознана
+  OCR, клик по координатам 1597,1016), карточка «Copying: … Cancelled», 32 скопированных
+  идентичны источнику, источник 128 цел, `.rfpart`/лишних файлов/журналов/jobs нет, приложение
+  живо.
+- Отзывчивость GUI (`WM_NULL` + `SendMessageTimeoutW`, мс, avg/p95/max): Copy n=144 missed=0
+  0.53/0.81/1.29; Resume n=147 0.19/0.96/2.79; Undo после Resume n=74 0.17/0.61/2.76; Move
+  n=50 0.06/0.10/0.21; Undo после Move avg 0.07 max 0.23; после Cancel n=50 avg 0.07 max 0.33.
+- Бенчмарк 1 млн записей (Release, `SF027DE_SIZES=1000000`, `--ignored --nocapture`, лог
+  `%TEMP%\opencode\sf027de-1m.log`, тело 6.6 с): `order=492.4 ms`, `collect_undo=1288.6 ms`
+  (+114.5 MB), `roots=10000 items=10000`, `run_add_4threads=17.3 ms`, `journal=65000225 B
+  write=813.1 ms interrupted=72.4 ms resume=1149.2 ms` (+687.8 MB), `ok=true left=false`.
+
+Ограничения приёмки: кнопка Cancel на карточке копии не распознавалась OCR (клик по
+координатам); отмена внутри цикла `present_items` не проверялась; ARM64 не проверялся.
+
+Установка: активных операций пользователя не было; пользовательский Stinger Files
+(PID 14028) закрыт штатно через `\x01quit` в search-pipe, DirectLook (PID 9420) завершился
+сам; `stinger-monitor.exe` (PID 8408) не затронут. Внешний бэкап до установки:
+`%TEMP%\opencode\SF027-DE-install-backup-20261216-180859` (`Install`,
+`Roaming\rustyfiles`, `Local\rustyfiles-config`, `StartMenu`, `SHA256.json`,
+`PRE_STATE.json`; 32 файла, 219.1 MB, `bad: 0`). Установка
+`powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-stinger.ps1
+-NoBuild` — exit 0 за 21 с; предыдущая копия (SF-027-C.1 `9115C9B0…`) в
+`backups\20261216-181020-8453820` (`SHA256.json` есть). После установки: установленные
+`stingerfiles.exe`, `directlook.exe`, `rustyfiles_dialog.dll`, `rustyfiles-shellguard.exe`
+совпадают с `target\release` по SHA-256; `install-stinger.json` обновлён (`6A7A71B0…`,
+`installed` 2026-12-16T18:10:23), `pending-*` нет; ARP (`Stinger.Files` 1.1.3) и ярлык
+Start Menu не изменились. Запуск установленной сборки: `stingerfiles.exe` (PID 8624, окно
+«Mega Stinger - Stinger Files», Responding) и DirectLook (PID 3540, `--background`);
+SHA-256 профильных файлов совпали с `PRE_STATE.json` (изменений нет), новых `.jrn*`/`.rfpart`
+нет, в `jobs` только старый `3192-1796577135698-0.jrn-new`. Откат:
+`scripts\install-stinger.ps1 -Rollback` (слот `20261216-181020-8453820`). Push не выполнялся.

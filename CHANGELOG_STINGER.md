@@ -364,4 +364,6 @@ on top.
   callback; failed-file grouping uses a map; resume preparation no longer clones
   the destination root per journal record and releases its maps before copying;
   Undo checks destinations on the worker instead of the interface thread.
-  Journal formats, identities and Undo limits are unchanged.
+  Journal formats, identities and Undo limits are unchanged. Accepted on the
+  Release build (isolated Copy/Resume/Undo, Move/Undo, Cancel and a
+  1,000,000-job synthetic benchmark) and installed locally on 2026-12-16.

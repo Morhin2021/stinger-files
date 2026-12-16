@@ -1313,5 +1313,8 @@ roots (review round 1). Measurements and review are in BENCHMARKS.md and STINGER
 
 Release build (2026-12-16, offline, locked, `-j 2`): `cargo build --offline --locked --release -p
 rf-app --bin stingerfiles -j 2` exit 0 in 412.5 s; `target\release\stingerfiles.exe` 59,674,112
-bytes, SHA-256 `6A7A71B07D658DDDEFA17E6AF5293929C70C429EDFCF557C6EAF7FCAE087E10B`. Local commit only:
-no push, no installation, `stinger-monitor.exe` and the installed copy untouched.
+bytes, SHA-256 `6A7A71B07D658DDDEFA17E6AF5293929C70C429EDFCF557C6EAF7FCAE087E10B`. Accepted on
+that Release build (Copy/Resume/Undo, Move/Undo, Cancel on isolated synthetic data, 1,000,000-job
+synthetic benchmark; details in BENCHMARKS.md and STINGER_PROGRESS.md) and installed locally on
+2026-12-16 with verified backups and a rollback slot (`backups\20261216-181020-8453820`). Local
+commit only: no push; `stinger-monitor.exe` was not touched.

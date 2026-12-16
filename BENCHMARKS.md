@@ -1040,3 +1040,18 @@ independently confirmed the final tree (compilation, targeted tests, Release ben
 Final Release build (offline, locked, `-j 2`): `cargo build --offline --locked --release -p rf-app
 --bin stingerfiles -j 2` exit 0 in 412.5 s; `stingerfiles.exe` 59,674,112 bytes, SHA-256
 `6A7A71B07D658DDDEFA17E6AF5293929C70C429EDFCF557C6EAF7FCAE087E10B`.
+
+Acceptance on that Release build (2026-12-16, isolated synthetic profiles, logs in
+`%TEMP%\opencode\SF027-DE-acceptance`): synthetic 1,000,000-job benchmark (`SF027DE_SIZES=1000000`,
+test body 6.6 s, compile 0.45 s, log `%TEMP%\opencode\sf027de-1m.log`): `order=492.4 ms`,
+`collect_undo=1288.6 ms` (+114.5 MB), `roots=10000 items=10000`, `run_add_4threads=17.3 ms`,
+`journal=65000225 B write=813.1 ms interrupted=72.4 ms resume=1149.2 ms` (+687.8 MB), `ok=true
+left=false`. GUI latency (`WM_NULL` + `SendMessageTimeoutW`, ms, avg/p95/max): Copy n=144,
+missed=0, 0.53/0.81/1.29; Resume n=147, 0.19/0.96/2.79; Undo after Resume n=74, 0.17/0.61/2.76;
+Move n=50, 0.06/0.10/0.21; Undo after Move, avg 0.07, max 0.23; after Cancel n=50, avg 0.07,
+max 0.33. Copy killed at 96 of 128 files left a 16,240 B `.jrn4` and no `.rfpart`; Resume
+prompt appeared, finished 128/128 with identical SHA-256, no leftovers; Undo after Resume removed
+the destination (1.52 s) and the source stayed 128/128 identical. Move + Undo: 128/128 identical,
+source restored, destination gone. Cancel at 32 files: 32 identical, source 128 intact, no
+`.rfpart`/journal/job leftovers, app alive. Full acceptance and installation record:
+STINGER_PROGRESS.md (SF-027-D+E — приёмка и установка).
