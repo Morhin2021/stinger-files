@@ -2018,18 +2018,23 @@ impl Settings {
     /// when the file is there but cannot be read or understood right now (locked, mid-edit): the caller keeps what it has.
     /// Blocks briefly (the read retries a locked file): not for the UI thread.
     pub fn load_readonly() -> Option<Self> {
-        Self::load_followed().map(|(s, _)| s)
+        Self::load_followed_with(false).map(|(s, _)| s)
     }
 
     /// [`Settings::load_readonly`] and the file as it was read (in the table form a save produces, before the migration): for a process
     /// that REPLACES its settings with the reload and so also has to move its baseline to this table ([`Settings::follow_file`]).
     pub fn load_followed() -> Option<(Self, toml::Table)> {
+        Self::load_followed_with(true)
+    }
+
+    fn load_followed_with(want_file: bool) -> Option<(Self, toml::Table)> {
         let mut s = match Self::read_file(false) {
             FileRead::Read(s) => *s,
             FileRead::Missing => Settings::default(),
             FileRead::Bad => return None,
         };
-        let file = toml::Table::try_from(&s).unwrap_or_default();
+        // (a caller that drops the table, `load_readonly`, does not pay for building it)
+        let file = if want_file { toml::Table::try_from(&s).unwrap_or_default() } else { toml::Table::new() };
         s.migrate();
         Some((s, file))
     }
@@ -2089,6 +2094,20 @@ impl Settings {
             Vec::new()
         };
         let mut base = toml::Table::try_from(Settings::default()).unwrap_or_default();
+        // SF-029-B (upstream 1f682b7a): A file that is valid as a whole (nearly every file) needs ONE deserialization. The key-by-key
+        // loop below costs a full deserialization and two table clones per key (about 170 keys in a real file, twice before the first
+        // paint), and is only needed to find which key is the bad one. The dock-part-off rule is kept in the loop (a file that parses
+        // as a whole has no bad part value to hold off).
+        {
+            let mut whole = base.clone();
+            for (k, v) in &table {
+                whole.insert(k.clone(), v.clone());
+            }
+            if let Ok(mut s) = Settings::deserialize(toml::Value::Table(whole)) {
+                s.parts_unnamed_in_old_file = unnamed;
+                return Ok(s);
+            }
+        }
         for (k, v) in table {
             let mut trial = base.clone();
             trial.insert(k.clone(), v);
@@ -2969,5 +2988,53 @@ dock_own_notifications = 3
     fn glass_availability_only_depends_on_the_no_backdrop_override() {
         assert!(super::glass_available_for(false));
         assert!(!super::glass_available_for(true));
+    }
+
+    /// SF-029-B (upstream 1f682b7a): a file that is valid as a whole takes one deserialization; one bad key must still cost only that key.
+    #[test]
+    fn whole_file_fast_path_agrees_with_the_key_by_key_loop() {
+        let mut s = Settings::default();
+        s.show_hidden = true;
+        let good = toml::to_string_pretty(&s).unwrap();
+        let fast = Settings::parse_lenient(&good).unwrap();
+        assert_eq!(toml::to_string_pretty(&fast).unwrap(), good);
+        // the same file with one wrong value: that key falls back, every other one is kept
+        let bad = good.lines().map(|l| if l.starts_with("theme = ") { "theme = \"mor\"" } else { l }).collect::<Vec<_>>().join("\n");
+        assert!(bad != good, "the test file really has a theme line to spoil");
+        let slow = Settings::parse_lenient(&bad).unwrap();
+        assert!(slow.show_hidden);
+        assert_eq!(slow.theme, Settings::default().theme, "the bad key falls back to its default");
+        // and a file that names no dock part keeps the parts it had (the rule in the key-by-key loop)
+        let old = Settings::parse_lenient("theme = \"dark\"\n").unwrap();
+        assert!(!old.dock_enabled && old.dock_reserve);
+        let dock = Settings::parse_migrated("dock_enabled = true\ntheme = \"dark\"\n").unwrap();
+        assert!(dock.dock_one_switch);
+        assert!(!dock.shell_win_key && !dock.shell_hide_taskbar && !dock.shell_tray_host, "a part the old file did not name is held off");
+        assert!(dock.dock_reserve, "the reserve is not a part");
+    }
+
+    /// Measurement for the perf review: `cargo test -p rf-app --lib settings_parse_timing --release -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn settings_parse_timing() {
+        let good = toml::to_string_pretty(&Settings::default()).unwrap();
+        let keys = good.lines().filter(|l| l.contains(" = ")).count();
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            Settings::parse_lenient(&good).unwrap();
+        }
+        let fast = t.elapsed() / 20;
+        // a duplicate-free bad key forces the old key-by-key loop
+        let bad = good.lines().map(|l| if l.starts_with("theme = ") { "theme = \"mor\"" } else { l }).collect::<Vec<_>>().join("\n");
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            Settings::parse_lenient(&bad).unwrap();
+        }
+        let slow = t.elapsed() / 20;
+        let table: toml::Table = toml::from_str(&good).unwrap();
+        let t = std::time::Instant::now();
+        let whole_ok = <Settings as serde::Deserialize>::deserialize(toml::Value::Table(table.clone())).is_ok();
+        eprintln!("top-level keys {}, whole deserialize ok={whole_ok} in {:?}", table.len(), t.elapsed());
+        eprintln!("settings lines ~{keys}: whole-file parse {fast:?}, key-by-key parse {slow:?}");
     }
 }

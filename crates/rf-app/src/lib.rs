@@ -658,6 +658,70 @@ pub(crate) fn is_dir_bounded(p: PathBuf, limit: std::time::Duration) -> Option<b
     rx.recv_timeout(limit).ok()
 }
 
+/// Paths checked for being folders side by side, against one deadline: shares that do not answer cost the limit once, not each.
+/// SF-029-B (upstream 9d79e70e): an unreachable extra folder on the command line used to hold the window back for its own 2 s.
+struct FolderChecks {
+    deadline: std::time::Instant,
+    checks: Vec<(String, std::sync::mpsc::Receiver<bool>)>,
+}
+
+impl FolderChecks {
+    fn start(paths: Vec<String>, limit: std::time::Duration) -> Self {
+        Self::start_with(paths, limit, std::path::Path::is_dir)
+    }
+
+    fn start_with(paths: Vec<String>, limit: std::time::Duration, is_dir: fn(&std::path::Path) -> bool) -> Self {
+        let deadline = std::time::Instant::now() + limit;
+        let checks = paths
+            .into_iter()
+            .map(|p| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let path = PathBuf::from(&p);
+                std::thread::spawn(move || {
+                    let _ = tx.send(is_dir(&path));
+                });
+                (p, rx)
+            })
+            .collect();
+        Self { deadline, checks }
+    }
+
+    /// The folders in the order given, each once the paths before it are known; no answer by the deadline counts as no folder.
+    fn each_folder(self, mut found: impl FnMut(String)) {
+        for (path, rx) in self.checks {
+            if rx.recv_timeout(self.deadline.saturating_duration_since(std::time::Instant::now())) == Ok(true) {
+                found(path);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod folder_checks_tests {
+    use super::FolderChecks;
+    use std::time::{Duration, Instant};
+
+    /// "slow…" paths answer after 10 s, as a share whose server is gone does; "…dir" ones are folders.
+    fn fake_is_dir(p: &std::path::Path) -> bool {
+        let name = p.to_string_lossy();
+        if name.starts_with("slow") {
+            std::thread::sleep(Duration::from_secs(10));
+        }
+        name.ends_with("dir")
+    }
+
+    #[test]
+    fn folders_come_in_order_and_shares_that_do_not_answer_cost_the_limit_once() {
+        let begun = Instant::now();
+        let mut found = Vec::new();
+        let paths = ["a-dir", "slow1-dir", "b-file", "slow2-dir", "slow3-dir", "c-dir"].map(String::from).to_vec();
+        FolderChecks::start_with(paths, Duration::from_secs(1), fake_is_dir).each_folder(|p| found.push(p));
+        assert_eq!(found, ["a-dir", "c-dir"]);
+        // one after the other, the three that do not answer would take three times the limit
+        assert!(begun.elapsed() < Duration::from_secs(2), "{:?}", begun.elapsed());
+    }
+}
+
 /// A shell namespace argument resolved to a folder we list ourselves that is not on the file
 /// system (see `rf_win::shellfolder::browsable`), within `limit`.
 fn shell_place_bounded(arg: &str, limit: std::time::Duration) -> Option<rf_win::shellfolder::Place> {
@@ -936,16 +1000,18 @@ pub fn main() {
 
     // more folders on the command line (`rustyfiles.exe "C:\My Pictures" "D:\My Videos"`): each one a tab of the same window, after the
     // first (issue 125). Only plain folders that are there (one that is gone is passed over without a word), after a first argument that
-    // was one too.
+    // was one too. They are checked side by side while the window opens (see `FolderChecks`): a share that does not answer holds back
+    // only the tabs from it on, for 2 s, not the window.
     let more_folders: Vec<String> = if matches!(start, Some(Location::Path(_))) && select.is_none() {
         std::env::args()
             .skip(first_taken + 1)
             .map(|a| a.trim().trim_matches('"').to_string())
-            .filter(|a| !a.is_empty() && !a.starts_with("--") && is_dir_bounded(PathBuf::from(a), std::time::Duration::from_secs(2)) == Some(true))
+            .filter(|a| !a.is_empty() && !a.starts_with("--"))
             .collect()
     } else {
         Vec::new()
     };
+    let more_folders = FolderChecks::start(more_folders, std::time::Duration::from_secs(2));
     // "Show in folder" from other apps (SHOpenFolderAndSelectItems: Telegram, browsers) while we
     // are the default file manager: Windows opens the folder through our verb and names the
     // file afterwards, to a window it finds in its window list (see rf_win::shell_window). The
@@ -1017,9 +1083,9 @@ pub fn main() {
                 if let Some(msg) = shell_select.and_then(shell_selected) {
                     rf_win::handover::send_followup(&msg);
                 }
-                for folder in &more_folders {
-                    rf_win::handover::send_followup(folder);
-                }
+                more_folders.each_folder(|folder| {
+                    rf_win::handover::send_followup(&folder);
+                });
                 return;
             }
             rf_win::single_instance::Role::Primary(guard) => Some(guard),
@@ -1034,8 +1100,13 @@ pub fn main() {
     if let Some(gid) = &hd_follow {
         let _ = ipc_tx.unbounded_send(format!("{}{gid}", hyperdownload::FOLLOW_PREFIX));
     }
-    for folder in more_folders {
-        let _ = ipc_tx.unbounded_send(folder);
+    {
+        let tx = ipc_tx.clone();
+        std::thread::spawn(move || {
+            more_folders.each_folder(|folder| {
+                let _ = tx.unbounded_send(folder);
+            })
+        });
     }
     if downloads_window {
         let _ = ipc_tx.unbounded_send(downloads_view::LAUNCH_ARG.to_string());

@@ -1159,3 +1159,30 @@ profile: `open = true` -> `open = false` pointwise (only change before first lau
 user app launched on the new binary only `starts` (100 -> 101), `session_tabs` and
 `session_panes` changed. Limits: desktop shortcut not verified; ARM64 not built; the user's
 running instance (PID 18860, `directlook.exe` PID 3168) was not closed or restarted.
+
+## SF-029-B — start, settings, RAM, CPU (2026-12-17)
+
+Conditions for every run: one fresh isolated profile `RUSTYFILES_CONFIG_DIR`, `RUSTYFILES_MULTI_INSTANCE=1`,
+`RUSTYFILES_NO_INDEX=1`, `RUSTYFILES_TRACE_START=1`; one run at a time; each test window closed with
+`CloseMainWindow` and its exit confirmed before the next run; the user's running instance (PID 18860,
+installed path) untouched and not counted. "Before" = SF-029-A Release binary (`42214C34…`), "after" =
+final Release of SF-029-B (`CE447107…`). Times are milliseconds since process creation at the
+`window opened` trace mark, then the process counters 4.5 s after start; median of 5 valid runs.
+Harness scripts and JSON logs: `%TEMP%\opencode\SF029B\` (not in the repository).
+
+| Case | Before | After | Note |
+|---|---|---|---|
+| One folder, window opened | 469 (430–937; 472 without the 937 outlier) | 457 (421–477) | ranges overlap: within noise |
+| One folder, working set / private | 83 / 76 MB | 81 / 75 MB | |
+| `one \\192.0.2.1\share two`, window opened | 2475 (2448–2480) | 465 (447–478) | unreachable share no longer delays the window; tabs in order |
+| `one \\192.0.2.1\share two`, CPU to 4.5 s | 750 | 656 | |
+| Forwarded launch: second copy ends | 4075 (4068–4087) | 4072 (4066–4080) | dominated by the fork's 4 s `wait_for_select` |
+| Forwarded launch, CPU | 62 (31–78) | 62 (47–78) | unchanged |
+| Forwarded launch, `RUSTYFILES_INSTANCE=1` (no shell-select wait) | 29 (28–30), CPU 0–16 | 28–29, CPU 0–16 | below 15.6 ms timer granularity; delay-load gain not shown |
+| Tray after last window closed: working set open → closed → +26 s | 90 → 86 → 86 MB | 87 → 84 → 5 MB | before stays at its peak; after trimmed at 20 s |
+
+Other checks: dumpbin `/imports` — 42 delayed-loaded DLLs in the after binary, 0 before; `--state` exits in
+210 ms; GUI smoke opens and closes cleanly; `one \\192.0.2.1\share two` shows `two - Stinger Files` (tabs in
+order, unreachable folder passed over). Not measured: CPU to first window separately from the 4.5 s total;
+settings parse in isolation (Release `app running` → `settings loaded` was 14–15 ms both before and after;
+the fork's `startup()` never read settings, so upstream's double parse did not exist here).

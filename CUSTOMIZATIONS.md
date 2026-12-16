@@ -1540,3 +1540,90 @@ smaller than the SF-028-D build's 60,254,720 bytes although the source changed o
 additions; the cause was not investigated (thin LTO with parallel codegen is not
 bit-reproducible). Not installed; the installed user instance and `stinger-monitor.exe` were
 not touched; no push.
+
+## SF-029-B — a faster start: one settings parse, extra folders checked side by side, recent items later, tray trim, delay-load (local)
+
+Upstream `1f682b7a`, `9d79e70e`, `c0f8353c`, `1b1df2ca`, `22cfea3d`, `3f5e75aa`, adapted to the fork
+(base v1.1.3, HEAD `638bb8da` before this change).
+
+**Cause.** Five separate costs before or just after the first window. (1) `Settings::parse_lenient`
+deserialized the whole 374-key `Settings` once per key of the file, only to find a bad key, and
+`load_readonly` built a table its caller dropped. (2) Every extra folder on the command line was
+checked for being a folder one after the other, each with its own 2 s limit: a share whose server
+does not answer held the window back 2 s, two such shares 4 s. (3) The recent items (a shortcut
+resolved through COM per item) were read at start although only Home and the jump list show them,
+and every new window read all up to 90 links again. (4) The tray process kept the working set of
+the last window's folder and pictures until Windows was short of memory. (5) Every process of the
+program mapped and started all linked libraries before `main`, including a second launch that only
+passes a folder to the running window and ends.
+
+**Fix (fork adaptations).**
+- `settings.rs`: `parse_lenient` first tries the file as a whole (default table + file values, one
+  deserialization) and falls back to the old key-by-key loop only when that fails; the dock-part-off
+  rule and `parts_unnamed_in_old_file` are kept. `load_readonly` uses `load_followed_with(false)` and
+  no longer builds the table. The upstream `installer::startup` half was deliberately not applied:
+  this fork has no `dismissed_update` setting, `startup()` reads no settings at all, and the updater
+  stays off (`installer::STINGER_FORK`, SF-003/SF-004).
+- `lib.rs`: `FolderChecks` starts one bounded check per extra folder and reads them in the order given
+  against one 2 s deadline; the window opens while they run. The forwarded branch sends the first
+  folder at once and the others when known; the primary branch sends them from a worker thread.
+- `places.rs` + `folder_view.rs`: `Places::first_recent` reads the recent items 3 s after start, or at
+  once when Home opens (`ensure_recent`); `cloud_done`/`extras_loaded` and a `refresh_seq` generation
+  guard keep the jump list and the sidebar from seeing an older refresh's cloud snapshot. Resolved
+  `.lnk` targets are cached by the link's own mtime (`LINK_TARGETS`, `cached_target`) so a new window
+  does not reopen every link. The fork has no `recent_removed`/`recent_without` (SF-029 does not add
+  them): the list is read with `load_recent` as it is, and the fork's `recent_probe_allowed` rule is
+  unchanged.
+- `last_window.rs`: 20 s after the last window closes, with no window opened again, the working set is
+  trimmed on a background thread (the same delay DirectLook uses).
+- `build.rs`: `/DELAYLOAD` for the libraries the window itself uses first, for the `stingerfiles`
+  binary only (upstream's bin is `rustyfiles`); only for the MSVC target. dumpbin shows 42 of the
+  linked libraries delayed, 0 before.
+
+**Files (6).** `crates/rf-app/src/settings.rs`, `crates/rf-app/src/lib.rs`,
+`crates/rf-app/src/places.rs`, `crates/rf-app/src/folder_view.rs`,
+`crates/rf-app/src/last_window.rs`, `crates/rf-app/build.rs`. No new dependency, no `Cargo.lock`
+change, no `cargo fmt`, no workflows.
+
+**Tests (2026-12-17, offline, locked).** `cargo check -p rf-app --lib --tests` exit 0.
+`settings::dock_tests::whole_file_fast_path_agrees_with_the_key_by_key_loop` (fast path equals a
+round trip; one bad key still falls back alone; a file with `dock_enabled = true` and no part names
+holds the parts off and keeps the reserve), `folder_checks_tests::
+folders_come_in_order_and_shares_that_do_not_answer_cost_the_limit_once` (three unanswering paths
+cost one limit), `places::link_cache_tests::a_link_is_read_once_until_it_is_written_again` (mtime
+reuse, rewritten link, a link that named nothing), `last_window::tests` — pass. Full regression is
+deferred to the end of SF-029, as for SF-029-A.
+
+**Measurements (2026-12-17, same machine, isolated profile per run, `RUSTYFILES_MULTI_INSTANCE=1`,
+`RUSTYFILES_NO_INDEX=1`, `RUSTYFILES_TRACE_START=1`; "before" is the SF-029-A Release binary,
+"after" the final Release of this change; 5 valid runs each, median, window opened per trace).**
+- One folder: 469 → 457 ms (ranges overlap: 430–937 before including one 937 outlier, 421–477
+  after); working set 83 → 81 MB. The single-folder start change is within run-to-run noise.
+- `one \\192.0.2.1\share two`: 2475 → 465 ms (2448–2480 before, 447–478 after); the window opens
+  before the share is known, the unreachable folder is passed over, the tabs come in order (`two`
+  active in the check).
+- Forwarded launch (second copy hands its folder over and ends): 4075 → 4072 ms, CPU median 62 → 62
+  ms — unchanged. The fork's forwarded branch waits out its pre-existing 4 s
+  `shell_window::wait_for_select` (Show in folder), which dominates; with `RUSTYFILES_INSTANCE=1`
+  (no shell-select wait) 29 → 28.5 ms, CPU 0–16 ms on both, i.e. the delay-load gain (upstream: 12 ms,
+  216 → 142 Mcycles) is below this harness's 15.6 ms timer granularity and is not demonstrated here.
+- Tray: after closing the last window, working set 84 → 5 MB after 26 s; the before binary stays at
+  86 MB. The test instance ended through an ordinary message-loop exit, no kill, no leftovers.
+- `--state` (service path) exits in 210 ms on the delayed-load binary; GUI smoke test opens a window
+  and closes cleanly.
+
+**Release.** `cargo build --offline --locked --release -p rf-app --bin stingerfiles -j 2` (once for
+the accepted candidate, exit 0, only pre-existing warnings), `target\release\stingerfiles.exe`
+59,291,648 bytes, SHA-256 `CE447107CBE782BC356FAD9E9235EF8FB5ACEA59FCDE004BEAB4149D04D9A807`.
+Not installed; the user's running instance and `stinger-monitor.exe` were not touched; no push.
+
+**Review.** Independent read-only review of the six-file diff: no blockers. Should-fix 1 (a stale
+`refresh` completion could overwrite newer cloud entries / `extras_loaded`) fixed with
+`refresh_seq`; should-fix 2 (this entry and the changelog) closed here. Known limits, accepted:
+`.lnk` mtime has filesystem granularity (a link rewritten with the same mtime would keep its cached
+target); one detached thread per extra command-line folder; `retain` drops cached links outside the
+top 90 (only a reread); the delay-load service paths beyond `--state`/forwarded and ARM64 were not
+built or smoke-tested.
+
+**Not verified.** ARM64 build; Windows 10 (this machine is Windows 11); all delay-load service paths
+(`--pick`, `--shell`, dock); the forwarded-launch CPU gain (below timer granularity).

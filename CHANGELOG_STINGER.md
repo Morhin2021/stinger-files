@@ -390,3 +390,14 @@ on top.
   is spelled with `..`, a junction, a `subst` or mapped drive, or an 8.3 name, and a Move no
   longer creates the destination folder before the refusal (upstream 0fb4c22c, issue 3283;
   the fork's Resume, journal, cancel and Undo rules of SF-024–SF-028 are unchanged).
+- SF-029-B (local): starts are faster. Extra folders on the command line are checked side by side
+  against one 2 s deadline while the window opens, so an unreachable share no longer holds it back
+  (measured 2475 → 465 ms with one dead share); the recent items are read 3 s after start or when
+  Home opens, and a new window reuses resolved shortcut targets by the link's own time; the settings
+  file is parsed once, and the readonly load no longer builds a table it drops; 20 s after the last
+  window closes the tray process gives its working set back (84 → 5 MB, it stayed at 86 MB before);
+  and the main binary delay-loads 42 of its libraries, so a start that only hands a folder to the
+  running window does not map them (upstream 1f682b7a, 9d79e70e, c0f8353c, 1b1df2ca, 22cfea3d,
+  3f5e75aa; the fork's updater stays off and its `startup()` still reads no settings). The
+  single-folder start change is within run-to-run noise (469 → 457 ms median), the forwarded launch
+  is unchanged because the fork's own 4 s "Show in folder" wait dominates it.

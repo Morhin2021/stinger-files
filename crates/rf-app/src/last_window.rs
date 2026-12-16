@@ -47,6 +47,17 @@ pub(crate) fn settle(cx: &mut App, switcher_preview: bool) {
         Next::StayInBackground => {
             let s = cx.global::<crate::settings::Settings>().clone();
             std::thread::spawn(move || s.save());
+            // SF-029-B (upstream 22cfea3d): The pages the last window's folder, pictures and image cache filled stay in the working set
+            // until Windows is short of memory, so the tray process idled at that window's peak instead of the small figure it promises
+            // (the same cause as DirectLook's issue 440). With no window opened again for a while they go back; the 20 s is DirectLook's.
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(std::time::Duration::from_secs(20)).await;
+                let still_idle = cx.update(|cx| !crate::workspace::any_main_window(cx) && !crate::shell::desktop::window_open(cx));
+                if still_idle {
+                    cx.background_executor().spawn(async { rf_win::memory::trim_working_set() }).await;
+                }
+            })
+            .detach();
         }
         _ => crate::quit_when_idle(cx),
     }
