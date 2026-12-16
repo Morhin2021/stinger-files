@@ -1423,3 +1423,15 @@ background-job and Undo messages that were also missing). `scripts/i18n_check.py
 English fallback before this change and the Russian dialog after it; the classic native menu
 rows were already Russian. The Release build is rebuilt once because locale files are embedded
 at build time.
+
+The rebuilt Release (2026-12-17, after the locale change, commit `7ac8890b`) is
+`target\release\stingerfiles.exe` 60,254,720 bytes, SHA-256
+`4B798F368D8FF4BF8C632DF1FEB1474AC24421C586BE9C39BA8BF74BEAC7E5D9`. It was installed
+with `scripts\install-stinger.ps1 -NoBuild` into `%LOCALAPPDATA%\Programs\Stinger Files`
+(rollback slot `backups\20261217-001516-3054880`, external backup
+`%TEMP%\opencode\SF028-install-backup-20261217-001505`). The working profile
+`%APPDATA%\stingerfiles` was not reset: only `open = true` became `open = false` in
+`[menu]`. GUI acceptance on isolated `ru-RU` profiles confirmed the Russian extract dialog
+and its submenu, the classic native menu (`always_classic = true`), and a copy of the working
+profile without the standalone "Открыть" row; details in BENCHMARKS.md and
+STINGER_PROGRESS.md.

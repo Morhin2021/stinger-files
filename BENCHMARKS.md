@@ -1107,3 +1107,55 @@ scripts `scenario_extract.py`, `scenario_menu7000.py`; logs `extract.log`, `menu
 Limits: the long menu job holds the STA thread while it builds (ordinary STA calls queue
 behind it; accepted and documented in CUSTOMIZATIONS.md); the classic native menu path was
 not exercised in the GUI run (only the Fluent menu and its dialog); ARM64 was not built.
+
+### SF-028-D — Russian extract dialog, classic menu and installed Release, 2026-12-17
+
+`scripts/i18n_source.py` refreshed `crates/rf-app/locales/_source.json` (20 new texts, 8 of
+them from SF-028; 2647 -> 2667 keys) and `scripts/i18n_merge.py ru-RU` accepted 20 Russian
+translations (0 rejected, 0 warnings, 0 missing); `scripts/i18n_check.py ru-RU` ok;
+`scripts/i18n_source.py --check` clean (46 locales without the new texts). Commit `7ac8890b`.
+Release rebuilt once after the locale change (`cargo build --offline --locked --release -p
+rf-app --bin stingerfiles -j 2`, exit 0 in 6 m 10 s, log
+`%TEMP%\opencode\SF028-rebuild.log`): `target\release\stingerfiles.exe` 60,254,720 bytes,
+SHA-256 `4B798F368D8FF4BF8C632DF1FEB1474AC24421C586BE9C39BA8BF74BEAC7E5D9`;
+`rustyfiles_dialog.dll` SHA-256 `839A63A630A97FFD072EEBB5DEA74365F5FCCF8C0A7134E0949B5148F2928D3F`
+(version 1.1.3); `directlook.exe` `CDB92841...` and `rustyfiles-shellguard.exe` `CF90852E...`
+unchanged.
+
+GUI acceptance on isolated profiles (`%TEMP%\opencode\SF028-acceptance`, installed
+`stingerfiles.exe`, logs `ru_before.log`, `ru_after.log`, `classic_before.log`,
+`classic_after.log`, `profile.log`):
+
+- Russian extract dialog (`language = "ru-RU"`): before the fix 8 SF-028 strings fell back to
+  English ("Extract archive", "Extraction mode", "Own folder", "Directly", "Smart",
+  "Existing files are kept", the full-path hint, the menu row "Extract…"); after the fix the
+  dialog reads "Извлечь архив", "3 элементов • Существующие файлы сохраняются", "Режим
+  извлечения", "В свою папку", "Напрямую", "Умно", "Обзор", "Открыть папку после извлечения",
+  "Извлечь", "Отмена". Validation errors: "Укажите место назначения", "Папка назначения должна
+  быть полным путём, например D:\Pictures", "Место назначения не является папкой: файл с таким
+  именем уже существует". Extracting into `target` created `one\alpha.txt`, `two\beta.txt`,
+  `three\sub\gamma.txt`; the Fluent submenu shows "Извлечь сюда", "Умное извлечение", "Извлечь
+  каждый в отдельную папку", "Извлечь…".
+- Classic native menu (`#32768`, `always_classic = true`, `ru-RU`): opens; on 3 zips the rows
+  are "Извлечь сюда", "Умное извлечение", "Извлечь каждый в отдельную папку", "Извлечь в…"
+  (then system/third-party rows); on 1 zip "Извлечь в папку: one\". Clicking "Извлечь в…"
+  opens the Russian extract dialog; Escape closes it without a crash.
+- Copy of the working profile (installed binary, `multi-instance`, `directlook_enabled=false`,
+  `run_in_background=false`; `language = "system"`, `[menu] open = false`,
+  `always_classic = false`, WinRAR/Text Utils Pack/Sublime pinned): the Fluent menu shows
+  "Извлечь", "Открыть с помощью", "Копировать путь", "Сжать", "Метки", "Массовое
+  переименование...", Text Utils Pack, "Open with Sublime Text", WinRAR, "Показать больше
+  вариантов"; standalone "Открыть" row: none.
+
+Installation (2026-12-17): external pre-install backup
+`%TEMP%\opencode\SF028-install-backup-20261217-001505` (22 files, `SHA256.json`,
+`PRE_STATE.json`); user instance closed via `\x01quit` on the search pipe (only
+`stinger-monitor.exe` PID 8408 remained); `install-stinger.ps1 -NoBuild` exit 0, rollback slot
+`backups\20261217-001516-3054880` (all 8 hashes verified, previous `stingerfiles.exe`
+`6A7A71B0...` and `rustyfiles_dialog.dll` `2D19C0F5...`); installed 4/4 files match
+`target\release`; `install-stinger.json` installed `2026-12-17T00:15:18+07:00`, no
+`pending-*`; ARP `Stinger.Files` 1.1.3 and Start-menu shortcut target verified. Working
+profile: `open = true` -> `open = false` pointwise (only change before first launch); after the
+user app launched on the new binary only `starts` (100 -> 101), `session_tabs` and
+`session_panes` changed. Limits: desktop shortcut not verified; ARM64 not built; the user's
+running instance (PID 18860, `directlook.exe` PID 3168) was not closed or restarted.

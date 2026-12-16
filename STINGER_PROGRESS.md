@@ -1380,3 +1380,58 @@ SHA-256 `125A7CC60038CB299643C55C2ADA2CBCBCE8BFEBC22D5C79884491A0EE0F0747`.
 (Shift/настройка) с `extract_dialog` проверено только кодом/ревью; ARM64 и установка не
 проверялись. Push не выполнялся; `stinger-monitor.exe` и установленный пользовательский
 экземпляр не затрагивались.
+
+## SF-028-D — русский диалог распаковки, классическое меню и контролируемая установка (2026-12-17)
+
+Причина: список исходных текстов локалей отставал с SF-025-B, 8 строк SF-028 (диалог
+распаковки и строка меню) отсутствовали в `_source.json` и `ru-RU.json`, поэтому в русском
+интерфейсе показывались по-английски. Исправление: `scripts/i18n_source.py` (2647 → 2667
+ключей, 20 новых текстов, 0 gone/reworded/rekeyed), `scripts/i18n_merge.py ru-RU ru_part.json`
+(20 переводов принято, 0 отклонено, 0 предупреждений, 0 недостающих), `i18n_check.py ru-RU` ok,
+`i18n_source.py --check` чист (46 локалей без новых текстов). Локальный коммит `7ac8890b`
+(«Russian texts for the new extract dialog»): `_source.json`, `ru-RU.json`, `CUSTOMIZATIONS.md`
+(SF-028-D), `CHANGELOG_STINGER.md`. Release пересобран один раз после смены локалей:
+`cargo build --offline --locked --release -p rf-app --bin stingerfiles -j 2` — exit 0 за
+6 м 10 с (лог `%TEMP%\opencode\SF028-rebuild.log`), `target\release\stingerfiles.exe`
+60 254 720 байт, SHA-256 `4B798F368D8FF4BF8C632DF1FEB1474AC24421C586BE9C39BA8BF74BEAC7E5D9`;
+`rustyfiles_dialog.dll` `839A63A630A97FFD072EEBB5DEA74365F5FCCF8C0A7134E0949B5148F2928D3F`
+(1.1.3); `directlook.exe` `CDB92841…` и `rustyfiles-shellguard.exe` `CF90852E…` без изменений.
+
+Приёмка в GUI на изолированных профилях (`%TEMP%\opencode\SF028-acceptance`, установленный
+бинарь; логи `ru_before.log`, `ru_after.log`, `classic_before.log`, `classic_after.log`,
+`profile.log`):
+- Русский диалог (`language = "ru-RU"`): до фикса 8 строк SF-028 падали на английский
+  («Extract archive», «Extraction mode», «Own folder», «Directly», «Smart», «Existing files
+  are kept», полный путь, «Extract…»); после фикса — «Извлечь архив», «3 элементов •
+  Существующие файлы сохраняются», «Режим извлечения», «В свою папку», «Напрямую», «Умно»,
+  «Обзор», «Открыть папку после извлечения», «Извлечь», «Отмена»; ошибки — «Укажите место
+  назначения», «Папка назначения должна быть полным путём, например D:\Pictures», «Место
+  назначения не является папкой: файл с таким именем уже существует»; распаковка в `target`
+  создала `one\alpha.txt`, `two\beta.txt`, `three\sub\gamma.txt`; подменю Fluent — «Извлечь
+  сюда», «Умное извлечение», «Извлечь каждый в отдельную папку», «Извлечь…».
+- Классическое нативное меню (`#32768`, `always_classic = true`, `ru-RU`): открывается; на 3
+  zip — «Извлечь сюда», «Умное извлечение», «Извлечь каждый в отдельную папку», «Извлечь в…»
+  (далее системные/сторонние строки); на 1 zip — «Извлечь в папку: one\»; клик по «Извлечь в…»
+  открывает русский `extract_dialog`, Escape закрывает без падения.
+- Копия рабочего профиля (установленный бинарь, `multi-instance`, `directlook_enabled=false`,
+  `run_in_background=false`; `language = "system"`, `[menu] open = false`,
+  `always_classic = false`, WinRAR/Text Utils Pack/Sublime закреплены): Fluent-меню показывает
+  «Извлечь», «Открыть с помощью», «Копировать путь», «Сжать», «Метки», «Массовое
+  переименование...», Text Utils Pack, «Open with Sublime Text», WinRAR, «Показать больше
+  вариантов»; отдельной строки «Открыть» нет.
+
+Установка (2026-12-17): внешний pre-install бэкап
+`%TEMP%\opencode\SF028-install-backup-20261217-001505` (22 файла, `SHA256.json`,
+`PRE_STATE.json`); пользовательский экземпляр закрыт штатно (`\x01quit` в search-pipe),
+остался только `stinger-monitor.exe` PID 8408; `install-stinger.ps1 -NoBuild` — exit 0, слот
+отката `backups\20261217-001516-3054880` (все 8 хэшей проверены; прежние `stingerfiles.exe`
+`6A7A71B0…` и `rustyfiles_dialog.dll` `2D19C0F5…`); установленные 4/4 файла совпадают с
+`target\release`; `install-stinger.json` installed `2026-12-17T00:15:18+07:00`, `pending-*`
+нет; ARP `Stinger.Files` 1.1.3 и ярлык Start Menu проверены. Рабочий профиль
+`%APPDATA%\stingerfiles` не сбрасывался: точечно `open = true` → `open = false` в `[menu]`;
+после автозапуска приложения на новом бинаре изменились только `starts` (100 → 101),
+`session_tabs` и `session_panes = []`.
+
+Ограничения: ярлык рабочего стола не проверялся; ARM64 не собирался; запущенный экземпляр
+пользователя (PID 18860, `directlook.exe` PID 3168) не закрывался и не перезапускался; push
+не выполнялся.
