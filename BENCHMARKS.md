@@ -1233,3 +1233,45 @@ Not measured: Windows 10 (this machine is Windows 11; the Windows 10 flag path i
 ARM64 build, full regression (deferred to the end of SF-029). A permanently grey non-plain row keeps the
 Windows 11 poll at its 600 ms cap per menu (upstream behaviour), and a hung packaged-app handler was not
 reproduced here (covered by unit test).
+
+## SF-029-D — the index file untouched by position saves, position in `.rfpos`, quiet non-journal drives (2026-12-17)
+
+Conditions: Windows 11 build 26200; one fresh isolated profile per run (`RUSTYFILES_CONFIG_DIR`,
+`RUSTYFILES_MULTI_INSTANCE=1`, `RUSTYFILES_INDEX=1`, `RUSTYFILES_INDEX_ROOTS` = a synthetic tree under
+`%TEMP%\opencode\SF029D\fixture\tree`: 200 folders × 250 files = 50 000 files, 50 201 entries;
+`RUSTYFILES_INDEX_IDLE_SECS=1`, `RUSTYFILES_NO_DOCK=1`, unique `RUSTYFILES_INSTANCE`, `RUST_LOG=info`);
+the same base index (1 255 951 bytes, no `.rfpos`) copied into each profile before the start; 420 s
+idle each; one instance at a time; closed with `WM_CLOSE` and exit confirmed; the user's running
+instance (PID 18860) untouched and not counted. "Before" = SF-029-C Release (`79E8C23D…D74F`), "after" =
+the measured Release of SF-029-D (`38DAEB8E…923F4`; the final build `AB036529…32C0` differs only in 24
+bytes of PE metadata — header timestamp/checksum and debug directory — code byte-for-byte identical). Harness `%TEMP%\opencode\SF029D\index_bench.py` and JSON
+logs (`pre.log`, `run-before.log`, `run-after.log`, `run-func.log`, `run-func2.log`, `run-oldcompat.log`),
+not in the repository. One run each.
+
+| Case (420 s, count of the index dir watched every second) | Before | After |
+|---|---|---|
+| Index file (1 255 951 bytes) modified after the start save | 6 times (65, 125, 185, 245, 305, 365 s; 16-byte in-place writes) | 0 times |
+| `.rfpos` (64 bytes) created/rewritten | — | 1 at 305 s, 1 at close |
+| Process write volume / write calls (incl. the same start save of 1 255 951 bytes) | 1 258 557 B / 28 | 1 258 719 B / 26 |
+| CPU (user+system, process) | 3.984 s | 1.844 s |
+| RSS / private (end of run) | 94 539 776 / 88 674 304 B | 91 840 512 / 87 814 144 B |
+| Log: loaded / catch-up 0 folders / walk / lost journal | 50 201 / yes / no / no | 50 201 / yes / no / no |
+| Exit / killed / leftovers | 0 / no / none | 0 / no / none |
+
+The write volumes are close because both runs write the whole index once at 5 s (the existing start
+save after catch-up); the measured change is the minute tick: 6 × 16 bytes in place in the index file
+before (its date changed every minute) versus two 64-byte `.rfpos` writes in a separate file after.
+CPU and RAM are single runs and include the same UI startup; the CPU difference (2.1 s) is larger than
+the tick's own cost and is not claimed as a causal gain. The `.rfpos` saves fall at 305 s (5 minutes
+after the follow thread starts) and at close.
+
+Functional checks (after binary, same harness, 45 s / 20 s runs): profile from the measured run (index
++ `.rfpos`) with one file deleted from the tree while closed → loaded 50 201 entries, caught up from the
+change journal with 1 folder listed again (0.00 s), whole save at 5 s removed the old `.rfpos`, close
+wrote a new `.rfpos`; the next start loaded 50 200 entries, 0 folders listed again. The SF-029-C binary
+started on that profile (index + `.rfpos`): loaded 50 200 entries, caught up 0 folders, ignored the
+`.rfpos`, no walk. The base index without `.rfpos` loaded in the new binary in the measured run.
+
+Not measured: other filesystems (the non-journal no-rewrite path is covered by the unit test
+`an_unchanged_index_with_no_journal_is_not_written_again` only), a failed whole save, the content-hash
+cost at millions of entries, Windows 10, ARM64, full regression (deferred to the end of SF-029).

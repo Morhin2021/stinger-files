@@ -412,3 +412,13 @@ on top.
   "Song.zip"") is now one command whatever file it names, so hiding it holds for every file (upstream
   603c32d0). Menu sessions stay on the thread that built them (SF-013), and the long-selection menu
   behaviour of SF-028 is kept.
+
+- SF-029-D (local): an unchanged index is no longer touched every minute. The change journal position
+  now lives in a 64-byte `.rfpos` file beside the index and is saved every five minutes instead of
+  every 60 seconds, so a quiet drive's index file keeps its date (the reported "6 MB written a
+  minute", issue 2145: before, the index file's date changed 6 times in 7 minutes, after not at
+  all); the small file is refused when torn, foreign, older than the index or from a different index
+  content (upstream 8b28f9ef, a64eda72). An index of a drive with no change journal (FAT/exFAT, a
+  share) is no longer rewritten when nothing changed (upstream bfefea42). The whole-save interval
+  stays at 10 minutes (the fork's value; upstream raises it to 30) and `.rfidx` files stay
+  compatible in both directions.

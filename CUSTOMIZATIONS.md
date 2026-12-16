@@ -1753,3 +1753,121 @@ behind a menu or the clipboard, but still queue behind each other.
 `query_flags_…(…, false)` only); ARM64 build; full regression (deferred to the end of SF-029); the packaged
 "Ask M365 Copilot" hung-handler case (not reproduced; covered by a unit test); `Text Utils Pack` identity
 (verified only by its menu label).
+
+## SF-029-D — the journal position in a file of its own, saved every five minutes; a quiet non-journal drive left alone (local)
+
+Upstream `8b28f9ef`, `a64eda72`, `bfefea42`, adapted to the fork (base v1.1.3, HEAD `603f12db` before
+this change; follows SF-029-C). Keeps the `.rfidx` v2 format, the change-journal catch-up, search and
+the fork's updater rules (SF-003/SF-004).
+
+**Cause.** (1) Every minute the indexer wrote the change journal position into the saved index file
+itself (16 bytes in place): the file's date changed every minute even when nothing on the drive had
+changed, which reads as "6 MB written a minute" (issue 2145). (2) On a drive with no change journal
+(FAT/exFAT, a share) the same save rewrote the whole index file although the index had not changed.
+
+**Fix (fork adaptations).**
+- `crates/rf-win/src/nameindex.rs`: the position between two whole saves lives in a 64-byte file of its
+  own beside the index (`Index::position_file(path)` = `path.with_extension("rfpos")`, magic
+  `RFPOS\0\0\x01`): the three counts, the journal id and next record, a content hash (FNV-1a over
+  `parent`, `name_id`, `flags`, the arrays a search reads) and a checksum over the first 56 bytes.
+  `save_position()` only reads the index file's header (counts + journal id), writes the position to
+  `.rfpos.tmp` and renames it over; an index with no journal returns `Ok(true)` without writing
+  anything (so a quiet FAT/exFAT/share index is no longer rewritten), and a file whose shape or
+  journal id doesn't match returns `Ok(false)`, which makes `indexer::save` write the index whole.
+  `save()` removes the `.rfpos` before renaming the new index over, so the two never disagree.
+  `load()` applies the `.rfpos` only when it is whole (length, magic, checksum), matches the index's
+  counts, journal id and content hash, and is not older than the index file; otherwise the position
+  embedded in the index file stands. The content hash is the review fix: a deletion or a rename keeps
+  all three counts equal, so without it a `.rfpos` written after a whole save that failed, or from a
+  shutdown racing a refresh, would claim a journal position the index file does not hold and the
+  change would stay unseen until the journal loses the record. The index file itself is read, never
+  written, by a position save.
+- `crates/rf-win/src/indexer.rs`: `POSITION_EVERY = 5 min` (upstream `a64eda72`) replaces the 60 s
+  tick for an unchanged index's position save in both `follow()` and `follow_journal()`. The whole-save
+  interval is deliberately kept at 600 s (the fork's value; upstream `a64eda72` raises its own to 30
+  min) so an index whose change journal can't tell is still written within 10 minutes. `Slot` gained
+  `saving: Mutex<()>` taken at the top of `save()`: a shutdown's save and a follow thread's save of
+  the same slot no longer write the shared temp and `.rfpos` files at once (review fix). When a whole
+  `ix.save` fails, `changed_since_save` is set true again so the next save retries the whole file
+  instead of only moving the position file (review fix).
+
+**Files (2).** `crates/rf-win/src/nameindex.rs`, `crates/rf-win/src/indexer.rs`. No new dependency,
+no `Cargo.lock` change, no `cargo fmt`, no workflows.
+
+**Tests (2026-12-17, offline, locked).** `cargo check -p rf-win --lib --tests` exit 0 (only
+pre-existing warnings). `cargo test -p rf-win --lib -- nameindex::tests --test-threads=1`: 20 passed,
+1 ignored (`index_memory`) — new: `an_unchanged_index_with_no_journal_is_not_written_again` (a no-journal
+index of the same shape returns `Ok(true)`, nothing written; one new entry returns `Ok(false)`),
+`position_saves_leave_the_index_file_untouched` (bytes and modified time of the index file unchanged
+after five position saves; `load` reads the position from `.rfpos`),
+`a_bad_position_file_is_ignored` (cut short, a flipped byte, another journal's id, another index's
+counts or content, older than the index file — the embedded position stands; the right one is taken),
+`a_whole_save_replaces_the_position_file` (`.rfpos` gone after a whole save, shape change refused),
+`a_position_file_of_a_changed_index_with_the_same_counts_is_ignored` (a removed entry's flag changes
+the hash with the counts equal: the position is written but refused at load until the index is saved
+whole); `catches_up_from_the_change_journal` also removes the `.rfpos` its position save made.
+`cargo test -p rf-win --lib -- indexer::tests --test-threads=1`: 5 passed (including
+`a_start_that_catches_up_from_the_journal_saves_and_searches`). Full regression is deferred to the end
+of SF-029.
+
+**Measurements (2026-12-17, Windows 11 build 26200, one fresh isolated profile per run,
+`RUSTYFILES_MULTI_INSTANCE=1`, `RUSTYFILES_INDEX=1`, `RUSTYFILES_INDEX_ROOTS` = a synthetic tree of
+200 folders × 250 files (50 000 files, 50 201 entries), `RUSTYFILES_NO_DOCK=1`, index from the same
+base file (1 255 951 bytes, no `.rfpos`) copied into each profile, 420 s idle each, one instance at a
+time, closed gracefully with `WM_CLOSE`; "before" = SF-029-C Release `79E8C23D…D74F`, "after" =
+the measured Release of this change `38DAEB8E…923F4` (the final build, SHA-256 `AB036529…32C0`,
+differs from it in 24 bytes of PE metadata only — header timestamp/checksum and the debug
+directory — every code byte is identical; see Release); harness, fixture and JSON logs in
+`%TEMP%\opencode\SF029D\`, not in the repository; details and table in `BENCHMARKS.md`).**
+- Index file modified after the start save (first 7 minutes): 6 times before (at 65, 125, 185, 245,
+  305, 365 s, every 60 s, 16 bytes in place) → 0 times after. After: the index file is untouched after
+  the initial whole save at 5 s; a 64-byte `.rfpos` appears at 305 s and is rewritten once at close.
+- Writes to the volume in 420 s (psutil, whole process, including the same 1 255 951-byte start save
+  on both): 1 258 557 bytes / 28 write calls before → 1 258 719 bytes / 26 calls after. The two are
+  within tens of bytes of each other because the start save dominates; the difference is what the
+  minute walk did to the index file (6 × 16 bytes in place, changing its date) versus two 64-byte
+  `.rfpos` writes in a separate file.
+- CPU (user + system, whole process, single run each): 3.984 s before → 1.844 s after. RAM at the end:
+  RSS 94 539 776 → 91 840 512 bytes (90.2 → 87.6 MiB), private 88 674 304 → 87 814 144 (84.6 → 83.7
+  MiB). Both runs: index loaded (50 201 entries), caught up from the change journal with 0 folders
+  listed again, no walk, no lost journal, exit 0, no leftover processes; the user's running instance
+  (PID 18860) untouched.
+- Functional checks (after binary): with the `.rfidx` replaced by the profile from the measured run
+  (index + `.rfpos`) and one file deleted from the tree while the app was closed, the start loaded
+  50 201 entries, listed the one changed folder again from the change journal (0.00 s), saved the index
+  whole at 5 s (removing the old `.rfpos`) and wrote a new `.rfpos` at close; the next start loaded
+  50 200 entries with 0 folders listed again. An index of 50 200 entries with a `.rfpos` beside it was
+  loaded by the SF-029-C binary too (50 200 entries, 0 folders listed again; the old binary ignores
+  the `.rfpos`), and the base index without `.rfpos` loads in the new binary (the measured run).
+
+**Release.** `cargo build --offline --locked --release -p rf-app --bin stingerfiles -j 2` (exit 0,
+only pre-existing warnings; built after the two review fixes; after the review's comment fix in
+`nameindex.rs` it was built once more, 24 PE metadata bytes differ and no code byte), `target\release\stingerfiles.exe`
+59 609 600 bytes, SHA-256 `AB0365297CCBF0CAA15165D0B63D2CBEE1A897D0A054F1B51B847165E3DD32C0` (the measured build
+was `38DAEB8EB6ECC2C59755C900B2AF00874E801E8FD9BFC74C5DF372E6A3E923F4`, same size, byte-for-byte identical code).
+Not installed; no push.
+
+**Review.** Two rounds of independent read-only static review (non-empty; the reviewer had no shell,
+so it could not run tests, `git diff --check` or read the upstream patches). First round: no blockers;
+should-fix 1 — the `.rfpos` identity was only counts + journal id, so a count-preserving change could
+be masked by a newer position after a failed whole save or a shutdown racing `catch_up_locked`; fixed
+with `content_hash`, the 64-byte format and a test; should-fix 2 — concurrent saves of one slot shared
+the temp and `.rfpos` paths; fixed with `Slot::saving`. Follow-up round confirmed both fixes complete
+and no new defect, and pointed at the stale `pos_checksum` "first 48 bytes" comment (now 56). Known
+limits, accepted: a crash between the temp write and the rename leaves a `*.rfpos.tmp` or `*.tmp` in
+the config directory (never read; harmless); removing a `.rfidx` by hand leaves its `.rfpos` (ignored
+because `load` reads no position for a missing index); a journal id of 0 is treated as "any" in
+`save_position`/`read_position` (unreachable with the current `save`); the "not older than the index"
+check compares modified times with the volume's granularity (a tie can only let a position through
+whose content hash and counts match the index); the hash hashes 9 bytes per entry on each position
+save and on each load with a `.rfpos` (negligible at the 50 000-file fixture; an estimate of ~0.1–0.3 s
+at 6.5 million entries, not measured here); `stop()` still saves while holding the service lock
+(pre-existing shape, bounded by one index write).
+
+**Not verified.** Windows 10 (this machine is Windows 11); ARM64 build; a real crash between the temp
+write and the rename (covered by unit tests for torn/absent files, not reproduced in a process kill);
+a failed whole save on a full disk (covered by code inspection and the retry flag, not injected);
+the content-hash cost at millions of entries (only the 50 000-file fixture was measured); full
+regression (deferred to the end of SF-029).
+
+**Next step.** SF-029-E not started; full regression and push at the end of SF-029.

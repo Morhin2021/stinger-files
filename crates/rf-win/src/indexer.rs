@@ -35,6 +35,9 @@ struct Slot {
     index: RwLock<Option<Index>>,
     state: AtomicU8,
     dirty: Mutex<HashSet<PathBuf>>,
+    /// One save at a time: [`stop`] saves while a follow thread may be saving too, and two saves
+    /// of one slot would write the same temp file at once (SF-029-D review).
+    saving: Mutex<()>,
     changed_since_save: AtomicBool,
     /// Followed through the volume's change journal (NTFS) instead of a recursive watcher.
     journaled: bool,
@@ -151,6 +154,11 @@ fn idle_before_walk() -> Duration {
 /// (a watcher on a share may report nothing at all), so this is what keeps its index honest.
 const RESCAN_NETWORK: Duration = Duration::from_secs(30 * 60);
 
+/// How often an unchanged index's journal position is saved (64 bytes in a file of its own beside the index, not the index file:
+/// issue 2145). Every five minutes: a crash then re-reads at most that much of the change journal, and a quiet drive is written
+/// twelve times an hour instead of sixty (SF-029-D; upstream a64eda72).
+const POSITION_EVERY: Duration = Duration::from_secs(5 * 60);
+
 /// Time since the last keyboard or mouse input in this session.
 fn idle_for() -> Duration {
     use windows::Win32::System::SystemInformation::GetTickCount;
@@ -216,6 +224,7 @@ pub fn start(roots: Vec<PathBuf>, dir: PathBuf) {
             index: RwLock::new(None),
             state: AtomicU8::new(State::Building as u8),
             dirty: Mutex::new(HashSet::new()),
+            saving: Mutex::new(()),
             changed_since_save: AtomicBool::new(false),
             journaled,
             spinning,
@@ -257,8 +266,11 @@ pub fn stop() {
 }
 
 fn save(slot: &Slot) {
+    // (a shutdown's save and a follow thread's save of the same slot wait for each other: they
+    // share the temp files and the .rfpos file — SF-029-D review)
+    let _one = slot.saving.lock();
     if !slot.changed_since_save.swap(false, Ordering::Relaxed) {
-        // unchanged: only the journal position moves on (16 bytes, not the whole file); a file
+        // unchanged: only the journal position moves on (64 bytes in the .rfpos file beside the index, not the index file); a file
         // that doesn't match the index is written whole below
         match slot.index.read().as_ref().map(|ix| ix.save_position(&slot.file)) {
             None | Some(Ok(true)) => return,
@@ -278,6 +290,9 @@ fn save(slot: &Slot) {
     if let Some(ix) = slot.index.read().as_ref() {
         if let Err(e) = ix.save(&slot.file) {
             log::info!("indexer: saving {}: {e}", slot.file.display());
+            // the whole file wasn't replaced: the change is still unsaved, so the next save must
+            // write it whole and not only move a position file (SF-029-D review)
+            slot.changed_since_save.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -420,9 +435,9 @@ fn follow(slot: Arc<Slot>, cancel: &Arc<AtomicBool>) {
                 s2.rescanning.store(false, Ordering::Relaxed);
             });
         }
-        // the position alone every minute (a crash or a shutdown then costs little re-reading),
-        // the whole index at most every ten minutes when it changed
-        if !slot.changed_since_save.load(Ordering::Relaxed) && last_save.elapsed() > Duration::from_secs(60) {
+        // the position alone every few minutes (a crash or a shutdown then costs little re-reading),
+        // the whole index at most every ten minutes when it changed (fork: upstream keeps it 30 minutes)
+        if !slot.changed_since_save.load(Ordering::Relaxed) && last_save.elapsed() > POSITION_EVERY {
             save(slot.as_ref());
             last_save = Instant::now();
         } else if last_save.elapsed() > Duration::from_secs(600) {
@@ -591,7 +606,7 @@ fn follow_journal(slot: &Slot, cancel: &AtomicBool) {
                 unreadable = 0;
             }
         }
-        if !slot.changed_since_save.load(Ordering::Relaxed) && last_save.elapsed() > Duration::from_secs(60) {
+        if !slot.changed_since_save.load(Ordering::Relaxed) && last_save.elapsed() > POSITION_EVERY {
             save(slot);
             last_save = Instant::now();
         } else if last_save.elapsed() > Duration::from_secs(600) {
@@ -612,6 +627,7 @@ mod tests {
             index: RwLock::new(None),
             state: AtomicU8::new(State::Ready as u8),
             dirty: Mutex::new(HashSet::new()),
+            saving: Mutex::new(()),
             changed_since_save: AtomicBool::new(false),
             journaled: false,
             spinning: false,
@@ -716,6 +732,7 @@ mod tests {
             index: RwLock::new(None),
             state: AtomicU8::new(State::Building as u8),
             dirty: Mutex::new(HashSet::new()),
+            saving: Mutex::new(()),
             changed_since_save: AtomicBool::new(false),
             journaled: true,
             spinning: false,
