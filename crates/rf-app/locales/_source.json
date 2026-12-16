@@ -16011,5 +16011,125 @@
   "key": "Parçalara bölme ile arşiv sınırları birlikte kullanılamaz",
   "tr": "Parçalara bölme ile arşiv sınırları birlikte kullanılamaz",
   "en": "Archive limits cannot be used with volumes"
+ },
+ {
+  "id": "0d662ecf",
+  "key": "Durduruluyor…",
+  "tr": "Durduruluyor…",
+  "en": "Stopping…"
+ },
+ {
+  "id": "cc427479",
+  "key": "Arka planda sürdür",
+  "tr": "Arka planda sürdür",
+  "en": "Continue in background"
+ },
+ {
+  "id": "ff1a246b",
+  "key": "This job was saved by an older version: Undo will not be available after resuming.",
+  "tr": "This job was saved by an older version: Undo will not be available after resuming.",
+  "en": "This job was saved by an older version: Undo will not be available after resuming."
+ },
+ {
+  "id": "9fb256d2",
+  "key": "Undo is unavailable: this job was resumed from an older journal.",
+  "tr": "Undo is unavailable: this job was resumed from an older journal.",
+  "en": "Undo is unavailable: this job was resumed from an older journal."
+ },
+ {
+  "id": "2f4398dd",
+  "key": "Undo is partial: a source disappeared before it could be confirmed.",
+  "tr": "Undo is partial: a source disappeared before it could be confirmed.",
+  "en": "Undo is partial: a source disappeared before it could be confirmed."
+ },
+ {
+  "id": "d0ca6228",
+  "key": "Undo is partial: a destination could not be confirmed as ours and was left untouched.",
+  "tr": "Undo is partial: a destination could not be confirmed as ours and was left untouched.",
+  "en": "Undo is partial: a destination could not be confirmed as ours and was left untouched."
+ },
+ {
+  "id": "3ca83711",
+  "key": "Undo is partial: 1 item was changed or could not be verified and was left untouched.",
+  "tr": "Undo is partial: 1 item was changed or could not be verified and was left untouched.",
+  "en": "Undo is partial: 1 item was changed or could not be verified and was left untouched."
+ },
+ {
+  "id": "c0ab99e3",
+  "key": "Undo is partial: {n} items were changed or could not be verified and were left untouched.",
+  "tr": "Undo is partial: {n} items were changed or could not be verified and were left untouched.",
+  "en": "Undo is partial: {n} items were changed or could not be verified and were left untouched."
+ },
+ {
+  "id": "5b3bb327",
+  "key": "Undo removed the new item(s); replaced originals are not restored.",
+  "tr": "Undo removed the new item(s); replaced originals are not restored.",
+  "en": "Undo removed the new item(s); replaced originals are not restored."
+ },
+ {
+  "id": "a2b7fd7f",
+  "key": "Geri alınıyor:",
+  "tr": "Geri alınıyor:",
+  "en": "Undoing:"
+ },
+ {
+  "id": "406b5b59",
+  "key": "{n} öğenin taşındığı doğrulanamadı. Kaynağı ve hedefi kontrol edin.",
+  "tr": "{n} öğenin taşındığı doğrulanamadı. Kaynağı ve hedefi kontrol edin.",
+  "en": "Could not confirm the move of {n} item(s). Check the source and destination."
+ },
+ {
+  "id": "93957b82",
+  "key": "{n} item(s) could not be transferred because their destination could not be confirmed as part of this operation; they were left untouched.",
+  "tr": "{n} item(s) could not be transferred because their destination could not be confirmed as part of this operation; they were left untouched.",
+  "en": "{n} item(s) could not be transferred because their destination could not be confirmed as part of this operation; they were left untouched."
+ },
+ {
+  "id": "0d9ee41d",
+  "key": "Arşivden çıkar",
+  "tr": "Arşivden çıkar",
+  "en": "Extract archive"
+ },
+ {
+  "id": "2b0f59e6",
+  "key": "Çıkar…",
+  "tr": "Çıkar…",
+  "en": "Extract…"
+ },
+ {
+  "id": "37c1eaaf",
+  "key": "Çıkarma düzeni",
+  "tr": "Çıkarma düzeni",
+  "en": "Extraction mode"
+ },
+ {
+  "id": "4caa9ac9",
+  "key": "Kendi klasörü",
+  "tr": "Kendi klasörü",
+  "en": "Own folder"
+ },
+ {
+  "id": "7a086a73",
+  "key": "Doğrudan",
+  "tr": "Doğrudan",
+  "en": "Directly"
+ },
+ {
+  "id": "df47ef65",
+  "key": "Akıllı",
+  "tr": "Akıllı",
+  "en": "Smart"
+ },
+ {
+  "id": "61557058",
+  "key": "Mevcut dosyalar korunur",
+  "tr": "Mevcut dosyalar korunur",
+  "en": "Existing files are kept"
+ },
+ {
+  "id": "a9385c39",
+  "key": "Hedef klasör tam bir yol olmalı, örneğin D:\\Resimler",
+  "tr": "Hedef klasör tam bir yol olmalı, örneğin D:\\Resimler",
+  "en": "The destination folder must be a full path, e.g. D:\\Pictures"
  }
 ]

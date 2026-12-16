@@ -376,3 +376,8 @@ on top.
   and existing files are never overwritten. The duplicate "Open" row is off by default (its
   Settings switch stays). Measured on 7 000 zips: menu opens at once, WinRAR appears after
   ~18.8 s, UI latency below 5 ms.
+- SF-028 (local, Russian): the locale source list was brought up to date (20 texts
+  added since SF-025-B, 8 of them from the extract dialog) and `ru-RU.json` translated
+  for all 20: dialog title, layout rows, "existing files are kept", the full-path error
+  and the background-job / Undo texts. Before this the Russian UI fell back to English
+  for the 8 new extract-dialog rows. `scripts/i18n_check.py ru-RU` is clean.

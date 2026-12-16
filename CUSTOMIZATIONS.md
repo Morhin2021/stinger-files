@@ -1411,3 +1411,15 @@ context menu on 7 000 selected zips (menu popup in 0.42 s, WinRAR appeared after
 instead of being dropped, no standalone "Open" row; 21 latency blocks over the wait, missed 0,
 avg 0.09 ms / max 4.67 ms). Details in BENCHMARKS.md and STINGER_PROGRESS.md. Local commit
 only: no push; `stinger-monitor.exe` and the installed user instance were not touched.
+
+**SF-028-D — Russian texts for the extract dialog.** The locale source list was stale
+since SF-025-B (20 program texts missing, 8 of them added by SF-028). `scripts/i18n_source.py`
+added them to `crates/rf-app/locales/_source.json`, and `scripts/i18n_merge.py ru-RU` put
+Russian texts for all 20 into `crates/rf-app/locales/ru-RU.json` (extract dialog title
+"Извлечь архив", menu row "Извлечь…", layout "Режим извлечения" / "В свою папку" /
+"Напрямую" / "Умно", "Существующие файлы сохраняются", the full-path error, plus the
+background-job and Undo messages that were also missing). `scripts/i18n_check.py ru-RU` ok;
+`scripts/i18n_source.py --check` clean. GUI check on isolated `ru-RU` profiles confirmed the
+English fallback before this change and the Russian dialog after it; the classic native menu
+rows were already Russian. The Release build is rebuilt once because locale files are embedded
+at build time.
