@@ -212,7 +212,9 @@ fn key(p: &Path) -> String {
     p.to_string_lossy().to_lowercase()
 }
 
-fn is_reparse(m: &std::fs::Metadata) -> bool {
+/// Shared with `fileops::lands_inside`: a junction or link at the source is not followed when
+/// resolving a destination that may lead back into it (SF-029-A, issue 3283).
+pub(crate) fn is_reparse(m: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
 }
@@ -240,7 +242,8 @@ impl Plan {
                 return;
             }
         };
-        // a folder into itself or below itself: the shell refuses it with its own message
+        // a folder into itself or below itself: the app-level entries (`transfer`, `fileops::transfer_tracked`)
+        // refuse it before planning (SF-029-A); a direct `copy()` hands it to the shell, which refuses it too
         if meta.is_dir() && inside(dest_dir, src) {
             self.whole.push(src.to_path_buf());
             return;
@@ -426,11 +429,19 @@ impl Plan {
         for ((c, mut job), r) in conflicts.into_iter().zip(answers.iter().copied()) {
             if self.stopping() { break; }
             // "keep newer"/"keep older" resolve to replace or skip here (the interface shows the same outcome)
-            let r = c.effective(r);
+            let mut r = c.effective(r);
+            // SF-029-A (issue 2190): two sources of one name into one existing destination (a\rapor.txt and
+            // b\rapor.txt over hedef\rapor.txt) were each asked; "Replace" to both planned two writes onto one
+            // path, the second overwrote the first, and a move then deleted both sources leaving one file.
+            // The first "Replace" reserves the name; a later one is kept beside it as "Keep both" does.
+            if r == Resolve::Replace && self.taken.contains(&key(&job.dst)) {
+                r = Resolve::KeepBoth;
+            }
             match r {
                 Resolve::Skip => { self.skipped.push(c.src.clone()); }
                 Resolve::Replace => {
                     job.replace = true;
+                    self.taken.insert(key(&job.dst));
                     self.jobs.push(job);
                 }
                 Resolve::KeepBoth => {
@@ -1508,6 +1519,11 @@ pub fn copy(sources: &[PathBuf], dest_dir: &Path, tracker: &Tracker, threads: us
 pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     let stopping = || tracker.cancel.load(Ordering::Relaxed);
     if stopping() { return Ok(false); }
+    // SF-029-A (issue 3283): a folder into itself or one of its own subfolders is refused before the destination
+    // is made or a byte is read. `Plan::top` compared names only, and a path that got past it (a junction, subst,
+    // `..`, an 8.3 name) reached an engine that walks what it has just written. Shell names and a tree with links
+    // go to the shell engine below, so the refusal sits at both engine entries (`fileops::transfer_tracked` too).
+    crate::fileops::refuse_into_own_folder(sources, dest_dir)?;
     // pasting where the items already are ("x - Copy"), and anything not on a plain file
     // system path: the shell's way
     let same_dir = sources.iter().all(|s| s.parent() == Some(dest_dir));
@@ -4169,6 +4185,69 @@ mod tests {
         assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"eski a");
         assert_eq!(std::fs::read(dst.join("a (2).txt")).unwrap(), b"kaynaktaki a (2)");
         assert_eq!(std::fs::read(dst.join("a (3).txt")).unwrap(), b"yeni a");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// SF-029-A (issue 2190): two sources with one name into a folder that already has it. "Replace" to
+    /// both must not plan two writes onto one destination (the second would overwrite the first).
+    #[test]
+    fn two_sources_of_one_name_are_not_planned_onto_one_destination() {
+        let base = base("twonames-plan");
+        let (a, b, dst) = (base.join("a"), base.join("b"), base.join("hedef"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(a.join("rapor.txt"), b"birinci").unwrap();
+        std::fs::write(b.join("rapor.txt"), b"ikinci").unwrap();
+        std::fs::write(dst.join("rapor.txt"), b"eski").unwrap();
+        let mut p = plan(&[a.join("rapor.txt"), b.join("rapor.txt")], &dst, false);
+        let n = p.conflicts.len();
+        assert_eq!(n, 2, "both sources clash with the file there");
+        p.resolve(&vec![Resolve::Replace; n]);
+        let mut dsts: Vec<PathBuf> = p.jobs.iter().map(|j| j.dst.clone()).collect();
+        dsts.sort();
+        dsts.dedup();
+        assert_eq!(dsts.len(), 2, "one destination per source: {:?}", p.jobs.iter().map(|j| &j.dst).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// SF-029-A (issue 2190): on a move, "Replace" twice used to leave one file and delete both sources.
+    #[test]
+    fn a_move_replacing_two_sources_of_one_name_keeps_both() {
+        let base = base("twonames-move");
+        let (a, b, dst) = (base.join("a"), base.join("b"), base.join("hedef"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let (x, y) = (a.join("rapor.txt"), b.join("rapor.txt"));
+        std::fs::write(&x, b"birinci").unwrap();
+        std::fs::write(&y, b"ikinci").unwrap();
+        std::fs::write(dst.join("rapor.txt"), b"eski").unwrap();
+        assert!(transfer(Transfer::Move, &[x.clone(), y.clone()], &dst, Arc::new(answering(Resolve::Replace))).unwrap());
+        assert!(!x.exists() && !y.exists(), "both sources moved");
+        assert_eq!(std::fs::read(dst.join("rapor.txt")).unwrap(), b"birinci");
+        assert_eq!(std::fs::read(dst.join("rapor (2).txt")).unwrap(), b"ikinci");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// SF-029-A: a copy of two same-name files answered "Replace" keeps both too (the first takes the
+    /// existing name, the second is kept beside it, as "Keep both" does); a source file itself is not a folder.
+    #[test]
+    fn a_copy_replacing_two_sources_of_one_name_keeps_both() {
+        let base = base("twonames-copy");
+        let (a, b, dst) = (base.join("a"), base.join("b"), base.join("hedef"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        let (x, y) = (a.join("rapor.txt"), b.join("rapor.txt"));
+        std::fs::write(&x, b"birinci").unwrap();
+        std::fs::write(&y, b"ikinci").unwrap();
+        std::fs::write(dst.join("rapor.txt"), b"eski").unwrap();
+        assert!(transfer(Transfer::Copy, &[x.clone(), y.clone()], &dst, Arc::new(answering(Resolve::Replace))).unwrap());
+        assert_eq!(std::fs::read(&x).unwrap(), b"birinci");
+        assert_eq!(std::fs::read(&y).unwrap(), b"ikinci");
+        assert_eq!(std::fs::read(dst.join("rapor.txt")).unwrap(), b"birinci");
+        assert_eq!(std::fs::read(dst.join("rapor (2).txt")).unwrap(), b"ikinci");
         let _ = std::fs::remove_dir_all(&base);
     }
 

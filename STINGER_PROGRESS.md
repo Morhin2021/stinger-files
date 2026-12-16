@@ -230,7 +230,8 @@ from historical checkboxes. Next priorities remain data integrity (other transfe
 network and IPC changes), sustained SF-022 profiling and SF-025 recursive planning.
 Current split uses top-level selection count in status_center.rs, assigns
 remainder to last archive, and ignores the actual published name in compress_many.
-SD-002/003 not implemented; SD-004 provider design only. SF-029 not built.
+SD-002/003 not implemented; SD-004 provider design only. SF-029 not built (на момент этой
+контрольной точки; SF-029-A сделан позже — см. раздел «SF-029-A» в конце).
 
 ## 2026-12-13 SF-022-A — resumed at 151c9444
 
@@ -1435,3 +1436,118 @@ SHA-256 `125A7CC60038CB299643C55C2ADA2CBCBCE8BFEBC22D5C79884491A0EE0F0747`.
 Ограничения: ярлык рабочего стола не проверялся; ARM64 не собирался; запущенный экземпляр
 пользователя (PID 18860, `directlook.exe` PID 3168) не закрывался и не перезапускался; push
 не выполнялся.
+
+## SF-029-A — одноимённые Replace сохраняют оба файла, папка в себя отклоняется (2026-12-17)
+
+**Цель.** Перенести в форк две правки upstream — `7e78492e` (issue 2190) и `0fb4c22c`
+(issue 3283) — не ломая гарантий SF-024–SF-028 (Resume, журнал, отмена, Undo по
+идентичности объектов, строгий `sanitize`). Upstream `9989c14e` не переносился.
+
+**Риск/ревизия.** Medium-High, затрагивается планирование конфликтов и отказ до записи;
+база upstream v1.1.3, HEAD `d3e47182`, ветка `stinger/main`. Всё локально: без push,
+установки, rebase, правок upstream-обновлятора и `rf-archive`.
+
+**Причина 1 (2190).** `fastcopy` планирует конфликт на каждый источник, поэтому
+`a\rapor.txt` и `b\rapor.txt` поверх существующего `hedef\rapor.txt` давали два конфликта
+с одним и тем же `dst`. Два ответа «Replace» планировали две записи в один путь: вторая
+затирала первую, а Move затем удалял оба источника — оставался один файл, без
+предупреждения.
+
+**Исправление 1.** `crates/rf-win/src/fastcopy.rs`, `Plan::resolve`: после
+`c.effective(r)` ответ `Replace`, чей `dst` уже в `self.taken`, превращается в `KeepBoth`,
+а ветка `Replace` вставляет `key(&job.dst)` в `taken`. Первый Replace по-прежнему занимает
+существующее имя, второй источник сохраняется рядом как `rapor (2).txt` (именование
+KeepBoth из SF-027-B/C). KeepNewer/KeepOlder, сводящиеся к Replace, участвуют; слияние
+папок наследует ту же защиту; журнал и undo-пары пишутся после `resolve`, то есть уже с
+итоговыми путями; сама бронь `taken` не сохраняется в журнал (Resume проигрывает явные
+пути).
+
+**Причина 2 (3283).** Единственной защитой был `Plan::top` с `inside(dest_dir, src)` —
+сравнение уже записанных имён. Путь с `..`, junction/`subst`/mapped drive, ведущий обратно
+в источник, или 8.3-имя проходили дальше, и копирование обходило только что записанное
+(бесконечный цикл вложенных папок). Кроме того, Move в интерфейсе вызывал
+`prepare_move_replay(&dest)` раньше движков и мог создать папку назначения до отказа.
+
+**Исправление 2.** `crates/rf-win/src/fileops.rs`: `IntoOwnFolder { folder }` (Display +
+Error), `plain_key` (разделители, `\\?\`/`\\?\UNC\`, хвостовой `\`, регистр),
+`name_inside` (префикс обязан кончаться на `\`: `C:\ab` не внутри `C:\a`), `resolved`
+(самый длинный существующий предок через `fs::canonicalize`, остаток дописывается; снимает
+`..`, junction, `subst`, mapped share, 8.3), `real_dir` (настоящая папка без reparse,
+разрешённая) и `refuse_into_own_folder(sources, dest_dir)` — сначала по имени, затем по
+реальному пути; реальный путь назначения вычисляется один раз на всё выделение
+(`canonicalize` на сетевой шаре — это round trip). `fastcopy::is_reparse` стал
+`pub(crate)` для `real_dir`; junction/ссылка в источнике намеренно не разворачивается
+(идёт в shell-движок, как раньше).
+Отказ стоит на входах обоих движков до создания назначения и чтения байтов:
+`fastcopy::transfer` (сразу после проверки отмены; `Plan::top` по-прежнему отдаёт shell
+имена и деревья со ссылками shell-движку, который отказывает сам), `fileops::transfer` и
+`fileops::transfer_tracked` (до shell-движка, поэтому ничего не попадает в журнал).
+`crates/rf-app/src/status_center.rs`, `transfer_inner`: внутри существующего блока
+`!record && Move && !sources.is_empty() && !cancel` вызов `refuse_into_own_folder` теперь
+идёт до `prepare_move_replay`, поэтому Move в подпапку больше не создаёт назначение
+первым. Copy и записываемые Move полагаются на проверку движка (его первый шаг — тот же
+отказ); replay SF-024-D по-прежнему воссоздаёт папку источника, удалённую слиянием.
+
+**Тексты.** `crates/rf-app/src/shellless.rs`, `op_failure_text`: у `IntoOwnFolder` своя
+фраза с именем папки (`file_name()`, для корня — полный путь); в
+`crates/rf-app/src/i18n_en.rs` и `crates/rf-app/locales/_source.json` добавлен турецкий
+ключ с английской парой, в `ru-RU.json` — русский текст (id `689e05ed`, через
+`scripts/i18n_merge.py ru-RU`). `scripts/i18n_check.py ru-RU` — ok; `scripts/
+i18n_source.py --check` — чисто (2 668 текстов).
+
+**Изменённые файлы (7).** `crates/rf-win/src/fastcopy.rs`, `crates/rf-win/src/fileops.rs`,
+`crates/rf-app/src/status_center.rs`, `crates/rf-app/src/shellless.rs`,
+`crates/rf-app/src/i18n_en.rs`, `crates/rf-app/locales/_source.json`,
+`crates/rf-app/locales/ru-RU.json`. `rf-archive`, `Cargo.toml`, `Cargo.lock`, workflows и
+обновлятор не трогались.
+
+**Новые тесты.** `fastcopy::tests::two_sources_of_one_name_are_not_planned_onto_one_destination`
+(два разных `dst` при двух Replace), `a_move_replacing_two_sources_of_one_name_keeps_both`
+(оба источника перемещены, `rapor.txt` = первый, `rapor (2).txt` = второй),
+`a_copy_replacing_two_sources_of_one_name_keeps_both` (источники целы, оба назначения
+записаны по разу). `fileops::tests::a_folder_inside_itself_is_known_by_name` (регистр,
+хвостовые `\`, прямые слэши, `\\?\`/`\\?\UNC\`, сосед `C:\ab` против `C:\a`, другой
+диск) и `a_folder_into_itself_is_refused_before_anything_is_made` (`..`, ещё не созданное
+назначение, junction через `mklink /J` и путь под ним, родитель разрешён, файл в свою же
+папку разрешён, Copy через `transfer_tracked` и `fastcopy::transfer`, Move через
+`fastcopy::transfer`; назначение и папка источника не изменились).
+`shellless::tests::the_file_engine_errors_have_their_own_sentences` дополнен проверкой
+`IntoOwnFolder` (имя папки, нет `{name}`, «Ничего не изменено»).
+
+**Прогоны (2026-12-17, offline, locked; логи в `%TEMP%\opencode\SF029A-*.log`).**
+Целевые: `cargo test -p rf-win --lib fastcopy::tests` — 115 passed / 3 ignored;
+`fileops::tests` — 8 passed / 2 ignored; `sf027c1_*` — 36 passed; `keep_both*` — 4 passed;
+`volumes_and_self_nesting` и `cancelled_replace*` — passed; `cargo test -p rf-app --lib
+shellless::tests` — 4 passed. `cargo check -p rf-win -p rf-app` — exit 0 (только ранее
+существовавшие предупреждения). Полная регрессия `cargo test -p rf-app -p rf-win -p
+rf-core`: rf-app 1357 passed / 0 failed / 18 ignored; rf-core 481 passed / 0 failed; rf-win
+2603 passed / 3 failed / 44 ignored. Три падения rf-win
+(`default_fm::tests::enable_disable_in_scratch_key`,
+`dock::island::tests::a_popup_made_from_a_framed_window_has_no_frame_left`,
+`look::pdf::tests::renders_a_page`) воспроизведены на чистом detached worktree HEAD
+`d3e47182` — они средовые (масштаб DPI/PDF) и к этой правке не относятся. Временный worktree
+`%TEMP%\opencode\sf029a-clean` удалён.
+
+**Ревью.** Независимый статический обзор (stinger-reviewer, только `git diff`): блокеров
+нет. Should-fix #2 (повторный `canonicalize` на каждый источник) исправлен:
+`refuse_into_own_folder` вычисляет реальный путь назначения один раз и только для настоящих
+папок, `status_center` не проверяет там, где следом идёт та же проверка движка,
+`lands_inside`/`real_dir` используют ту же ленивую схему. Should-fix #1 (якоря `SF-*` и
+changelog) закрыт этим разделом, `CUSTOMIZATIONS.md` и `CHANGELOG_STINGER.md`.
+Известные ограничения (не регрессии): mapped drive и его UNC-шара в разном написании не
+сопоставляются через `canonicalize` (пропуск отказа, не ложный отказ; у существующего
+`same_file` тот же предел); junction в источнике не разворачивается намеренно; папка-
+источник на UNC/сетевом диске стоит одного `canonicalize` на worker-потоке.
+
+**Release (2026-12-17, один раз, offline, locked).** `cargo build --offline --locked
+--release -p rf-app --bin stingerfiles -j 2` — exit 0 за 7 м 34 с (только ранее
+существовавшие предупреждения), лог `%TEMP%\opencode\SF029A-release.log`.
+`target\release\stingerfiles.exe` — 59 360 768 байт, SHA-256
+`42214C34246CB246646E83789DD054EEF935299486084CA27886018D9CCE05A9`. Новые турецкий,
+английский и русский тексты найдены в бинаре, то есть правка в нём. Размер меньше, чем у
+сборки SF-028-D (60 254 720 байт), хотя исходники изменились только добавлениями; причину
+не исследовал (thin LTO с параллельной кодогенерацией не бит-воспроизводим). Установка не
+выполнялась, рабочий экземпляр и `stinger-monitor.exe` не трогались.
+
+**Не проверено.** GUI на реальном окне (только модульные тесты и компиляция); ARM64 не
+собирался. Локальный коммит без push; SF-029-B не начат.

@@ -1195,6 +1195,10 @@ fn transfer_inner(
         t.set_verify(verify);
         t.limit.store(limit, Ordering::Relaxed);
         if !record && kind == Transfer::Move && !sources.is_empty() && !t.cancel.load(Ordering::Relaxed) {
+            // SF-029-A (issue 3283): refuse a folder into itself before `prepare_move_replay` makes a destination that does
+            // not exist yet (both engines refuse too; this keeps "nothing was made" true for the Shell engine's Move as well).
+            // Copy and recorded moves need no check here: an engine's first step is the same refusal, before anything is written.
+            rf_win::fileops::refuse_into_own_folder(&sources, &dest)?;
             prepare_move_replay(&dest)?;
         }
         // our engine (conflicts asked in one list); Windows' engine when it is turned off

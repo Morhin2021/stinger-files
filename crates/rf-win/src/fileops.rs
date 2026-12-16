@@ -105,6 +105,8 @@ pub fn shell_copy(sources: &[PathBuf], dest_dir: &Path, flags: u32) -> anyhow::R
 
 /// Copy or move into `dest_dir`. Pasting into the same folder makes "x - Kopya" names.
 pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path) -> anyhow::Result<bool> {
+    // SF-029-A (issue 3283): same refusal as the tracked entry, before the shell engine is asked
+    refuse_into_own_folder(sources, dest_dir)?;
     let same_dir = sources.iter().all(|s| s.parent() == Some(dest_dir));
     if kind == Transfer::Move && same_dir {
         return Ok(true); // moving onto itself: no-op
@@ -623,9 +625,98 @@ fn perform_tracked(op: &IFileOperation, tracker: Arc<Tracker>, life: Arc<Life>) 
     r
 }
 
+/// A folder was asked to go into itself or into one of its own subfolders. Refused before anything is touched (SF-029-A, issue 3283:
+/// an endless copy loop): the walk of such a copy meets what it has just written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntoOwnFolder {
+    pub folder: PathBuf,
+}
+
+impl std::fmt::Display for IntoOwnFolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "The destination folder is a subfolder of the source folder ({}). Nothing was changed.", self.folder.display())
+    }
+}
+
+impl std::error::Error for IntoOwnFolder {}
+
+/// `p` as Windows reads it, for comparing: no `\\?\` or `\\?\UNC\` prefix, one kind of separator, no trailing separator, lower case.
+fn plain_key(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('/', "\\");
+    let s = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else {
+        s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s)
+    };
+    s.trim_end_matches('\\').to_lowercase()
+}
+
+/// `inner` is `outer` or lies inside it, by name alone (no disk): the prefix has to end at a separator, so `C:\ab` is not in `C:\a`.
+pub fn name_inside(inner: &Path, outer: &Path) -> bool {
+    let (i, o) = (plain_key(inner), plain_key(outer));
+    i == o || i.strip_prefix(&o).is_some_and(|rest| rest.starts_with('\\'))
+}
+
+/// `p` with every link, junction, `subst` drive, 8.3 name, `..` and case settled by the disk: the real path of the longest part that
+/// exists, with the rest (a folder not made yet) put behind it.
+fn resolved(p: &Path) -> PathBuf {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = p.to_path_buf();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&cur) {
+            return tail.iter().rev().fold(real, |acc, n| acc.join(n));
+        }
+        match (cur.file_name().map(|n| n.to_os_string()), cur.parent().map(|d| d.to_path_buf())) {
+            (Some(n), Some(d)) if !d.as_os_str().is_empty() => {
+                tail.push(n);
+                cur = d;
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
+}
+
+/// `p` settled by the disk, when it is a real folder (a junction or link at the source is not followed: it goes to the shell
+/// engine as before, SF-029-A).
+fn real_dir(p: &Path) -> Option<PathBuf> {
+    match std::fs::symlink_metadata(p) {
+        Ok(m) if m.is_dir() && !crate::fastcopy::is_reparse(&m) => Some(resolved(p)),
+        _ => None,
+    }
+}
+
+/// Whether `dest_dir` is `src` or inside it, by its name as given and by the real folders both name.
+pub fn lands_inside(dest_dir: &Path, src: &Path) -> bool {
+    if name_inside(dest_dir, src) {
+        return true;
+    }
+    // a link or junction at the destination (or `subst`, a mapped drive against its share, an 8.3 name) leading back into the source
+    real_dir(src).is_some_and(|real_src| name_inside(&resolved(dest_dir), &real_src))
+}
+
+/// The refusal for a copy or move of folders into themselves, before the first byte of either engine. The destination's real
+/// path is resolved once for all sources: `canonicalize` on a network share is a round trip, and a large selection of folders
+/// must not pay one per folder (SF-029-A).
+pub fn refuse_into_own_folder(sources: &[PathBuf], dest_dir: &Path) -> anyhow::Result<()> {
+    let mut real_dest: Option<PathBuf> = None;
+    for s in sources {
+        if name_inside(dest_dir, s) {
+            return Err(IntoOwnFolder { folder: s.clone() }.into());
+        }
+        let Some(real_src) = real_dir(s) else { continue };
+        let dest = real_dest.get_or_insert_with(|| resolved(dest_dir));
+        if name_inside(dest, &real_src) {
+            return Err(IntoOwnFolder { folder: s.clone() }.into());
+        }
+    }
+    Ok(())
+}
+
 /// `transfer` with in-app progress (no shell progress window).
 pub fn transfer_tracked(kind: Transfer, sources: &[PathBuf], dest_dir: &Path, tracker: Arc<Tracker>) -> anyhow::Result<bool> {
     if tracker.cancel.load(Ordering::Relaxed) { return Ok(false); }
+    // SF-029-A (issue 3283): refused before the engine is asked, so nothing is made or recorded in a journal
+    refuse_into_own_folder(sources, dest_dir)?;
     let same_dir = sources.iter().all(|s| s.parent() == Some(dest_dir));
     if kind == Transfer::Move && same_dir {
         return Ok(true);
@@ -705,6 +796,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// SF-029-A (issue 3283): a folder into itself or below itself is told by its name in every spelling Windows reads the same.
+    #[test]
+    fn a_folder_inside_itself_is_known_by_name() {
+        let p = Path::new;
+        assert!(name_inside(p(r"C:\a"), p(r"C:\a")), "the same folder");
+        assert!(name_inside(p(r"C:\a\b\c"), p(r"C:\a")), "a child");
+        assert!(!name_inside(p(r"C:\ab"), p(r"C:\a")), "a sibling whose name starts the same");
+        assert!(!name_inside(p(r"C:\a"), p(r"C:\a\b")), "the parent is not inside");
+        assert!(name_inside(p(r"c:\A\b"), p(r"C:\a")), "another case");
+        assert!(name_inside(p(r"C:\a\b"), p(r"C:\a\")), "a trailing separator on the source");
+        assert!(name_inside(p(r"C:\a\b\"), p(r"C:\a")), "a trailing separator on the destination");
+        assert!(name_inside(p("C:/a/b"), p(r"C:\a")), "forward slashes");
+        assert!(name_inside(p(r"\\?\C:\a\b"), p(r"C:\a")), "a long-path prefix on the destination");
+        assert!(name_inside(p(r"C:\a\b"), p(r"\\?\C:\a")), "a long-path prefix on the source");
+        assert!(name_inside(p(r"\\?\UNC\nas\share\a\b"), p(r"\\NAS\share\a")), "a share in its long-path spelling");
+        assert!(!name_inside(p(r"D:\a\b"), p(r"C:\a")), "another drive");
+    }
+
+    /// SF-029-A (issue 3283): what names alone cannot see (`..`, a junction back into the source, a destination not made yet) is
+    /// settled by the disk, and both engines refuse before they touch anything.
+    #[test]
+    fn a_folder_into_itself_is_refused_before_anything_is_made() {
+        let base = std::env::temp_dir().join(format!("rf-intoself-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("a").join("sub")).unwrap();
+        std::fs::create_dir_all(base.join("other")).unwrap();
+        std::fs::write(base.join("a").join("f.txt"), "x").unwrap();
+        let a = base.join("a");
+        // `..` in the destination, and a destination that does not exist yet
+        assert!(lands_inside(&a.join("sub").join("..").join("sub"), &a));
+        assert!(lands_inside(&a.join("sub").join("new").join("deeper"), &a));
+        assert!(!lands_inside(&base.join("other"), &a));
+        assert!(!lands_inside(&base, &a), "the parent folder is where a copy of it is made beside it");
+        // a junction in another folder that leads into the source
+        let link = base.join("other").join("jump");
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(a.join("sub")).output().map(|o| o.status.success()).unwrap_or(false);
+        if made {
+            assert!(lands_inside(&link, &a), "through a junction");
+            assert!(lands_inside(&link.join("x"), &a), "below a junction");
+        }
+        let err = refuse_into_own_folder(&[a.clone()], &a.join("sub")).unwrap_err();
+        assert!(err.downcast_ref::<IntoOwnFolder>().is_some());
+        // a file is not a folder: it can be copied to any folder, its own included
+        assert!(refuse_into_own_folder(&[a.join("f.txt")], &a).is_ok());
+        assert!(refuse_into_own_folder(&[a.clone()], &base.join("other")).is_ok());
+        // the engines say no with nothing written
+        let t = Arc::new(Tracker::new(Box::new(|_, _, _| {}), Arc::new(std::sync::atomic::AtomicBool::new(false))));
+        let r = transfer_tracked(Transfer::Copy, &[a.clone()], &a.join("sub"), t.clone());
+        assert!(r.unwrap_err().downcast_ref::<IntoOwnFolder>().is_some());
+        let r = crate::fastcopy::transfer(Transfer::Copy, &[a.clone()], &a.join("sub").join("new"), t.clone());
+        assert!(r.unwrap_err().downcast_ref::<IntoOwnFolder>().is_some());
+        assert!(!a.join("sub").join("new").exists() && !a.join("sub").join("a").exists());
+        // a move is refused the same way (its destination must not be made first either)
+        let r = crate::fastcopy::transfer(Transfer::Move, &[a.clone()], &a.join("sub").join("newer"), t);
+        assert!(r.unwrap_err().downcast_ref::<IntoOwnFolder>().is_some());
+        assert!(!a.join("sub").join("newer").exists() && a.join("f.txt").exists());
+        if made {
+            let _ = std::process::Command::new("cmd").args(["/C", "rmdir"]).arg(&link).output();
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

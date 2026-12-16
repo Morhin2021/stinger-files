@@ -381,3 +381,12 @@ on top.
   for all 20: dialog title, layout rows, "existing files are kept", the full-path error
   and the background-job / Undo texts. Before this the Russian UI fell back to English
   for the 8 new extract-dialog rows. `scripts/i18n_check.py ru-RU` is clean.
+- SF-029-A (local): two sources with one name copied into a folder that already has it no
+  longer overwrite each other. Answering "Replace" to both keeps the first at the existing
+  name and the second beside it as `name (2)`, as "Keep both" does; before this the second
+  write replaced the first, and a move then deleted both sources leaving one file (upstream
+  7e78492e, issue 2190). A folder copied or moved into itself or one of its own subfolders is
+  now refused with its own sentence and nothing is made or changed, including when the path
+  is spelled with `..`, a junction, a `subst` or mapped drive, or an 8.3 name, and a Move no
+  longer creates the destination folder before the refusal (upstream 0fb4c22c, issue 3283;
+  the fork's Resume, journal, cancel and Undo rules of SF-024–SF-028 are unchanged).

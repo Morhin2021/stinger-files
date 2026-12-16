@@ -86,6 +86,11 @@ pub fn op_failure_text(err: &anyhow::Error) -> String {
         let n = s.left.to_string();
         return crate::t!("{n} item(s) could not be transferred because their destination could not be confirmed as part of this operation; they were left untouched.").replace("{n}", &n);
     }
+    // SF-029-A (issue 3283): a folder asked into itself, refused before anything was made
+    if let Some(n) = err.downcast_ref::<rf_win::fileops::IntoOwnFolder>() {
+        let name = n.folder.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| n.folder.display().to_string());
+        return crate::t!("{name} kendi içine ya da kendi alt klasörüne kopyalanamaz ya da taşınamaz. Hiçbir şey değiştirilmedi.").replace("{name}", &name);
+    }
     if let Some(s) = err.downcast_ref::<EngineStalled>() {
         return crate::t!("Windows'un dosya motoru {n} saniyede başlamadı; Explorer kapanmış ya da takılmış olabilir. İşlem yine de bitebilir: Windows'un kendi penceresine bakın.").replace("{n}", &s.waited.as_secs().to_string());
     }
@@ -141,6 +146,10 @@ mod tests {
         let s: anyhow::Error = rf_win::fastcopy::SkippedFiles { left: 2 }.into();
         let text = op_failure_text(&s);
         assert!(text.contains('2') && !text.contains("{n}"), "{text}");
+        // SF-029-A: a folder asked into itself names the folder and says nothing was changed.
+        let i: anyhow::Error = rf_win::fileops::IntoOwnFolder { folder: std::path::PathBuf::from(r"C:\x\proje") }.into();
+        let text = op_failure_text(&i);
+        assert!(text.contains("proje") && !text.contains("{name}") && text.contains("Hiçbir şey değiştirilmedi"), "{text}");
         // anything else is its own text
         assert_eq!(op_failure_text(&anyhow::anyhow!("disk full")), "disk full");
     }

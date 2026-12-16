@@ -16131,5 +16131,11 @@
   "key": "Hedef klasör tam bir yol olmalı, örneğin D:\\Resimler",
   "tr": "Hedef klasör tam bir yol olmalı, örneğin D:\\Resimler",
   "en": "The destination folder must be a full path, e.g. D:\\Pictures"
+ },
+ {
+  "id": "689e05ed",
+  "key": "{name} kendi içine ya da kendi alt klasörüne kopyalanamaz ya da taşınamaz. Hiçbir şey değiştirilmedi.",
+  "tr": "{name} kendi içine ya da kendi alt klasörüne kopyalanamaz ya da taşınamaz. Hiçbir şey değiştirilmedi.",
+  "en": "{name} cannot be copied or moved into itself or into one of its own subfolders. Nothing was changed."
  }
 ]

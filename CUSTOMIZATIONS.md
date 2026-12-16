@@ -1435,3 +1435,108 @@ with `scripts\install-stinger.ps1 -NoBuild` into `%LOCALAPPDATA%\Programs\Stinge
 and its submenu, the classic native menu (`always_classic = true`), and a copy of the working
 profile without the standalone "Открыть" row; details in BENCHMARKS.md and
 STINGER_PROGRESS.md.
+
+## SF-029-A — same-name Replace keeps both, a folder into itself is refused (local)
+
+Two upstream fixes adapted to the fork (upstream `7e78492e` / issue 2190 and `0fb4c22c` /
+issue 3283); upstream `9989c14e` was not ported. Base: upstream v1.1.3, HEAD `d3e47182`.
+
+Cause (issue 2190): `fastcopy` plans one conflict per source file, so `a\rapor.txt` and
+`b\rapor.txt` into a folder that already holds `rapor.txt` produced two conflicts with the
+same destination. Answering "Replace" to both planned two writes onto `hedef\rapor.txt`; the
+second copy overwrote the first, and a move then deleted both sources, leaving one file —
+data loss with no warning. Upstream reserves the destination for the first Replace; the fork
+had never taken that fix.
+
+Cause (issue 3283): the only guard against a folder into itself was `Plan::top`'s
+`inside(dest_dir, src)`, which compares already-spelled names. A path written with `..`, a
+junction or a `subst` drive leading back into the source, or an 8.3 name passed it and the
+copy walked what it had just written (endless copy loop, folders nesting into themselves).
+The interface's Move path also called `prepare_move_replay(&dest)` before any engine saw the
+job, which could create the destination folder before the refusal.
+
+**Fix — "Replace" reserves the name.**
+`crates/rf-win/src/fastcopy.rs`, `Plan::resolve`: after `c.effective(r)`, a `Replace` whose
+destination is already in `self.taken` becomes `KeepBoth`, and the Replace branch inserts
+`key(&job.dst)` into `taken`. The first Replace still takes the existing name; a later
+same-name source is kept beside it as `rapor (2).txt` (the KeepBoth naming already used by
+SF-027-B/C). KeepNewer/KeepOlder that resolve to Replace take part; merging folders inherits
+the same protection; journals and undo pairs are written after `resolve`, so they hold the
+final destinations, and the `taken` reservation itself is not persisted (resume replays
+explicit destinations).
+
+**Fix — a folder into itself is refused before anything is made.**
+`crates/rf-win/src/fileops.rs`: new `IntoOwnFolder { folder }` error (Display + Error),
+`plain_key` (separators, `\\?\`/`\\?\UNC\`, trailing separator, case), `name_inside`
+(prefix must end at a separator, so `C:\ab` is not in `C:\a`), `resolved` (the longest
+existing ancestor through `fs::canonicalize`, the not-yet-made rest appended; settles `..`,
+junction, `subst`, mapped share, 8.3), `real_dir` (a real, non-reparse folder, resolved) and
+`refuse_into_own_folder(sources, dest_dir)` — by name first, then by real path; the
+destination's real path is resolved once for the whole selection, because `canonicalize` on
+a network share is a round trip per call. `fastcopy::is_reparse` became `pub(crate)` for
+`real_dir`; a junction or link at the source is not followed (it goes to the shell engine as
+before).
+The refusal runs at both engine entries, before the destination is made or a byte is read:
+`fastcopy::transfer` (right after the cancel check; `Plan::top` still hands shell names and
+trees with links to the shell, which refuses them itself),
+`fileops::transfer` and `fileops::transfer_tracked` (before the shell engine is asked, so
+nothing is journaled).
+`crates/rf-app/src/status_center.rs`, `transfer_inner`: inside the existing
+`!record && Move && !sources.is_empty() && !cancel` block, `refuse_into_own_folder` now runs
+before `prepare_move_replay`, so a Move into a subfolder no longer creates the destination
+first. Copy and recorded moves rely on the engine guard (their first step is the same
+refusal); SF-024-D's replay still recreates a source folder removed by a merge.
+
+**Texts.** `crates/rf-app/src/shellless.rs`, `op_failure_text`: the `IntoOwnFolder` error has
+its own sentence, naming the folder by `file_name()` (full path for a root);
+`crates/rf-app/src/i18n_en.rs` and `crates/rf-app/locales/_source.json` gained the Turkish
+key with its English pair, and `ru-RU.json` the Russian text (key id `689e05ed`;
+`scripts/i18n_merge.py ru-RU`). `scripts/i18n_check.py ru-RU` ok; `scripts/i18n_source.py
+--check` clean (2 668 texts).
+
+**Tests (new).** `fastcopy::tests`: `two_sources_of_one_name_are_not_planned_onto_one_destination`
+(plan only: two distinct destinations for two Replace answers),
+`a_move_replacing_two_sources_of_one_name_keeps_both` (both sources moved, `rapor.txt` =
+first, `rapor (2).txt` = second) and `a_copy_replacing_two_sources_of_one_name_keeps_both`
+(sources untouched, both destinations written once).
+`fileops::tests`: `a_folder_inside_itself_is_known_by_name` (case, trailing separators,
+forward slashes, long-path and UNC spellings, sibling `C:\ab` vs `C:\a`, another drive) and
+`a_folder_into_itself_is_refused_before_anything_is_made` (`..`, a destination not made yet,
+a junction made with `mklink /J` and a path below it, the parent folder allowed, a file
+allowed into its own folder, Copy through `transfer_tracked` and `fastcopy::transfer`, Move
+through `fastcopy::transfer`, with the destination and source folder unchanged).
+`shellless::tests::the_file_engine_errors_have_their_own_sentences` gained the
+`IntoOwnFolder` assertion (folder named, no `{name}`, "nothing was changed").
+
+**Evidence (2026-12-17, offline, locked).** Targeted: `cargo test -p rf-win --lib
+fastcopy::tests` 115 passed / 3 ignored; `fileops::tests` 8 passed / 2 ignored; `sf027c1_*`
+36 passed; `keep_both*` 4 passed; `volumes_and_self_nesting` and `cancelled_replace*` passed;
+`cargo test -p rf-app --lib shellless::tests` 4 passed. Full regression `cargo test -p rf-app
+-p rf-win -p rf-core`: rf-app 1357 passed / 0 failed / 18 ignored; rf-core 481 passed /
+0 failed; rf-win 2603 passed / 3 failed / 44 ignored. The three rf-win failures
+(`default_fm::tests::enable_disable_in_scratch_key`, `dock::island::tests::a_popup_made_from_a_framed_window_has_no_frame_left`,
+`look::pdf::tests::renders_a_page`) were reproduced on a clean detached worktree of HEAD
+`d3e47182` and are environmental, not from this change.
+
+Review (stinger-reviewer, read-only over the 7 changed files, `git diff` only): no blockers.
+Should-fix #2 (repeated `canonicalize` per source) was taken: `refuse_into_own_folder`
+resolves the destination once and only for real folders, and `status_center` no longer
+checks on paths where the engine guard follows immediately; `lands_inside`/`real_dir` share
+the lazy resolution. Known limits (accepted, not regressions): a mapped drive and its UNC
+share spelled differently are not matched by `canonicalize` (a missed refusal, never a false
+one — the existing `same_file` has the same limit); a junction at the source is not followed
+on purpose; a UNC/nearby folder source costs one `canonicalize` on the worker.
+The review's remaining item (#1: the `SF-*`/changelog anchors) is this section and the two
+entries below.
+
+Not verified: GUI on a real window (only unit tests and the compile); ARM64 not built.
+
+Release build (2026-12-17, once, offline, locked, `cargo build --offline --locked --release
+-p rf-app --bin stingerfiles -j 2`, log `%TEMP%\opencode\SF029A-release.log`): exit 0 in
+7 m 34 s (only pre-existing warnings); `target\release\stingerfiles.exe` 59,360,768 bytes,
+SHA-256 `42214C34246CB246646E83789DD054EEF935299486084CA27886018D9CCE05A9`. The new Turkish,
+English and Russian texts were found in the binary, so the change is in it. The size is
+smaller than the SF-028-D build's 60,254,720 bytes although the source changed only by
+additions; the cause was not investigated (thin LTO with parallel codegen is not
+bit-reproducible). Not installed; the installed user instance and `stinger-monitor.exe` were
+not touched; no push.
