@@ -1055,3 +1055,55 @@ the destination (1.52 s) and the source stayed 128/128 identical. Move + Undo: 1
 source restored, destination gone. Cancel at 32 files: 32 identical, source 128 intact, no
 `.rfpart`/journal/job leftovers, app alive. Full acceptance and installation record:
 STINGER_PROGRESS.md (SF-027-D+E — приёмка и установка).
+
+### SF-028 — context menu for 7 000 archives and extract dialog, 2026-12-16
+
+Cause probe (temporary `rf-win` example, removed after measuring): the shell builds the
+context menu for 7 000 archives in about 14–15 s (`QueryContextMenu` about 2 ms per item);
+WinRAR is present in it (`label="WinRAR"`, empty verb, 9 children). The fixed
+`SHELL_WAIT = 6 s` timed out and turned the answer into `Pending::Failed` (pinned WinRAR rows
+gone), and `SHELL_JOB_LIMIT = 5 s` in `sta.rs` marked the busy STA thread hung.
+
+Tests (debug, offline, locked, `-j 2`):
+`cargo test --offline --locked -p rf-app -p rf-win -p rf-core -p rf-archive -j 2`:
+rf-app 1357 passed / 0 failed / 18 ignored; rf-archive 99 passed / 0 failed / 3 ignored;
+rf-core 481 passed / 0 failed; rf-win 2598 passed / 3 failed / 44 ignored. The three
+failures are the known environmental ones (`default_fm::tests::enable_disable_in_scratch_key`,
+`dock::island::tests::a_popup_made_from_a_framed_window_has_no_frame_left`,
+`look::pdf::tests::renders_a_page`), documented above as failing on a clean `main` as well.
+After the test rename: `cargo test --offline --locked -p rf-app menu_prefs -j 2` — 2 passed
+(`menu_prefs_defaults`, `classic_menu_follows_menu_prefs`). `git diff --check` clean.
+
+Release build (offline, locked, `-j 2`): exit 0 in 451 s (7 m 31 s);
+`target\release\stingerfiles.exe` 60,250,624 bytes, SHA-256
+`125A7CC60038CB299643C55C2ADA2CBCBCE8BFEBC22D5C79884491A0EE0F0747`.
+
+GUI acceptance on isolated synthetic profiles (`%TEMP%\opencode\SF028-acceptance`, fresh
+`SF028-*` profiles, language `en`, `RUSTYFILES_MULTI_INSTANCE=1`, `RUSTYFILES_NO_INDEX=1`,
+scripts `scenario_extract.py`, `scenario_menu7000.py`; logs `extract.log`, `menu7000.log`):
+
+- Extract dialog (3 zips `one.zip`, `two.zip`, `three.zip` in `scratch\source`): the Fluent
+  menu listed `Extract`, `Open with`, `Copy item path Ctrl+Shift+C`, `Compress`, `Tags`,
+  `Bulk rename...`, `WinRAR`, `Text Utils Pack`, `Open with Sublime Text`, `Show more
+  options`; standalone `Open` rows: none. The `Extract…` row opened the dialog with
+  `Extract archive`, `3 items`, `Existing files are kept`, `Extraction mode`
+  (`Own folder`/`Directly`/`Smart`), destination field prefilled with the archive folder,
+  `Browse`, `Open the folder after extracting`, `Extract`, `Cancel`. Validation:
+  empty field -> "Specify the destination"; `relative\folder` -> "The destination folder must
+  be a full path, e.g. D:\Pictures"; a path to a file -> "The destination is not a folder: a
+  file has the same name". Extracting into `scratch\target` (with `target\one\alpha.txt` =
+  `keep` created beforehand) produced `one (2)\alpha.txt` = `one`, `two\beta.txt` = `two`,
+  `three\sub\gamma.txt` = `three`, and left `one\alpha.txt` = `keep` untouched. UI latency
+  during extraction (`WM_NULL` + `SendMessageTimeoutW`, ms): n=49, missed=0, avg 0.19,
+  p95 0.61, max 1.16.
+- Context menu on 7 000 selected zips (`scratch\big`): selecting all showed `7000 items /
+  7000 items selected`; the Fluent menu popup appeared 0.417 s after VK_APPS with our own
+  rows, and WinRAR appeared 18.75 s later (the wait for 7 000 items is 34 s). Final menu
+  lines: `Extract`, `Open with`, `Copy item path Ctrl+Shift+C`, `Compress`, `Tags`,
+  `Bulk rename...`, `WinRAR`, `Show more options`; standalone `Open` rows: none. UI latency
+  sampled over the wait: 21 blocks of 0.5 s, missed=0, hung=false, avg 0.09 ms, max 4.67 ms;
+  idle before the menu: n=25, avg 0.08, p95 0.12, max 0.27 ms.
+
+Limits: the long menu job holds the STA thread while it builds (ordinary STA calls queue
+behind it; accepted and documented in CUSTOMIZATIONS.md); the classic native menu path was
+not exercised in the GUI run (only the Fluent menu and its dialog); ARM64 was not built.

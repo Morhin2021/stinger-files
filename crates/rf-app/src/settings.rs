@@ -521,7 +521,8 @@ pub struct MenuPrefs {
     /// An item's menu is built in the background once the pointer rests on it, so that a right click on it opens at once (the
     /// shell's handlers then run for items never right-clicked too).
     pub prepare_on_hover: bool,
-    /// Show the "Open" item in the context menu.
+    /// Show the "Open" item in the context menu. SF-028: off by default — Enter and a double click already open, and the
+    /// row repeated them in every menu; the switch in Settings still brings it back for anyone who wants it.
     pub open: bool,
     /// Show the "Properties" item in the context menu.
     pub properties: bool,
@@ -580,7 +581,8 @@ impl Default for MenuPrefs {
             always_classic: false,
             home_recent_own_menu: false,
             prepare_on_hover: false,
-            open: true,
+            // SF-028: Enter and double click open; the duplicate row is off unless the user turns it on in Settings
+            open: false,
             properties: true,
             refresh: true,
             show_hidden: true,
@@ -2483,10 +2485,11 @@ show_hidden = true").unwrap();
     }
 
     #[test]
-    fn menu_prefs_default_to_true() {
+    fn menu_prefs_defaults() {
         use crate::settings::MenuPrefs;
         let prefs = MenuPrefs::default();
-        assert!(prefs.open, "Open should be visible by default");
+        // SF-028: Enter and a double click open; the duplicate "Open" row is off by default and has its switch in Settings
+        assert!(!prefs.open, "the duplicate Open row is off by default");
         assert!(prefs.properties, "Properties should be visible by default");
         assert!(prefs.refresh, "Refresh should be visible by default");
         assert!(prefs.show_hidden, "Show hidden items should be visible by default");

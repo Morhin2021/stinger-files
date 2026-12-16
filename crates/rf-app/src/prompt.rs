@@ -137,6 +137,19 @@ pub struct Check {
     pub on: Rc<std::cell::Cell<bool>>,
 }
 
+/// A "Browse…" button beside the dialog's text box (SF-028: the extract dialog's destination folder). `pick`
+/// starts the platform's picker off the UI thread and returns the receiver its answer arrives on.
+pub struct Browse {
+    pub label: SharedString,
+    pub pick: Rc<dyn Fn(&mut Window, &mut App) -> futures::channel::oneshot::Receiver<Option<String>>>,
+}
+
+impl Clone for Browse {
+    fn clone(&self) -> Self {
+        Self { label: self.label.clone(), pick: self.pick.clone() }
+    }
+}
+
 /// A whole-number row with an editable text box and − / + buttons (SF-015: how many independent archives one
 /// "Create archive" writes). The caller creates the [`InputState`] and reads it in its button handler; `min` and
 /// `max` bound the buttons, and the caller validates the typed text (a value out of range is an error, not a silent
@@ -158,6 +171,8 @@ pub struct DialogView {
     /// The text box hides what is typed (a password): it has an eye button that shows it, and while shown it can be copied (issue
     /// 204: "A button to see what is being typed when extracting or creating a password protected compressed file").
     masked: bool,
+    /// A "Browse…" button beside the text box (SF-028).
+    browse: Option<Browse>,
     choices: Rows,
     checks: Vec<Check>,
     numbers: Vec<Number>,
@@ -215,7 +230,23 @@ pub fn show_with(
     window: &mut Window,
     cx: &mut App,
 ) {
-    show_inner(title, message, input, false, Rows::Plain(choices), Vec::new(), Vec::new(), buttons, None, window, cx)
+    show_inner(title, message, input, false, Rows::Plain(choices), Vec::new(), None, Vec::new(), buttons, None, window, cx)
+}
+
+/// `show_with` plus check boxes and an optional "Browse…" button beside the text box (SF-028: extracting archives).
+#[allow(clippy::too_many_arguments)]
+pub fn show_extract(
+    title: impl Into<SharedString>,
+    message: Option<String>,
+    input: Option<(String, String)>,
+    browse: Option<Browse>,
+    choices: Vec<Choice>,
+    checks: Vec<Check>,
+    buttons: Vec<Button>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    show_inner(title, message, input, false, Rows::Plain(choices), checks, browse, Vec::new(), buttons, None, window, cx)
 }
 
 /// `show_with` plus whole-number rows (an editable value with − / + buttons and quick chips). The caller owns the
@@ -231,7 +262,7 @@ pub fn show_archive(
     window: &mut Window,
     cx: &mut App,
 ) {
-    show_inner(title, message, input, false, Rows::Archive(Box::new(choices)), Vec::new(), numbers.into(), buttons, None, window, cx)
+    show_inner(title, message, input, false, Rows::Archive(Box::new(choices)), Vec::new(), None, numbers.into(), buttons, None, window, cx)
 }
 
 /// A plain notice with one button.
@@ -288,13 +319,13 @@ pub fn pick_rich(
             })
         })
         .collect();
-    show_inner(title, Some(message), None, false, Rows::Plain(Vec::new()), Vec::new(), Vec::new(), buttons, rich, window, cx);
+    show_inner(title, Some(message), None, false, Rows::Plain(Vec::new()), Vec::new(), None, Vec::new(), buttons, rich, window, cx);
     rx
 }
 
 /// A dialog whose text box hides what is typed (passwords).
 pub fn show_secret(title: impl Into<SharedString>, message: Option<String>, placeholder: String, buttons: Vec<Button>, window: &mut Window, cx: &mut App) {
-    show_inner(title, message, Some((String::new(), placeholder)), true, Rows::Plain(Vec::new()), Vec::new(), Vec::new(), buttons, None, window, cx)
+    show_inner(title, message, Some((String::new(), placeholder)), true, Rows::Plain(Vec::new()), Vec::new(), None, Vec::new(), buttons, None, window, cx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -305,6 +336,7 @@ fn show_inner(
     masked: bool,
     choices: Rows,
     checks: Vec<Check>,
+    browse: Option<Browse>,
     numbers: Vec<Number>,
     buttons: Vec<Button>,
     rich: Option<Rich>,
@@ -312,7 +344,7 @@ fn show_inner(
     cx: &mut App,
 ) {
     let restore = window.focused(cx);
-    let parts = Parts { title: title.into(), message, input, masked, choices, checks, numbers, buttons, rich };
+    let parts = Parts { title: title.into(), message, input, masked, choices, checks, browse, numbers, buttons, rich };
     // on HyperGlass the dialog is a window of its own on the same glass: a dialog drawn inside the window can
     // only be a plain card over it
     let owner_hwnd = crate::look::window::hwnd_of(window);
@@ -337,6 +369,7 @@ struct Parts {
     masked: bool,
     choices: Rows,
     checks: Vec<Check>,
+    browse: Option<Browse>,
     numbers: Vec<Number>,
     buttons: Vec<Button>,
     rich: Option<Rich>,
@@ -487,7 +520,7 @@ mod archive_tests {
 }
 
 fn make_view(parts: Parts, owner: Option<AnyWindowHandle>, window: &mut Window, cx: &mut App) -> Entity<DialogView> {
-    let Parts { title, message, input, masked, choices, checks, numbers, buttons, rich } = parts;
+    let Parts { title, message, input, masked, choices, checks, browse, numbers, buttons, rich } = parts;
     cx.new(|cx| {
         let input = input.map(|(initial, placeholder)| {
             cx.new(|cx| {
@@ -530,6 +563,7 @@ fn make_view(parts: Parts, owner: Option<AnyWindowHandle>, window: &mut Window, 
             error: None,
             input,
             masked,
+            browse,
             choices,
             checks,
             numbers,
@@ -661,6 +695,22 @@ impl DialogView {
         let v = value.clamp(min, max);
         input.update(cx, |s, cx| s.set_value(v.to_string(), window, cx));
         cx.notify();
+    }
+
+    /// SF-028: the "Browse…" button: asks for a folder (off the UI thread, through the platform picker) and puts
+    /// the answer into the text box, clearing an old error.
+    fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(browse), Some(input)) = (self.browse.clone(), self.input.clone()) else { return };
+        let rx = (browse.pick)(window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Some(text)) = rx.await else { return };
+            let _ = this.update_in(cx, |view, window, cx| {
+                input.update(cx, |state, cx| state.set_value(text, window, cx));
+                view.error = None;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The − / + buttons of a whole-number row: one step from what is typed (a bad text counts as the minimum).
@@ -963,7 +1013,7 @@ impl Render for DialogView {
                                 // dots and all); shown, it can
                                 let hidden = |i: &Entity<InputState>, cx: &App| i.read(cx).presentation().is_masked();
                                 let (ic, ix) = (i.clone(), i.clone());
-                                div()
+                                let box_ = div()
                                     .when(self.masked, |d| {
                                         d.capture_action(move |_: &gpui_kit::component::input::Copy, _, cx| {
                                             if hidden(&ic, cx) {
@@ -984,7 +1034,36 @@ impl Render for DialogView {
                                     .bg(p.content_bg)
                                     .border_1()
                                     .border_color(if self.error.is_some() { p.danger } else { p.accent })
-                                    .child(crate::text_menu::input(i).appearance(false).when(self.masked, |d| d.mask_toggle()))
+                                    .child(crate::text_menu::input(i).appearance(false).when(self.masked, |d| d.mask_toggle()));
+                                // SF-028: a "Browse…" button beside the text box (the extract dialog's destination folder)
+                                if let Some(b) = &self.browse {
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(div().flex_1().min_w_0().child(box_))
+                                        .child(
+                                            div()
+                                                .id("dlg-browse")
+                                                .h(px(34.))
+                                                .px_3()
+                                                .flex()
+                                                .flex_none()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(theme::RADIUS_SM)
+                                                .bg(p.hover)
+                                                .border_1()
+                                                .border_color(p.border)
+                                                .text_sm()
+                                                .cursor_pointer()
+                                                .hover(|s| s.opacity(0.9))
+                                                .child(b.label.clone())
+                                                .on_click(cx.listener(|this, _, window, cx| this.browse(window, cx))),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    box_.into_any_element()
+                                }
                             }))
                             .children(self.error.clone().map(|e| div().text_xs().text_color(p.danger).child(e)))
                             .children(choice_rows)

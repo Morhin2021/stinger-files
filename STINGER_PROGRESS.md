@@ -1293,3 +1293,90 @@ Start Menu не изменились. Запуск установленной с
 SHA-256 профильных файлов совпали с `PRE_STATE.json` (изменений нет), новых `.jrn*`/`.rfpart`
 нет, в `jobs` только старый `3192-1796577135698-0.jrn-new`. Откат:
 `scripts\install-stinger.ps1 -Rollback` (слот `20261216-181020-8453820`). Push не выполнялся.
+
+## SF-028 — контекстное меню для больших выделений и диалог распаковки (2026-12-16)
+
+Цель: устранить пропажу WinRAR из контекстного меню при выделении большого числа архивов
+(до 7000), дать собственный Fluent-диалог массовой распаковки (назначение, параметры,
+«каждый архив в свою папку»), убрать дублирующий пункт «Открыть» и не блокировать UI.
+Риск: HIGH (UI + контекстное меню + распаковка архивов).
+
+Причина (измерено временным probe `rf-win`, удалён): shell строит меню для 7000 архивов
+≈14–15 с (`QueryContextMenu` ≈2 мс на элемент), WinRAR в нём есть (`label="WinRAR"`,
+пустой verb, 9 children). `SHELL_WAIT = 6 с` в `ctx_menu.rs` сдавался раньше, ответ
+становился `Pending::Failed`, и закреплённые строки WinRAR исчезали; `SHELL_JOB_LIMIT = 5 с`
+в `rf-win/src/sta.rs` помечал поток зависшим, пока меню ещё строилось.
+
+Изменения:
+- SF-028-A: `rf-win/src/sta.rs` — у каждого `Job` свой `limit`, `Running { count, started,
+  limit }`, `hung(now)` по лимиту работающего задания, новый `run_for(limit, f)`;
+  `run_session`/`run_drag`/`run_preview` сохраняют `SHELL_JOB_LIMIT`. `rf-app/src/ctx_menu.rs`
+  — `shell_wait_for(n) = SHELL_WAIT + min(4 мс * n, 39 с)` (7000 → 34 с, потолок 45 с),
+  `start_menu_job` использует `run_for(shell_wait_for(count)*2 + 5 с)`, `show_context_menu`
+  ждёт `rx`/`rx_later` с `shell_wait_for(items.len().max(1))`, при таймауте не пишет пустые
+  pinned-метаданные, `prepare_menu_for` пропускает выделения > `PREPARE_MAX_ITEMS = 256`.
+  Тесты: `sta::tests::a_long_expected_job_keeps_its_thread`,
+  `a_menu_command_stays_on_its_building_thread_after_a_replacement` (лимит 50 мс),
+  `ctx_menu::extract_tests::a_large_selection_gets_a_longer_shell_wait`.
+- SF-028-B: `ctx_menu.rs` — последний пункт `extract_menu` теперь `Çıkar…` / "Extract…" и
+  открывает `extract_dialog`: поле назначения (предзаполнено папкой первого архива), Browse
+  (`#dlg-browse`), выбор режима (`Own folder` по умолчанию → `ExtractTo::NamedInto`,
+  `Directly` → `Into`, `Smart` → `SmartInto`), чекбокс «Open the folder after extracting»
+  (по умолчанию из настроек), сообщение «Existing files are kept», кнопки Extract/Cancel;
+  `extract_dest` проверяет пустое значение, относительный путь и запрещённые символы, а также
+  файл вместо папки. `prompt.rs` — `Browse`, `show_extract`, `DialogView::browse` (пикер
+  папки на STA-потоке через oneshot). `status_center.rs` — `ExtractTo::NamedInto`,
+  `extract_to_with(..., open_after)`, `ask_then_extract` сохраняет последовательный опрос
+  паролей в главном окне, `NamedInto` считает `rf_archive::named_dir` на воркере и открывает
+  папку только при успехе и `open_after`; старый `extract_pick` удалён. Безопасность
+  сохранена: `sanitize`, `extraction_target`, проверка linked dirs (SF-024-C), пароли,
+  `max_bytes`, `create_new`+`unique_path`, отмена (`Cancelled` → `Ok(false)`).
+  `ops.rs` — классическое меню (`MENU_EXTRACT_PICK`) открывает тот же диалог, обработчик
+  переведён на `spawn_in`/`update_in`. `i18n_en.rs` — 8 новых ключей.
+- SF-028-C: `settings.rs` — `MenuPrefs::default().open = false` (переключатель в Settings
+  сохранён), тест `menu_prefs_defaults`.
+
+Ревью (stinger-reviewer, read-only по 7 файлам): блокирующих и major-замечаний нет; minor —
+(1) длинный `run_for` (до ~73 с для 7000) держит STA-поток и ставит последующие `sta::call`
+в очередь (принятое ограничение, задокументировано в CUSTOMIZATIONS.md), (2) заголовок
+задачи `NamedInto` показывает выбранную папку, а не итоговую подпапку (косметика),
+(3) одинаковые имена архивов в одном каталоге могут сойтись в одной `named_dir` (файлы
+защищены `unique_path`/`create_new`, унаследовано от `Named`), (4) тест переименован в
+`menu_prefs_defaults`, (5) `extract_dest` принимает UNC без share и `..` (крайние случаи).
+Вердикт: коммит безопасен.
+
+Тесты (offline, locked): `cargo test -p rf-app -p rf-win -p rf-core -p rf-archive -j 2`
+(лог `%TEMP%\opencode\SF028-tests.log`): rf-app 1357 passed / 0 failed / 18 ignored;
+rf-archive 99 passed / 3 ignored; rf-core 481 passed; rf-win 2598 passed / 3 failed /
+44 ignored — три известных environmental-падения (`default_fm::tests::
+enable_disable_in_scratch_key`, `dock::island::tests::a_popup_made_from_a_framed_window_has_no
+_frame_left`, `look::pdf::tests::renders_a_page`, зафиксированы как падающие и на чистом
+`main`); после переименования теста `cargo test -p rf-app menu_prefs` — 2 passed.
+`git diff --check` чист; Cargo.toml/Cargo.lock/locales не менялись.
+
+Release (2026-12-16): `cargo build --offline --locked --release -p rf-app --bin stingerfiles
+-j 2` — exit 0, 451 с (7 м 31 с); `target\release\stingerfiles.exe` 60 250 624 байт,
+SHA-256 `125A7CC60038CB299643C55C2ADA2CBCBCE8BFEBC22D5C79884491A0EE0F0747`.
+
+Приёмка на изолированных синтетических профилях (`%TEMP%\opencode\SF028-acceptance`,
+`SF028-*`, язык `en`, `RUSTYFILES_MULTI_INSTANCE=1`, `RUSTYFILES_NO_INDEX=1`,
+логи `extract.log`, `menu7000.log`):
+- Диалог распаковки из собственного Fluent-меню (3 zip; в меню есть WinRAR, Text Utils Pack,
+  Open with Sublime Text; отдельной строки `Open` нет): диалог содержит `Extract archive`,
+  `3 items`, `Existing files are kept`, `Extraction mode` (`Own folder`/`Directly`/`Smart`),
+  `Browse`, `Open the folder after extracting`, `Extract`, `Cancel`. Валидация: пусто →
+  «Specify the destination»; `relative\folder` → «The destination folder must be a full path,
+  e.g. D:\Pictures»; путь к файлу → «The destination is not a folder: a file has the same
+  name». Распаковка в выбранный `target`: созданы `one (2)\alpha.txt` = `one`,
+  `two\beta.txt` = `two`, `three\sub\gamma.txt` = `three`; заранее созданный
+  `one\alpha.txt` = `keep` не тронут. UI latency во время распаковки: n=49, missed=0,
+  avg 0.19 мс, p95 0.61 мс, max 1.16 мс.
+- Контекстное меню на 7000 выделенных zip (`big`): меню открылось за 0.417 с (свои строки
+  сразу), WinRAR появился через 18.75 с (в пределах `shell_wait_for(7000)=34 с`), отдельной
+  строки `Open` нет; отзывчивость UI за ожидание: 21 блок замера, missed=0, hung=false,
+  avg 0.09 мс, max 4.67 мс; простой UI до меню: avg 0.08 мс, max 0.27 мс.
+
+Ограничения приёмки: проверялись Fluent-меню и собственный диалог; классическое меню
+(Shift/настройка) с `extract_dialog` проверено только кодом/ревью; ARM64 и установка не
+проверялись. Push не выполнялся; `stinger-monitor.exe` и установленный пользовательский
+экземпляр не затрагивались.

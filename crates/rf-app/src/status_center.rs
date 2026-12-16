@@ -1495,11 +1495,19 @@ pub enum ExtractTo {
     Into(std::path::PathBuf),
     /// "Smart", inside this folder (several archives extracted to a chosen folder).
     SmartInto(std::path::PathBuf),
+    /// SF-028: a new folder named after the archive inside this folder ("each archive in its own folder").
+    NamedInto(std::path::PathBuf),
 }
 
 /// Extracts each archive as its own job. Protected ones ask for their password one after the
 /// other (probed off the UI thread); the others start at once.
 pub fn extract_to(cx: &mut App, archives: Vec<std::path::PathBuf>, to: ExtractTo) {
+    extract_to_with(cx, archives, to, None)
+}
+
+/// [`extract_to`] with an explicit "open the folder afterwards" choice (SF-028: the extract dialog's
+/// check box); `None` keeps the setting.
+pub fn extract_to_with(cx: &mut App, archives: Vec<std::path::PathBuf>, to: ExtractTo, open_after: Option<bool>) {
     let probe = cx.background_spawn({
         let list = archives.clone();
         async move { list.iter().map(|a| crate::archive_view::needs_password_now(a)).collect::<Vec<bool>>() }
@@ -1509,38 +1517,17 @@ pub fn extract_to(cx: &mut App, archives: Vec<std::path::PathBuf>, to: ExtractTo
         cx.update(|cx| {
             let mut ask = Vec::new();
             for (a, need) in archives.into_iter().zip(need) {
-                if need { ask.push(a) } else { extract_now(cx, a, to.clone()) }
+                if need { ask.push(a) } else { extract_now(cx, a, to.clone(), open_after) }
             }
             ask.reverse();
-            ask_then_extract(cx, ask, to);
-        });
-    })
-    .detach();
-}
-
-/// Asks for a folder (Windows' folder dialog) and extracts the archives there: one archive as
-/// is, several each the "smart" way (its own folder, unless it already is one folder).
-pub fn extract_pick(cx: &mut App, archives: Vec<std::path::PathBuf>) {
-    if archives.is_empty() {
-        return;
-    }
-    let (tx, rx) = futures::channel::oneshot::channel::<Option<std::path::PathBuf>>();
-    let title = t!("Çıkarılacak klasör").to_string();
-    rf_win::sta::run(move |owner| {
-        let _ = tx.send(rf_win::dialogs::pick(owner, &title, rf_win::dialogs::Pick::Folder));
-    });
-    cx.spawn(async move |cx| {
-        let Ok(Some(dir)) = rx.await else { return };
-        cx.update(|cx| {
-            let to = if archives.len() == 1 { ExtractTo::Into(dir) } else { ExtractTo::SmartInto(dir) };
-            extract_to(cx, archives, to);
+            ask_then_extract(cx, ask, to, open_after);
         });
     })
     .detach();
 }
 
 /// Asks for the password of the last archive of `rest`, starts it, and goes on with the others.
-fn ask_then_extract(cx: &mut App, mut rest: Vec<std::path::PathBuf>, to: ExtractTo) {
+fn ask_then_extract(cx: &mut App, mut rest: Vec<std::path::PathBuf>, to: ExtractTo, open_after: Option<bool>) {
     let Some(archive) = rest.pop() else { return };
     // The question goes to a main window. The window in front can be the right-click menu's own, which is closing: the prompt was
     // drawn there and went with it, so no password was asked and nothing was extracted.
@@ -1551,10 +1538,10 @@ fn ask_then_extract(cx: &mut App, mut rest: Vec<std::path::PathBuf>, to: Extract
         let asked = w
             .update(cx, |_, window, cx| {
                 crate::archive_view::ask_password(archive.clone(), false, window, cx, move |cx| {
-                    extract_now(cx, a.clone(), t.clone());
+                    extract_now(cx, a.clone(), t.clone(), open_after);
                     // (the prompt is still closing: the next one opens after it)
                     let (r, t) = (r.clone(), t.clone());
-                    cx.defer(move |cx| ask_then_extract(cx, r, t));
+                    cx.defer(move |cx| ask_then_extract(cx, r, t, open_after));
                 })
             })
             .is_ok();
@@ -1562,13 +1549,13 @@ fn ask_then_extract(cx: &mut App, mut rest: Vec<std::path::PathBuf>, to: Extract
             return;
         }
     }
-    extract_now(cx, archive, to.clone());
-    ask_then_extract(cx, rest, to);
+    extract_now(cx, archive, to.clone(), open_after);
+    ask_then_extract(cx, rest, to, open_after);
 }
 
-fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
+fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo, open_after: Option<bool>) {
     let title = match &to {
-        ExtractTo::Into(d) | ExtractTo::SmartInto(d) => format!("{} {} → {}", t!("Çıkarılıyor:"), short(&archive), short(d)),
+        ExtractTo::Into(d) | ExtractTo::SmartInto(d) | ExtractTo::NamedInto(d) => format!("{} {} → {}", t!("Çıkarılıyor:"), short(&archive), short(d)),
         _ => format!("{} {}", t!("Çıkarılıyor:"), short(&archive)),
     };
     // the folder holding the result, when it is a new one: opened afterwards if the user wants
@@ -1598,6 +1585,10 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
             ExtractTo::Into(d) => (d.clone(), Some(d.clone())),
             ExtractTo::Smart => smart(&parent),
             ExtractTo::SmartInto(d) => smart(d),
+            ExtractTo::NamedInto(d) => {
+                let target = rf_archive::named_dir(&archive, d);
+                (target.clone(), Some(target))
+            }
         };
         let mut prog = archive_progress(&t);
         match rf_archive::extract_with(&archive, &dest, &opts, &mut prog, &|| archive_cancelled(&t)) {
@@ -1617,7 +1608,8 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
     };
     let done: OnDone = Box::new(move |ok, cx| {
         let dir = made.lock().take();
-        if let (true, Some(dir), true) = (ok, dir, cx.global::<crate::settings::Settings>().open_after_extract) {
+        let open = open_after.unwrap_or_else(|| cx.global::<crate::settings::Settings>().open_after_extract);
+        if let (true, Some(dir), true) = (ok, dir, open) {
             if dir.is_dir() {
                 crate::workspace::route_ipc(dir.to_string_lossy().into_owned(), cx);
             }

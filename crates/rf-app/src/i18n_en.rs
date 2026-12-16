@@ -2657,4 +2657,13 @@ pub const EN: &[(&str, &str)] = &[
     ("Seçilen:", "Selected:"),
     ("Tümünü karşılaştır", "Compare all"),
     ("Dosyalar bu pencereden sonra değişti; karşılaştırmalar yenilendi. Devam ederse güncel dosyalar kullanılır.", "The files changed after this window opened; comparisons were refreshed. Continuing uses the current files."),
+    // SF-028: the extract dialog (destination, layout, open afterwards) and its menu row
+    ("Arşivden çıkar", "Extract archive"),
+    ("Çıkar…", "Extract…"),
+    ("Çıkarma düzeni", "Extraction mode"),
+    ("Kendi klasörü", "Own folder"),
+    ("Doğrudan", "Directly"),
+    ("Akıllı", "Smart"),
+    ("Mevcut dosyalar korunur", "Existing files are kept"),
+    ("Hedef klasör tam bir yol olmalı, örneğin D:\\Resimler", "The destination folder must be a full path, e.g. D:\\Pictures"),
 ];

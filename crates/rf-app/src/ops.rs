@@ -1137,7 +1137,7 @@ impl FolderView {
         self.current_dir().or_else(|| items.first().and_then(|p| p.parent()).map(|p| p.to_path_buf()))
     }
 
-    pub fn show_native_menu(&mut self, background: bool, cx: &mut Context<Self>) {
+    pub fn show_native_menu(&mut self, background: bool, window: &mut Window, cx: &mut Context<Self>) {
         let items = if background { Vec::new() } else { self.selection_paths() };
         let Some(dir) = self.menu_dir(&items) else { return };
         let background = background || items.is_empty();
@@ -1243,13 +1243,13 @@ impl FolderView {
             };
             let _ = tx.send((r, clip));
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let (outcome, clip) = rx.await.unwrap_or((MenuOutcome::Dismissed, None));
-            let _ = this.update(cx, |v, cx| {
+            let _ = this.update_in(cx, |v, _window, cx| {
                 v.native_menu = false;
                 cx.notify();
             });
-            let _ = this.update(cx, |v, cx| match outcome {
+            let _ = this.update_in(cx, |v, window, cx| match outcome {
                 MenuOutcome::Custom(MENU_PASTE) => {
                     if let Some((paths, kind)) = clip {
                         crate::status_center::transfer(cx, kind, paths, paste_dir_ui.clone());
@@ -1279,7 +1279,8 @@ impl FolderView {
                     };
                     crate::status_center::extract_to(cx, tag_items.clone(), to);
                 }
-                MenuOutcome::Custom(MENU_EXTRACT_PICK) => crate::status_center::extract_pick(cx, tag_items.clone()),
+                // SF-028: the same extract dialog as in our own menu (destination, layout, open afterwards)
+                MenuOutcome::Custom(MENU_EXTRACT_PICK) => crate::ctx_menu::extract_dialog(tag_items.clone(), window, cx),
                 MenuOutcome::Custom(MENU_HYPERDOWNLOAD) => {
                     if let Some(file) = tag_items.first() {
                         let dir = file.parent().map(|d| d.to_path_buf()).unwrap_or_default();

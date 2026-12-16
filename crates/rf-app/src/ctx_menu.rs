@@ -93,7 +93,14 @@ fn start_menu_job(target: ShellTarget, own: Vec<String>, pkg_items: Vec<PathBuf>
     // The submenus the shell fills only when they open ("Open with", "Cast to device") are left out of the first answer and filled
     // right after it: filling "Open with" took 70–210 ms, and nothing of Windows' showed until it was done.
     let (tx_later, later) = oneshot::channel();
-    rf_win::sta::run(move |owner| {
+    // SF-028: a large selection is slow shell work, not a hung extension: give this job (and the thread) the time
+    // the wait below allows, plus a margin for the submenus that follow.
+    let count = match &target {
+        ShellTarget::Items(v) => v.len(),
+        _ => 1,
+    };
+    let limit = shell_wait_for(count).saturating_mul(2) + std::time::Duration::from_secs(5);
+    rf_win::sta::run_for(limit, move |owner| {
         let packaged = packaged_commands(rf_win::pkgverbs::for_items(&pkg_items, background));
         let own: Vec<OwnProgram> = own
             .into_iter()
@@ -127,6 +134,20 @@ fn cursor() -> (i32, i32) {
 /// third-party extension that hangs inside `QueryContextMenu` used to leave the section loading for ever.
 const SHELL_WAIT: std::time::Duration = std::time::Duration::from_secs(6);
 
+/// SF-028: how long the interface waits for the shell's menu for `n` items. Measured: the shell builds a menu
+/// for 7 000 archives in about 14–15 s (about 2 ms per item, almost all of it handlers such as WinRAR running
+/// `QueryContextMenu` per file). A fixed 6 s wait gave up on such a selection and the menu opened without its
+/// shell rows — and with WinRAR's pinned commands missing. 4 ms per item leaves room for a slower machine, up
+/// to a ceiling so a truly hung extension still ends the wait.
+fn shell_wait_for(n: usize) -> std::time::Duration {
+    let extra_ms = (n as u64).saturating_mul(4).min(39_000);
+    SHELL_WAIT + std::time::Duration::from_millis(extra_ms)
+}
+
+/// SF-028: how many items a menu may hold and still be prepared ahead on hover. Preparing a menu for thousands
+/// of archives takes many seconds of shell work in the background; such a selection is built on the click.
+const PREPARE_MAX_ITEMS: usize = 256;
+
 /// `rx`'s answer, or `None` once `wait` has passed (the shell job may still end; its answer is dropped).
 async fn shell_answer<T>(cx: &mut gpui_kit::AsyncApp, wait: std::time::Duration, rx: oneshot::Receiver<T>) -> Option<T> {
     let timer = cx.background_executor().timer(wait);
@@ -154,7 +175,7 @@ impl FolderView {
         };
         if shift || cx.global::<crate::settings::Settings>().menu.always_classic {
             // power users: the full classic Explorer menu (extended verbs); or always, by the setting
-            self.show_native_menu(background, cx);
+            self.show_native_menu(background, window, cx);
             return;
         }
         let items = if background { Vec::new() } else { self.selection_paths() };
@@ -201,9 +222,12 @@ impl FolderView {
         // preferences, not the snapshot taken before the shell query.
         let cache_target = Some(kind);
         let menu_weak = menu_view.downgrade();
+        // SF-028: wait longer for a large selection instead of opening without the shell's rows (and WinRAR).
+        let wait = shell_wait_for(items.len().max(1));
         cx.spawn(async move |_, cx| {
-            let (result, own, packaged) = shell_answer(cx, SHELL_WAIT, rx)
-                .await
+            let answered = shell_answer(cx, wait, rx).await;
+            let timed_out = answered.is_none();
+            let (result, own, packaged) = answered
                 .unwrap_or_else(|| (Err("the shell menu did not answer in time (SF-013)".into()), Vec::new(), Vec::new()));
             let session = result.as_ref().ok().map(|(s, _)| *s);
             let (open_with_later, own_later) = cx.update(|cx| {
@@ -218,8 +242,12 @@ impl FolderView {
                     }
                     Err(e) => {
                         log::warn!("shell menu: {e}");
-                        if let Some(sig) = sig {
-                            crate::shell_exts::store_pinned_meta(&[], sig);
+                        // SF-028: a timeout says nothing about which extensions are installed. Caching "none pinned"
+                        // here would drop WinRAR from the next menu's preview after one slow answer.
+                        if !timed_out {
+                            if let Some(sig) = sig {
+                                crate::shell_exts::store_pinned_meta(&[], sig);
+                            }
                         }
                         (Pending::Failed, Pending::Failed, Pending::Failed, Pending::Failed)
                     }
@@ -253,7 +281,7 @@ impl FolderView {
                 (open_with_later, own_later)
             });
             // the submenus left for later, filled by the worker right after the rest
-            let filled = shell_answer(cx, SHELL_WAIT, rx_later)
+            let filled = shell_answer(cx, wait, rx_later)
                 .await
                 .unwrap_or_else(|| Err("the shell submenus did not answer in time (SF-013)".into()));
             let Some(session) = session else { return };
@@ -318,6 +346,11 @@ impl FolderView {
         // what a right click on it would show the menu of: the selection if it is in it, else the item alone
         let items: Vec<PathBuf> = if self.selected.contains(&ei) { self.selection_paths() } else { self.path_of(ei).into_iter().collect() };
         if items.is_empty() || self.menu_dir(&items).is_none() {
+            return;
+        }
+        // SF-028: preparing a menu for thousands of archives means many seconds of shell work while the pointer
+        // merely rests on a row; such a selection is prepared on the right click instead.
+        if items.len() > PREPARE_MAX_ITEMS {
             return;
         }
         if self.prepared_menu.as_ref().is_some_and(|p| p.key == items && p.at.elapsed() < PREPARED_FOR) {
@@ -1389,8 +1422,138 @@ fn extract_menu(items: &[PathBuf]) -> Vec<Item> {
         act(t!("Buraya çıkar").to_string(), L::FolderDown, ExtractTo::Here),
         act(t!("Akıllı çıkar").to_string(), L::Zap, ExtractTo::Smart),
         act(named, L::FolderInput, ExtractTo::Named),
-        Item::action(t!("Şuraya çıkar…"), icon(L::FolderSearch), move |_, cx| crate::status_center::extract_pick(cx, pick.clone())),
+        // SF-028: our own Fluent dialog (destination, layout, open afterwards) instead of the bare folder picker
+        Item::action(t!("Çıkar…"), icon(L::FolderSearch), move |w, cx| extract_dialog(pick.clone(), w, cx)),
     ]
+}
+
+/// SF-028: the extract dialog's destination field as a path, or the message to show under it. A relative
+/// path would depend on the process's current folder, and Windows forbids `< > " | ? *` and `:` outside the
+/// drive prefix; both stay in the dialog instead of failing halfway through an extraction.
+fn extract_dest(text: &str) -> Result<PathBuf, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(t!("Hedefi belirtin").to_string());
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let bad = chars.iter().enumerate().any(|(i, &c)| {
+        if c == ':' {
+            !(i == 1 && chars[0].is_ascii_alphabetic())
+        } else {
+            c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*')
+        }
+    });
+    let path = PathBuf::from(text);
+    if bad || !path.is_absolute() {
+        return Err(t!("Hedef klasör tam bir yol olmalı, örneğin D:\\Resimler").to_string());
+    }
+    Ok(path)
+}
+
+/// SF-028: the extract dialog's layout rows as an extraction target. 0 (the default) is each archive into
+/// its own folder named after it, 1 straight into the chosen folder, 2 the "smart" way.
+fn extract_mode_target(mode: usize, dir: PathBuf) -> crate::status_center::ExtractTo {
+    use crate::status_center::ExtractTo;
+    match mode {
+        1 => ExtractTo::Into(dir),
+        2 => ExtractTo::SmartInto(dir),
+        _ => ExtractTo::NamedInto(dir),
+    }
+}
+
+/// SF-028: the extract dialog for one or more archives: destination folder (typed or picked), the layout
+/// (each archive into its own folder by default), and whether to open the folder afterwards. Keeps the
+/// existing extraction rules (no file is overwritten, passwords asked in turn, cancel works) by handing the
+/// answer to `status_center::extract_to_with`.
+pub(crate) fn extract_dialog(items: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
+    use crate::prompt::{Browse, Button, Check, Choice, Kind};
+    let Some(first) = items.first().cloned() else { return };
+    let count = items.len();
+    let initial = first.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let mode = Rc::new(std::cell::Cell::new(0usize));
+    let choices = vec![Choice {
+        label: t!("Çıkarma düzeni").into(),
+        options: vec![t!("Kendi klasörü").into(), t!("Doğrudan").into(), t!("Akıllı").into()],
+        selected: mode.clone(),
+    }];
+    let open = Rc::new(std::cell::Cell::new(cx.global::<crate::settings::Settings>().open_after_extract));
+    let checks = vec![Check { label: t!("Çıkardıktan sonra klasörü aç").into(), note: SharedString::default(), on: open.clone() }];
+    let pick_title = t!("Hedef klasörü seçin").to_string();
+    let browse = Browse {
+        label: t!("Gözat").into(),
+        pick: Rc::new(move |_, _| {
+            let (tx, rx) = oneshot::channel::<Option<String>>();
+            let title = pick_title.clone();
+            rf_win::sta::run(move |owner| {
+                let picked = rf_win::dialogs::pick(owner, &title, rf_win::dialogs::Pick::Folder);
+                let _ = tx.send(picked.map(|p| p.to_string_lossy().into_owned()));
+            });
+            rx
+        }),
+    };
+    let message = match count {
+        1 => format!("{} · {}", first.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), t!("Mevcut dosyalar korunur")),
+        n => format!("{} · {}", crate::i18n::items(n), t!("Mevcut dosyalar korunur")),
+    };
+    let go = Button::new(t!("Çıkar"), Kind::Primary, move |text, _window, cx| {
+        let dir = extract_dest(text.as_deref().unwrap_or_default())?;
+        if dir.exists() && !dir.is_dir() {
+            return Err(t!("Hedef bir klasör değil, aynı adlı bir dosya var").into());
+        }
+        let to = extract_mode_target(mode.get(), dir);
+        crate::status_center::extract_to_with(cx, items.clone(), to, Some(open.get()));
+        Ok(())
+    });
+    let cancel = Button::cancel();
+    let title = t!("Arşivden çıkar");
+    let placeholder = t!("Hedef klasör, örneğin D:\\Resimler").to_string();
+    crate::prompt::show_extract(title, Some(message), Some((initial, placeholder)), Some(browse), choices, checks, vec![go, cancel], window, cx);
+}
+
+#[cfg(test)]
+mod extract_tests {
+    use super::{extract_dest, extract_mode_target, shell_wait_for};
+    use crate::status_center::ExtractTo;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    #[test]
+    fn the_destination_field_needs_a_full_windows_path() {
+        assert_eq!(extract_dest(r"D:\Resimler"), Ok(PathBuf::from(r"D:\Resimler")));
+        assert_eq!(extract_dest("  C:\\Out  "), Ok(PathBuf::from("C:\\Out")));
+        assert_eq!(extract_dest(r"\\server\share\out"), Ok(PathBuf::from(r"\\server\share\out")));
+        assert!(extract_dest("").is_err());
+        assert!(extract_dest("   ").is_err());
+        assert!(extract_dest(r"Resimler\alt").is_err(), "a relative path depends on the current folder");
+        assert!(extract_dest(r"D:\a<b").is_err());
+        assert!(extract_dest(r"D:\a:b").is_err(), "a colon outside the drive prefix");
+        assert!(extract_dest(r"D:\a?b").is_err());
+    }
+
+    #[test]
+    fn the_dialog_layout_rows_pick_the_extraction_target() {
+        let dir = PathBuf::from(r"D:\Out");
+        assert_eq!(extract_mode_target(0, dir.clone()), ExtractTo::NamedInto(dir.clone()), "each archive into its own folder by default");
+        assert_eq!(extract_mode_target(1, dir.clone()), ExtractTo::Into(dir.clone()));
+        assert_eq!(extract_mode_target(2, dir.clone()), ExtractTo::SmartInto(dir.clone()));
+        assert_eq!(extract_mode_target(9, dir.clone()), ExtractTo::NamedInto(dir));
+        // the named folder is the archive's stem inside the chosen folder, made unique when taken
+        let tmp = std::env::temp_dir().join(format!("sf028-named-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("photos")).unwrap();
+        assert_eq!(rf_archive::named_dir(&tmp.join("photos.zip"), &tmp).file_name().unwrap(), "photos (2)");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_large_selection_gets_a_longer_shell_wait() {
+        assert_eq!(shell_wait_for(0), Duration::from_secs(6));
+        assert!(shell_wait_for(1) > Duration::from_secs(6));
+        assert!(shell_wait_for(7_000) >= Duration::from_secs(20), "7 000 archives took ~14 s in the shell");
+        assert!(shell_wait_for(7_000) <= Duration::from_secs(45));
+        assert!(shell_wait_for(100) < shell_wait_for(7_000));
+        assert_eq!(shell_wait_for(usize::MAX), Duration::from_secs(45), "capped so a hung extension still ends the wait");
+    }
 }
 
 /// What a click on "Sıkıştır" makes: `None` when it only opens the submenu (or RAR is chosen and WinRAR is gone).

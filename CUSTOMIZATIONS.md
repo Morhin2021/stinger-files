@@ -1318,3 +1318,96 @@ that Release build (Copy/Resume/Undo, Move/Undo, Cancel on isolated synthetic da
 synthetic benchmark; details in BENCHMARKS.md and STINGER_PROGRESS.md) and installed locally on
 2026-12-16 with verified backups and a rollback slot (`backups\20261216-181020-8453820`). Local
 commit only: no push; `stinger-monitor.exe` was not touched.
+
+## SF-028 — large-selection context menu, extract dialog, duplicate Open row (local)
+
+Cause (measured with a temporary `rf-win` probe, since removed): the shell builds the context
+menu for 7 000 archives in about 14–15 s (`QueryContextMenu` about 2 ms per item); WinRAR is
+present in it (`label="WinRAR"`, empty verb, 9 children). `SHELL_WAIT = 6 s` in
+`ctx_menu.rs` gave up on such a selection, the answer became `Pending::Failed` and the pinned
+WinRAR rows disappeared; `SHELL_JOB_LIMIT = 5 s` in `rf-win/src/sta.rs` marked the busy STA
+thread hung while a long menu was still being built.
+
+**SF-028-A — the shell menu gets time proportional to the selection.**
+`crates/rf-win/src/sta.rs`: each `Job` carries its own `limit`, `Running` stores `started` and
+`limit`, `hung(now)` uses the running job's own limit; new `run_for(limit, f)` for a job that
+is expected to be long; `run_session`/`run_drag`/`run_preview` keep `SHELL_JOB_LIMIT`.
+`crates/rf-app/src/ctx_menu.rs`: `shell_wait_for(n) = SHELL_WAIT + min(4 ms * n, 39 s)`
+(7 000 items -> 34 s, ceiling 45 s); `start_menu_job` posts its job with
+`shell_wait_for(count) * 2 + 5 s`; `show_context_menu` awaits the first and later answers
+with `shell_wait_for(items.len().max(1))`; on timeout it no longer stores an empty pinned
+metadata list (a timeout does not mean no extensions are installed); `prepare_menu_for`
+skips selections over `PREPARE_MAX_ITEMS = 256`.
+Tests: `rf-win sta::tests::a_long_expected_job_keeps_its_thread` (new) and
+`a_menu_command_stays_on_its_building_thread_after_a_replacement` (uses a 50 ms limit);
+`ctx_menu::extract_tests::a_large_selection_gets_a_longer_shell_wait`.
+Known limitation (review minor 1): while a long menu job holds the STA thread (up to about
+73 s for 7 000 items), later ordinary STA calls (`sta::call` for clipboard, pickers, shortcut
+resolution) queue behind it and may hit their own timeout; accepted, and measured UI latency
+stays below 5 ms.
+
+**SF-028-B — our own extract dialog.**
+`crates/rf-app/src/ctx_menu.rs`: `extract_menu`'s last row is now `Çıkar…` / "Extract…" and
+opens `extract_dialog(items, window, cx)`: destination field prefilled with the first
+archive's folder, a Browse button (`#dlg-browse`), a choice of layout ("Own folder" default ->
+`ExtractTo::NamedInto`, "Directly" -> `Into`, "Smart" -> `SmartInto`), a check box "Open the
+folder after extracting" defaulting to the setting, the message "Existing files are kept" and
+Extract/Cancel buttons. `extract_dest` trims the field and rejects an empty value ("Specify
+the destination"), relative paths and forbidden characters ("The destination folder must be a
+full path, e.g. D:\Pictures"); a destination that is an existing file reports "The destination
+is not a folder: a file has the same name".
+`crates/rf-app/src/prompt.rs`: `Browse` button (folder picker runs on the STA thread and
+returns through a oneshot, never blocking the UI), `show_extract`, `DialogView::browse`.
+`crates/rf-app/src/status_center.rs`: `ExtractTo::NamedInto(PathBuf)`, `extract_to_with(cx,
+archives, to, open_after: Option<bool>)` (`extract_to` delegates with `None`),
+`ask_then_extract` keeps asking passwords one after another in the main window and passes
+`open_after`; `NamedInto` computes `rf_archive::named_dir(&archive, dest)` on the worker
+(`dest\<stem>`, `unique_path` if it exists), opens that folder only when extraction succeeded
+and `open_after` is true and it is a directory; the old bare folder picker `extract_pick` is
+removed. Safety is unchanged: `sanitize`, `extraction_target`, linked-directory check
+(SF-024-C), passwords, `max_bytes`, `create_new` + `unique_path` no-overwrite, `Cancelled` ->
+`Ok(false)` with partial file removal inside `rf_archive::extract_with`.
+`crates/rf-app/src/ops.rs`: the classic native menu's `MENU_EXTRACT_PICK` opens the same
+`extract_dialog`; the handler moved to `cx.spawn_in`/`update_in` with `show_native_menu(...,
+window, cx)`.
+`crates/rf-app/src/i18n_en.rs`: 8 keys added (`Arşivden çıkar`, `Çıkar…`, `Çıkarma düzeni`,
+`Kendi klasörü`, `Doğrudan`, `Akıllı`, `Mevcut dosyalar korunur`, `Hedef klasör tam bir yol
+olmalı, örneğin D:\Resimler`).
+Tests: `ctx_menu::extract_tests::the_destination_field_needs_a_full_windows_path`,
+`the_dialog_layout_rows_pick_the_extraction_target`; existing i18n test
+`en_keys_unique_and_nonempty`.
+Known minor points from review: the task title for `NamedInto` names the chosen destination
+rather than the derived subfolder (cosmetic); two selected archives with the same stem can
+resolve to the same `named_dir` before folders exist (files are still protected by
+`unique_path`/`create_new`; inherited from `Named`/`smart_extract_dir`); `extract_dest` accepts
+a UNC path without a share and paths containing `..` (they fail later at extraction).
+
+**SF-028-C — no duplicate "Open" row.**
+`crates/rf-app/src/settings.rs`: `MenuPrefs::default().open = false` (the row is still
+available through the existing switch in `settings_view.rs`); test `menu_prefs_defaults`
+(renamed from `menu_prefs_default_to_true`) asserts it. Saved profiles that explicitly set
+`open = true` keep it.
+
+Review (stinger-reviewer, read-only over the 7 changed files): no blocking or major findings;
+minors as noted above; verdict: safe to commit. Tests run 2026-12-16 (offline, locked):
+`cargo test -p rf-app -p rf-win -p rf-core -p rf-archive`: rf-app 1357 passed / 0 failed /
+18 ignored; rf-archive 99 passed / 3 ignored; rf-core 481 passed; rf-win 2598 passed /
+3 failed / 44 ignored — the three known environmental failures (`default_fm::tests::
+enable_disable_in_scratch_key`, `dock::island::tests::a_popup_made_from_a_framed_window_has_no
+_frame_left`, `look::pdf::tests::renders_a_page`, all documented as failing on clean `main`);
+after the test rename `cargo test -p rf-app menu_prefs` 2 passed. `git diff --check` clean;
+no `Cargo.toml`/`Cargo.lock`/`locales/*.json` changes.
+
+Release build (2026-12-16, offline, locked, `-j 2`): exit 0 in 451 s (7 m 31 s);
+`target\release\stingerfiles.exe` 60,250,624 bytes, SHA-256
+`125A7CC60038CB299643C55C2ADA2CBCBCE8BFEBC22D5C79884491A0EE0F0747`.
+GUI acceptance on isolated synthetic profiles (`%TEMP%\opencode\SF028-acceptance`, fresh
+`SF028-*` profiles, language `en`, `RUSTYFILES_MULTI_INSTANCE=1`, `RUSTYFILES_NO_INDEX=1`):
+extract dialog from the Fluent menu on 3 zips (WinRAR, Text Utils Pack, Open with Sublime
+Text present, no standalone "Open" row; empty / relative / file destination errors shown;
+extraction into a chosen destination created `one (2)`, `two`, `three` with expected contents
+while a pre-existing `one\alpha.txt` stayed untouched; UI latency avg 0.19 ms / max 1.16 ms);
+context menu on 7 000 selected zips (menu popup in 0.42 s, WinRAR appeared after 18.75 s
+instead of being dropped, no standalone "Open" row; 21 latency blocks over the wait, missed 0,
+avg 0.09 ms / max 4.67 ms). Details in BENCHMARKS.md and STINGER_PROGRESS.md. Local commit
+only: no push; `stinger-monitor.exe` and the installed user instance were not touched.

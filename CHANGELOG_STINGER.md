@@ -367,3 +367,12 @@ on top.
   Journal formats, identities and Undo limits are unchanged. Accepted on the
   Release build (isolated Copy/Resume/Undo, Move/Undo, Cancel and a
   1,000,000-job synthetic benchmark) and installed locally on 2026-12-16.
+- SF-028 (local): the context menu for large selections no longer loses WinRAR and other
+  shell rows. The wait for the shell menu grows with the selection (6 s + 4 ms per item, up
+  to 45 s) and a long menu job is no longer treated as a hung STA thread; a timed-out answer
+  no longer caches "nothing pinned". The last extract row opens our own dialog: destination
+  folder with Browse, layout (own folder by default, directly, smart), "Open the folder after
+  extracting" (default from settings), validation of empty/relative/non-folder destinations,
+  and existing files are never overwritten. The duplicate "Open" row is off by default (its
+  Settings switch stays). Measured on 7 000 zips: menu opens at once, WinRAR appears after
+  ~18.8 s, UI latency below 5 ms.

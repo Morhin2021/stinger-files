@@ -18,7 +18,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-type Job = Box<dyn FnOnce(HWND) + Send>;
+type JobFn = Box<dyn FnOnce(HWND) + Send>;
+
+/// A queued shell job with how long it may take before it counts as hung (SF-028: a context menu for thousands
+/// of items is one long job, not a stuck extension).
+struct Job {
+    f: JobFn,
+    limit: Duration,
+}
 
 /// SF-013: a shell job that has run longer than this is presumed stuck inside a third-party extension. The next
 /// job that is not tied to a menu session then goes to a fresh shell thread, so one hung extension can no longer
@@ -39,34 +46,42 @@ struct ShellThread {
     id: ThreadId,
     hwnd: isize,
     queue: Mutex<VecDeque<Job>>,
-    /// How many jobs are running now, and when the outermost one began. A job that is still here after
-    /// [`SHELL_JOB_LIMIT`] is the one that hung the thread.
-    running: Mutex<(usize, Option<Instant>)>,
+    /// How many jobs are running now, when the outermost one began and how long it may take before it counts as
+    /// hung. A job that is still here past its own limit is the one that hung the thread.
+    running: Mutex<Running>,
+}
+
+struct Running {
+    count: usize,
+    started: Option<Instant>,
+    limit: Duration,
 }
 
 impl ShellThread {
-    fn enter(&self) {
+    fn enter(&self, limit: Duration) {
         let mut r = self.running.lock();
-        if r.0 == 0 {
-            r.1 = Some(Instant::now());
+        if r.count == 0 {
+            r.started = Some(Instant::now());
+            r.limit = limit;
         }
-        r.0 += 1;
+        r.count += 1;
     }
 
     fn leave(&self) {
         let mut r = self.running.lock();
-        r.0 = r.0.saturating_sub(1);
-        if r.0 == 0 {
-            r.1 = None;
+        r.count = r.count.saturating_sub(1);
+        if r.count == 0 {
+            r.started = None;
         }
     }
 
-    fn hung(&self, now: Instant, limit: Duration) -> bool {
-        self.running.lock().1.is_some_and(|start| now.saturating_duration_since(start) >= limit)
+    fn hung(&self, now: Instant) -> bool {
+        let r = self.running.lock();
+        r.started.is_some_and(|start| now.saturating_duration_since(start) >= r.limit)
     }
 
     fn idle(&self) -> bool {
-        self.running.lock().0 == 0
+        self.running.lock().count == 0
     }
 }
 
@@ -152,8 +167,8 @@ fn drain_one(t: &ShellThread, hwnd: HWND) {
         let job = t.queue.lock().pop_front();
         match job {
             Some(j) => {
-                t.enter();
-                j(hwnd);
+                t.enter(j.limit);
+                (j.f)(hwnd);
                 t.leave();
             }
             None => break,
@@ -204,7 +219,7 @@ fn start(name: &str, shell_thread: bool) -> ShellThread {
         })
         .expect("spawn shell thread");
     let (hwnd, id) = rx.recv().unwrap_or((0, std::thread::current().id()));
-    ShellThread { id, hwnd, queue: Mutex::new(VecDeque::new()), running: Mutex::new((0, None)) }
+    ShellThread { id, hwnd, queue: Mutex::new(VecDeque::new()), running: Mutex::new(Running { count: 0, started: None, limit: SHELL_JOB_LIMIT }) }
 }
 
 fn session_threads() -> &'static Mutex<std::collections::HashMap<u64, ThreadId>> {
@@ -265,20 +280,28 @@ pub fn run(f: impl FnOnce(HWND) + Send + 'static) {
     run_with_limit(Box::new(f), SHELL_JOB_LIMIT);
 }
 
-fn run_with_limit(job: Job, limit: Duration) {
+/// SF-028: like [`run`], but a job that is expected to take up to `limit` is not presumed hung before
+/// then. A context menu for thousands of items is built by the shell in one long `QueryContextMenu`
+/// call (about 2 ms per item: ~14 s for 7 000 archives), which is slow work, not a hung extension.
+pub fn run_for(limit: Duration, f: impl FnOnce(HWND) + Send + 'static) {
+    run_with_limit(Box::new(f), limit);
+}
+
+fn run_with_limit(job: JobFn, limit: Duration) {
+    let job = Job { f: job, limit };
     let pool = POOL.get_or_init(|| Mutex::new(ShellPool::default()));
     let mut p = pool.lock();
     prune(&mut p);
     let now = Instant::now();
 
     // the current thread is healthy (or busy but not yet hung): use it
-    if let Some(t) = p.current.as_ref().filter(|t| !t.hung(now, limit)) {
+    if let Some(t) = p.current.as_ref().filter(|t| !t.hung(now)) {
         post(t, job);
         return;
     }
 
     // the current thread is hung or absent: a retired thread that recovered (or is merely busy) can take over
-    if let Some(ix) = p.retired.iter().position(|t| !t.hung(now, limit)) {
+    if let Some(ix) = p.retired.iter().position(|t| !t.hung(now)) {
         let revived = p.retired.remove(ix);
         if let Some(old) = p.current.replace(revived.clone()) {
             p.retired.push(old);
@@ -329,7 +352,7 @@ pub fn run_session(session: u64, f: impl FnOnce(HWND) + Send + 'static) {
         })
     };
     match target {
-        Some(t) => post(&t, Box::new(f)),
+        Some(t) => post(&t, Job { f: Box::new(f), limit: SHELL_JOB_LIMIT }),
         None => log::warn!("menu session {session} has no live shell thread (SF-013): the command was not sent"),
     }
 }
@@ -343,7 +366,7 @@ pub fn run_session(session: u64, f: impl FnOnce(HWND) + Send + 'static) {
 /// (a Discord report, 2026-11-24: "I cannot drag an item out of the app to another app. It only gets highlighted"). A drag is a
 /// gesture the hand is in the middle of: it must begin at once, whatever else the shell is asked.
 pub fn run_drag(f: impl FnOnce(HWND) + Send + 'static) {
-    post(DRAG_THREAD.get_or_init(|| start("rf-drag-sta", false)), Box::new(f));
+    post(DRAG_THREAD.get_or_init(|| start("rf-drag-sta", false)), Job { f: Box::new(f), limit: SHELL_JOB_LIMIT });
 }
 
 /// Runs `f` on the preview STA thread: a dedicated OLE STA thread with its own message pump for
@@ -355,7 +378,7 @@ pub fn run_drag(f: impl FnOnce(HWND) + Send + 'static) {
 /// from the UI window to its owned popup — and conversely a slow preview handler blocked unrelated
 /// shell work.
 pub fn run_preview(f: impl FnOnce(HWND) + Send + 'static) {
-    post(PREVIEW_THREAD.get_or_init(|| start("rf-preview-sta", false)), Box::new(f));
+    post(PREVIEW_THREAD.get_or_init(|| start("rf-preview-sta", false)), Job { f: Box::new(f), limit: SHELL_JOB_LIMIT });
 }
 
 fn post(t: &ShellThread, job: Job) {
@@ -515,6 +538,28 @@ mod tests {
         assert_eq!(super::call(Duration::from_secs(5), || 1), Some(1));
     }
 
+    /// SF-028: a job that is expected to take long (a context menu for thousands of items) is not presumed
+    /// hung before its own limit; a job after it waits on the same thread instead of spawning another.
+    #[test]
+    fn a_long_expected_job_keeps_its_thread() {
+        let _one = ONE_AT_A_TIME.lock();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        super::run_for(Duration::from_secs(5), move |_| {
+            let _ = started_tx.send(std::thread::current().id());
+            std::thread::sleep(Duration::from_millis(300));
+        });
+        let first = started_rx.recv_timeout(Duration::from_secs(5)).expect("the long job started");
+        std::thread::sleep(Duration::from_millis(100));
+        let before = pool_size();
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::run(move |_| {
+            let _ = tx.send(std::thread::current().id());
+        });
+        let second = rx.recv_timeout(Duration::from_secs(5)).expect("the next job ran");
+        assert_eq!(second, first, "it waited on the same thread: the long job was not presumed hung");
+        assert_eq!(pool_size(), before, "no extra shell thread was started");
+    }
+
     /// SF-013: several hangs in a row still leave a working thread, and the pool does not grow by one for every
     /// hang: a thread that recovered is reused, and idle spares are shut down.
     #[test]
@@ -562,12 +607,16 @@ mod tests {
     fn a_menu_command_stays_on_its_building_thread_after_a_replacement() {
         let _one = ONE_AT_A_TIME.lock();
         let (tx, rx) = std::sync::mpsc::channel();
-        super::run(move |_| {
-            let id = std::thread::current().id();
-            super::session_bind(77);
-            let _ = tx.send(id);
-            std::thread::sleep(Duration::from_millis(500));
-        });
+        // (SF-028: a job carries its own limit, so the builder must be given a short one to count as hung here)
+        super::run_with_limit(
+            Box::new(move |_| {
+                let id = std::thread::current().id();
+                super::session_bind(77);
+                let _ = tx.send(id);
+                std::thread::sleep(Duration::from_millis(500));
+            }),
+            Duration::from_millis(50),
+        );
         let builder = rx.recv_timeout(Duration::from_secs(5)).expect("the session job started");
         std::thread::sleep(Duration::from_millis(80));
         // the builder is past the limit now; this makes a newer thread current
