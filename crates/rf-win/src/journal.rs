@@ -85,6 +85,12 @@ impl Writer {
         self.out.write_all(b"\n")
     }
 
+    /// Everything written so far is handed to the operating system (no disk sync): one flush
+    /// for a batch that must survive the process dying without paying for `FlushFileBuffers`.
+    pub fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+
     /// Everything written so far is on the disk when this returns.
     pub fn sync(&mut self) -> std::io::Result<()> {
         self.out.flush()?;

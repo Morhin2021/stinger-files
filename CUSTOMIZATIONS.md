@@ -1071,6 +1071,139 @@ shortcut and manifest were verified after launch. Backlog SF-027-C: restore full
 cache may skip best-effort `.rfpart` cleanup when a folder is recreated concurrently; Undo does not
 restore files skipped during Resume.
 
+## SF-027-C.1 — safe Resume/Undo by object identity, 2026-12-16 (local, hotfix over SF-027-C)
+
+Cause: SF-027-C's `.jrn3` journals recorded undo pairs by path, and Resume/Undo trusted a path's
+existence. If after a crash a user created or replaced a file at a destination (or recreated a
+folder), Resume could claim that object as part of the operation and Undo could delete it, recurse
+into foreign files in a recreated folder, or a replace/rename could overwrite a swapped original.
+Replace/Undo behaviour (overwritten originals are not restored) was not stated as a limit.
+Profile backups for installs were also left in `%TEMP%` instead of persistent storage.
+
+`rf-win/src/fileid.rs` (new): `FileId` (volume serial + NTFS/ReFS file index read from a handle),
+`Strength` (`Strong` only on local NTFS/ReFS; network shares by spelling, drive type or UNC volume
+root are always `Weak`), `letter_root`/`query_volume`/`volume_root`/`unc_root`; strong answers are
+cached per mount point together with the volume serial and checked against the handle's serial, weak
+answers are never cached; `strength(path)` returns `Option<Strength>` (`None` when the volume cannot
+be asked) and `is_weak(path)` is true only for a confirmed `Weak` volume, so an unasked volume is
+treated as unverified instead of enabling name-based fallback on a strong file system;
+`proof_of_path` only on strong volumes; `open_verified`,
+`open_verified_exclusive`, `open_exclusive` (open with `DELETE` access and deny delete sharing, then
+compare the identity of the opened object), `create_exclusive`, `open_for_write`, `delete_handle`,
+`rename_handle_keep`, `is_destination_occupied`. `rf-win/src/undofs.rs` (new): undo acts through
+verified handles (`remove_verified`, `undo_copy`, `undo_move`, `remove_created`,
+`copy_back_verified` holding the verified source handle across `CopyFile2` into an exclusively
+created destination, `move_back_verified`, cross-volume move); `remove_tree` keeps foreign content
+(`ForeignContentKept`) and unexplained leftovers instead of deleting recursively. `fastcopy.rs`:
+`.jrn4` journals add object identities — `I` (rename source), `O` (destination a replace planned to
+overwrite), `T` (folders created by the run), `X` (a destination file or `.rfpart` temporary
+created by the run before its data is written) and `F` entries carrying the destination identity
+(`index:vol:index:created`), written and flushed per finished job for v4 so a killed process keeps
+the proof of every completed file; `JournalFormat::undo_capable` is true only for v4,
+`interrupted()` scans `.jrn4` and keeps the higher-ranked duplicate. Jobs carry
+`src_id`/`planned_dst_id`/`started_id`; rename/copy/replace verify source and destination identities
+through pinned handles before acting (`open_replace_target`, `swap_in` moves the verified original
+to `-old.rfpart`); any failure after the planned original was opened, and any failed or unprovable
+identity check, becomes `JobFail::Unverified` and is never handed to the shell;
+`remove_verified`/`remove_part`/`remove_old`/`clean_part` delete only by proven identity (or by
+name only on weak file systems or legacy journals); `resume` claims prior undo pairs only for
+verified objects, continues or removes a partial copy or `.rfpart` only when its identity matches
+its `X` record (on a weak file system, where no identity exists, the previous path/name rules
+apply with a limited-Undo warning), deletes a displaced original only once the new copy is proven
+at the destination, skips the rest with `UndoLimit::UnverifiedDestination` and counts them in
+`SkippedFiles`; a replace rename whose source vanished while its displaced original is at the
+temporary name is skipped the same way, and cancelling a resumed replace job whose original is
+already moved aside (`old_displaced`/`stranded_old`) keeps its temporary and keeps the journal
+instead of closing it and stranding the original; legacy journals remain resumable without
+automatic Undo (`UndoLimit::LegacyJournal`). `fileops.rs`: `UndoItem` carries `proof`/`replace`/`kind`, folders
+carry `TreeProof`/`TreeEntry`, `UndoReport` records exclusions (`Unproven`, `IdentityMismatch`,
+`ForeignContentKept`, `ReplacedOriginal`, `DestinationOccupied`, `Unsupported`), `Tracker` keeps
+`undo_limited`. `rf-app/src/undo.rs`: `UndoOp::Transferred` passes proofs; `redo` does not return
+stale identities to Undo. `status_center.rs`, `shellless.rs`, `i18n_en.rs`: new Resume/Undo warning
+for an unverified destination and partial Undo reports (English in both places). Test-only
+`set_journal_dir` uses a thread-local journal folder so parallel tests do not lock each other's
+journals (`fastcopy.rs` on LF). `examples/resume_race.rs` accepts `.jrn4`.
+Limit (explicit): Replace followed by Undo does not restore the overwritten original; Undo removes
+the new object and reports `ReplacedOriginal`; a leftover `-old.rfpart` is removed on resume only by
+its planned identity (or by name on a weak file system). Discard removes only the journal: a
+displaced original left at `-old.rfpart` stays hidden on disk (data is not lost; it must be renamed
+by hand), and legacy v1-v3 journals carry no planned identities, so such a leftover is never
+deleted by name on a strong file system (data is not lost, and legacy journals already report
+limited Undo).
+Tests: `fastcopy::tests` — `sf027c1_resume_non_replace_copy_does_not_overwrite_foreign_dst`,
+`sf027c1_resume_does_not_claim_foreign_dst_after_vanished_rename`,
+`sf027c1_resume_replace_checks_original_dst_id`,
+`sf027c1_resume_replace_with_foreign_dst_is_skipped`,
+`sf027c1_resume_replace_rename_checks_planned_dst_id`,
+`sf027c1_resume_f_record_id_mismatch_is_not_claimed`,
+`sf027c1_resume_weak_fs_or_missing_id_excludes_undo`,
+`sf027c1_jrn3_resume_has_no_undo`, `sf027c1_repeated_crash_resume_keeps_proofs`,
+`sf027c1_regular_replace_copy_with_swapped_dst_leaves_it_untouched`,
+`sf027c1_regular_replace_rename_with_swapped_dst_leaves_it_untouched`,
+`sf027c1_regular_copy_does_not_overwrite_a_file_that_appeared_meanwhile`,
+`sf027c1_swap_in_replaces_only_the_planned_original`,
+`sf027c1_remove_old_deletes_only_the_planned_original`,
+`sf027c1_missing_id_f_record_at_vanished_source_is_unverified`,
+`sf027c1_repeated_resume_after_skipped_files_reports_them_again`,
+`sf027c1_legacy_job_failure_is_not_handed_to_shell`,
+`sf027c1_locked_replace_destination_is_not_handed_to_shell`,
+`sf027c1_resume_rename_replace_cleans_up_the_old_original`,
+`sf027c1_worker_records_finished_identity_before_the_run_ends`,
+`sf027c1_resume_finishes_its_own_partial_copy`,
+`sf027c1_resume_leaves_a_partial_copy_with_another_identity`,
+`sf027c1_resume_handles_a_replace_temporary_by_identity`,
+`sf027c1_resume_keeps_displaced_original_when_destination_is_foreign`,
+`sf027c1_resume_keeps_original_and_temporary_when_source_vanished`,
+`sf027c1_continue_partial_copy_checks_identity`,
+`sf027c1_resume_continues_a_big_partial_copy`,
+`sf027c1_resume_keeps_original_when_rename_source_vanished`,
+`sf027c1_cancel_resume_keeps_displaced_original`,
+`sf027c1_cancel_during_resume_keeps_displaced_original`,
+`sf027c1_cancel_partial_replace_keeps_temporary_when_original_displaced`,
+`sf027c1_cancel_before_resume_folders_keeps_displaced_original`,
+`sf027c1_legacy_resume_keeps_original_when_rename_source_vanished`,
+`sf027c1_cancel_resume_keeps_displaced_original_when_destination_is_foreign`; `undofs::tests` -
+`undo_copy_tree_with_a_gone_entry_and_foreign_content_reports_foreign_content`,
+`undo_copy_back_never_overwrites_the_source`; `fileid::tests` —
+`network_roots_are_never_taken_for_a_local_volume`; `undo::tests` —
+`present_items_drops_destinations_that_are_already_gone`,
+`redo_of_a_transfer_does_not_return_its_stale_identities_to_undo`. Residual Low risks:
+`strength_of_volume` caches only strong answers; a legacy journal reports any shell failure as an
+unverified item in its message (no data touched); a fresh replace with no planned original identity
+is treated as unverified; a share mounted into a local folder is detected through
+`GetVolumePathNameW` returning a UNC root (not tried on a real share); `finish_with_shell` with a
+simultaneous shell failure or `bad` item reports `PartlyDone` without the unverified count; an
+in-place content change of an object this operation created keeps its `FileId`, so identity checks
+still treat that object as ours (Undo would remove the edited copy; replacing its contents is not
+detected). On a weak file system (FAT/exFAT/network) no identity exists: resume falls back to the
+previous path/name rules (a finished `F` record, an existing destination or the unique tagged
+`.rfpart` name) and warns that Undo is limited; a resumed replace is still skipped when the
+destination exists because its planned original cannot be proven. `X`/`F` are flushed, not
+synced per record (sync at most every 250 ms), so a power loss or OS failure (not a process kill)
+can still lose the last records and leave those destinations unverified; a repeated crash in the
+tiny window between `create_exclusive` and writing `X` can leave an older `X` for the same index
+that no longer matches the recreated file; a legacy `.jrn3` replace with a large `.rfpart` keeps
+the old path-based continuation; if `GetVolumeInformationW` fails transiently for a strong volume,
+`is_weak` is false (no name-based fallback) and identity checks treat the object as unverified;
+without a journal the temporary tag is the process id, so a leftover `.<name>.<pid>-old.rfpart`
+from a crashed process that had the same pid can make a cancelled temporary be kept (data is not
+affected; production runs use unique journal tags).
+Measurements, review rounds and acceptance are in BENCHMARKS.md and STINGER_PROGRESS.md.
+
+Final acceptance (2026-12-16): Release x64 `stingerfiles.exe` (59,540,480 bytes, SHA-256
+`9115C9B086BBDC5ACAE83EF173CF1678008463DA64E4C5A21C4305ACA8A362D1`) built offline locked
+in 376.6 s passed targeted tests (`fastcopy::tests` 110/0/2, `fileid::tests` 10/0/0,
+`undofs::tests` 12/0/0) and isolated GUI acceptance (fresh profiles, language en, speed limit
+2 MB/s): (1) 128-file copy killed mid-run, Resume 128/128 SHA-256, Undo removed all, jobs/journal
+empty; (2) foreign destination swapped after kill was left untouched, resume skipped it with the
+partial-Undo warning; (3) replace conflict killed after the original was planned, Resume replaced
+it, Undo removed the new file and reported that the original is not restored; (4a/b) legacy
+`.jrn3` and `.jrn2` showed the no-Undo warning, resumed 128/128, Undo did nothing; (5) Cancel
+during Resume stopped cleanly with the source intact and foreign files untouched; (6) regular
+NTFS Replace and Undo removed the new file and reported the replaced original. No defects found
+in the acceptance; the journal `BufWriter` window (a killed process may lack `F` for a just-copied
+file) is handled safely by Resume re-checking/re-copying.
+
 ## SF-027-C — full Undo after Resume (local)
 
 Cause: SF-027-B journals recorded the plan and finished indices, but not the undo pairs a resumed

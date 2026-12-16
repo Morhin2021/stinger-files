@@ -171,7 +171,8 @@ pub fn recycle(paths: &[PathBuf], tracker: &Arc<Tracker>) -> Vec<PathBuf> {
         match recycle_one(p, &original, size, deleted, &bin, &mut seed) {
             Some(r) => {
                 notify_gone(p, r.is_dir);
-                tracker.results.lock().unwrap().push((p.clone(), r.path));
+                let proof = crate::fileid::proof_of_path(&r.path);
+                tracker.results.lock().unwrap().push(crate::fileops::UndoItem::plain(p.clone(), r.path, proof, r.is_dir));
             }
             None => rest.push(p.clone()),
         }
@@ -355,7 +356,7 @@ mod tests {
         eprintln!("2000 files recycled in {:?}, left to the engine: {rest:?}", t.elapsed());
         assert!(rest.is_empty(), "the drive of target\\ should take the fast way");
         assert!(!dir.exists());
-        let bin_path = tracker.results.lock().unwrap()[0].1.clone();
+        let bin_path = tracker.results.lock().unwrap()[0].dst.clone();
         let item = crate::recycle::list().unwrap().into_iter().find(|it| it.parsing_path.eq_ignore_ascii_case(&bin_path.to_string_lossy()));
         let item = item.expect("Windows lists the item");
         eprintln!("listed by Windows: {} from {} ({} bytes)", item.name, item.original_location, item.size);

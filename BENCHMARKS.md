@@ -885,3 +885,101 @@ SHA-256 of `target/release/stingerfiles.exe`:
 `87c9caefe62a9fe307d7147cb448291984bf161dc74aad016de219d4e217a38b`. Installed over SF-027-B
 with `scripts\install-stinger.ps1 -NoBuild`; installed hashes match `target\release`, profile and
 registry checks passed (details in STINGER_PROGRESS.md).
+
+### SF-027-C.1 — safe Resume/Undo by object identity, 2026-12-16
+
+Base: `d3162984` (SF-027-C final). Same Release benchmark command as SF-027-B/C
+(`sf027b_journal_bench`, synthetic 200,000-job plan, sources absent; separate 2,000 × 4 KiB copy
+with journaling, three passes).
+
+| Metric | SF-027-C final | C.1 after review fixes (before root cache) | C.1 after review round 4 | C.1 after delta (`X`/per-job `F`) | C.1 after round 5 fixes (final) |
+|---|---:|---:|---:|---:|---:|
+| Plan journal bytes (200,000 jobs) | 17,400,223 | 17,400,223 | 17,400,221–223 | 17,400,223 | 17,400,223 |
+| Plan write | 157.9 ms | 159.4–166.4 ms | 161.2–164.9 ms | 157.4–161.8 ms | 151.5–151.7 ms |
+| `interrupted()` startup scan | 14.2 ms | 14.1–14.9 ms | 14.0–14.7 ms | 13.8–14.3 ms | 13.8–13.9 ms |
+| `resume()` load+prepare (sources absent) | 277.2 ms | 284.4–305.3 ms | 270.9–274.9 ms | 296.8–302.8 ms | 260.1–262.1 ms |
+| Copy 2,000 × 4 KiB with journal | 290.6 / 329.6 / 353.7 ms | 829.8–995.0 ms | 416.8–491.7 ms | 424.0–507.5 ms | 360.4–467.3 ms |
+
+The first C.1 pass showed the copy pass regressed by ~500–650 ms on 2,000 small files
+(≈ 0.25–0.3 ms/file): `strength_of_volume` called `drives::is_network_path` (a `GetDriveTypeW`
+per call, 3–4 times per file) before using the cached volume answer. Fix: a cached strong answer
+for the drive-letter root is checked first and only accepted when its cached volume serial matches
+the handle's serial (a remapped letter misses), and `is_network_path`/`GetVolumePathNameW` run only
+on a cache miss; the `ROOTS` cache is keyed by mount point and caches only strong answers. The
+final copy pass is 417–492 ms, ~+100–140 ms over SF-027-C (≈ 0.05–0.07 ms/file): the remaining
+cost is the per-file verified handle (`open_exclusive` with `DELETE` access and deny delete
+sharing, identity read, `delete_handle`). Resume and journal size are back at the SF-027-C level.
+
+After the tester's finding the v4 journal writes `X` (created destination/temporary identity)
+right after `create_exclusive` with an immediate flush and writes `F` per finished file instead of
+per 64-entry batch; resume preparation allocates the temporary path only for replace jobs. The
+delta benchmarks (2 runs) are in the fourth column: plan write 157.4–161.8 ms, `interrupted()`
+13.8–14.3 ms, resume 296.8–302.8 ms (slightly above the pre-delta 270.9–274.9 ms because of the
+extra `X`/`F` records and identity checks in preparation), copy 424.0–507.5 ms (within the
+pre-delta range, so the per-file `F` flush and mutex serialization did not add measurable cost at
+this size). After the review round 5 fixes (2 runs): plan 151.5–151.7 ms, `interrupted()`
+13.8–13.9 ms, resume 260.1–262.1 ms, copy 360.4–467.3 ms (machine variance; no regression from
+the weak-FS fallback, which only runs when no identity is available). No meaningful regression
+beyond the existing verified-handle cost.
+
+Targeted tests after the final fixes: `fastcopy::tests` 95 passed / 0 failed / 2 ignored (×2 runs),
+`fileid::tests` 10 passed / 0 failed / 0 ignored, `undofs::tests` 12 passed / 0 failed / 0 ignored.
+After the delta: `fastcopy::tests` 99 passed / 0 failed / 2 ignored (×2 runs). After review round
+5: `fastcopy::tests` 103 passed / 0 failed / 2 ignored (×3 runs), `fileid::tests`
+10 passed / 0 failed / 0 ignored, `undofs::tests` 12 passed / 0 failed / 0 ignored;
+`cargo check --offline --locked -p rf-win --tests --examples -j 2` and `-p rf-app --tests -j 2`
+passed; `git diff --check` clean.
+Reviewer: 5 rounds; rounds 1–3 findings fixed (TOCTOU and path-based claiming, `copy_back_verified`,
+`remove_tree`, `Unverified` mapping and counters, `unc_root`/strong-only cache, `remove_old` on
+resume branches, weak-FS-only delete without identity); round 4 found 2 Low items (`remove_created`
+`None` branch now deletes only on a weak file system; rename with no planned source identity on a
+strong file system is `Unverified`), both fixed. Round 5 reviewed the `X`/per-job-`F` delta and
+found 1 High (`remove_old` deleted a displaced original in branches where the replacement was not
+proven), 2 Medium (stale `tmp_there` after `clean_part` in the vanished-source branch and
+non-replace calls; weak file systems blocked all v4 finished/partial resume work and `clean_part`
+lost its weak fallback) and 4 Low (replace cancel removed the temporary by path; cancelling a
+resumed big replace copy left its `.rfpart` orphan and closed the journal; a flaky worker test;
+missing tests for the `j.resume` branch and the `copy_or_resume` identity check). All fixed; new
+tests cover the preserved displaced original, the vanished-source replace, the direct
+`copy_or_resume` resume identity check and the big-partial resume branch; the worker test now
+synchronizes through a test-only hook after the first flushed `F` record.
+
+Review round 6 confirmed the seven round 5 items closed and found 3 new items (1 Medium
+`Op::Rename` vanished-source replace with a displaced original dropped the job and closed the
+journal; 1 Medium/Low cancelling a resumed replace job whose original was already moved aside
+removed its temporary and closed the journal, stranding the original; 1 Low legacy v1-v3 replace
+`old` cleanup never fires on a strong file system). All fixed: the rename branch skips with
+`UnverifiedDestination` and keeps the journal; `old_displaced`/`stranded_old` keep the temporary
+and count the job as left on cancel during preparation, folder creation and after the workers
+(`SkippedFiles`, journal kept); legacy `old` non-removal is documented as a deliberate limit.
+`fileid::strength` now returns `Option<Strength>` with `is_weak` true only for a confirmed weak
+volume. After round 6 (2 runs): plan 153.6-155.4 ms, `interrupted()` 13.9 ms, resume
+257.0-258.1 ms, copy 367.1-403.6 ms. Tests: `fastcopy::tests` 107 passed / 0 failed / 2 ignored
+(x3), `fileid::tests` 10/0/0, `undofs::tests` 12/0/0; `cargo check` for rf-win tests/examples and
+rf-app tests passed; `git diff --check` clean.
+
+Review round 7 confirmed the three round 6 items closed and raised 6 Low/observations, all
+addressed: a `counted` index list stops a task that already failed as unverified from being counted
+again after a late cancel; `old_displaced` recognizes a displaced `-old.rfpart` even when `dst` is
+occupied; `discard()` not restoring the displaced original is documented as an explicit Limit;
+`T` records for folders created before an early return are written; the non-resume
+`copy_or_resume` cancel branch uses the same `old_displaced` guard; tests added for cancelling
+before folder creation, the legacy `.jrn3` vanished-source rename and a repeated cancelled resume.
+After round 7 (2 runs): plan 156.0-168.3 ms, `interrupted()` 13.8-14.9 ms, resume 257.6-261.9 ms,
+copy 356.9-397.7 ms. Tests: `fastcopy::tests` 109 passed / 0 failed / 2 ignored (x3),
+`fileid::tests` 10/0/0, `undofs::tests` 12/0/0; `cargo check` rf-win tests/examples and rf-app
+tests passed; `git diff --check` clean.
+
+Review round 8 confirmed the round 7 fixes correct (no High/Medium findings) and noted only test
+gaps; a test for a displaced original with a foreign destination was added. After round 8:
+`fastcopy::tests` 110 passed / 0 failed / 2 ignored, `fileid::tests` 10/0/0,
+`undofs::tests` 12/0/0.
+
+Final Release build (offline, locked): `cargo build --offline --locked --release -p rf-app --bin
+stingerfiles -j 2` exit 0, 376.6 s; `stingerfiles.exe` 59,540,480 bytes, SHA-256
+`9115C9B086BBDC5ACAE83EF173CF1678008463DA64E4C5A21C4305ACA8A362D1`. Isolated GUI acceptance on
+fresh profiles (en, 2 MB/s speed limit): all 6 scenarios PASS (kill+Resume+Undo 128/128 SHA-256;
+foreign destination skipped with partial-Undo warning and left untouched; replace on resume with
+Undo removing the new file and reporting `ReplacedOriginal`; legacy `.jrn3`/`.jrn2` warning and
+no automatic Undo; Cancel during Resume stopping cleanly; regular NTFS Replace+Undo). No defects
+found. Evidence and scripts: `%TEMP%\opencode\SF027-C.1-acceptance2\`.

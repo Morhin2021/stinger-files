@@ -90,7 +90,7 @@ fn measure() -> anyhow::Result<()> {
             (tracker.on_progress)(n as u32, i as u32, Some(p.file_name().unwrap().to_string_lossy().into_owned()));
             let moved = super::recycle_one(p, &p.to_string_lossy(), 0, deleted, &bin, &mut seed)
                 .ok_or_else(|| anyhow::anyhow!("mock recycle failed at {i}"))?;
-            tracker.results.lock().unwrap().push((p.clone(), moved.path));
+            tracker.results.lock().unwrap().push(crate::fileops::UndoItem::plain(p.clone(), moved.path, None, false));
         }
     } else {
         anyhow::ensure!(crate::fastdelete::delete_without_shell(&paths, tracker.clone(), 4)?);
@@ -101,8 +101,8 @@ fn measure() -> anyhow::Result<()> {
     let undo = tracker.take_finished_results();
     if mode == "bin" {
         anyhow::ensure!(undo.len() == n && fs::read_dir(&bin)?.count() == 2 * n);
-        println!("undo_capacity {} path_slack_bytes {}", undo.capacity(), undo.iter().map(|(a, b)| {
-            a.capacity() - a.as_os_str().len() + b.capacity() - b.as_os_str().len()
+        println!("undo_capacity {} path_slack_bytes {}", undo.capacity(), undo.iter().map(|it| {
+            it.src.capacity() - it.src.as_os_str().len() + it.dst.capacity() - it.dst.as_os_str().len()
         }).sum::<usize>());
         stage("undo_take");
     }

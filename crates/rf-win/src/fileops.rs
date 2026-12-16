@@ -374,6 +374,74 @@ impl ByteProgress {
     }
 }
 
+/// One object an operation made, with the proof needed to undo it safely (SF-027-C.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UndoItem {
+    pub src: PathBuf,
+    pub dst: PathBuf,
+    /// Identity of the object at `dst` when it was made; `None` when no strong proof could be
+    /// recorded (weak file system or a path the engine could not inspect). Undo never acts on an
+    /// item without a proof.
+    pub proof: Option<crate::fileid::FileId>,
+    pub is_dir: bool,
+    /// A new folder tree: one item covers the whole tree and its entries carry the identity of
+    /// every file and folder the copy made.
+    pub tree: Option<Arc<TreeProof>>,
+    /// The operation replaced an object already at `dst`; Undo removes the new object but cannot
+    /// restore the replaced original.
+    pub replace: bool,
+}
+
+impl UndoItem {
+    pub fn plain(src: PathBuf, dst: PathBuf, proof: Option<crate::fileid::FileId>, is_dir: bool) -> Self {
+        Self { src, dst, proof, is_dir, tree: None, replace: false }
+    }
+
+    /// Whether Undo has anything it may act on.
+    pub fn provable(&self) -> bool {
+        self.proof.is_some()
+    }
+}
+
+/// Identity of every object a new folder tree copy made (SF-027-C.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeProof {
+    pub root: PathBuf,
+    pub root_id: crate::fileid::FileId,
+    pub entries: Vec<TreeEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeEntry {
+    pub rel: PathBuf,
+    pub id: crate::fileid::FileId,
+    pub is_dir: bool,
+}
+
+/// Why an item was left alone by Undo (SF-027-C.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UndoExclusion {
+    /// No strong identity was recorded for the item.
+    Unproven,
+    /// The object at the path is not the one the operation made.
+    IdentityMismatch,
+    /// A folder still holds objects that are not ours; nothing foreign was deleted.
+    ForeignContentKept,
+    /// The path the item would be moved back to is taken.
+    DestinationOccupied,
+    /// The operation replaced an original; it cannot be restored.
+    ReplacedOriginal,
+    /// The item could not be undone for another reason (access, unsupported file system).
+    Unsupported,
+}
+
+/// What an Undo did, and what it deliberately left alone.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UndoReport {
+    pub removed: usize,
+    pub excluded: Vec<UndoExclusion>,
+}
+
 /// Progress reporting for one operation. `on_progress(total, done, current_item)`;
 /// `total`/`done` are the shell's abstract work units (use done/total as a fraction).
 pub struct Tracker {
@@ -382,9 +450,9 @@ pub struct Tracker {
     pub bytes: Arc<ByteProgress>,
     pub on_progress: Box<dyn Fn(u32, u32, Option<String>) + Send + Sync>,
     pub cancel: Arc<AtomicBool>,
-    /// (source, result) for every item the shell finished: the new copy/moved location, or the
-    /// item's path inside the Recycle Bin for deletes. Used to build undo records.
-    pub results: std::sync::Mutex<Vec<(PathBuf, PathBuf)>>,
+    /// One item per object the engine finished, with the identity needed for a safe Undo: the new
+    /// copy/moved location, or the item's path inside the Recycle Bin for deletes.
+    pub results: std::sync::Mutex<Vec<UndoItem>>,
     /// The work waits while this is set: our engine in its own loops, the shell's engine in its progress sink (`Sink::check`).
     pub paused: Arc<AtomicBool>,
     /// Copy speed limit in bytes per second; 0 = none (our engine only).
@@ -417,7 +485,7 @@ impl Tracker {
     /// SF-022: transfer the completed job's pairs to its sole undo consumer
     /// without duplicating both paths per file. Never drain an active job or a
     /// shared tracker used for several organizer batches.
-    pub fn take_finished_results(&self) -> Vec<(PathBuf, PathBuf)> {
+    pub fn take_finished_results(&self) -> Vec<UndoItem> {
         std::mem::take(&mut *self.results.lock().unwrap())
     }
 
@@ -488,7 +556,9 @@ impl Sink {
         }
         {
             if let (Some(a), Some(b)) = (fs_path(src), fs_path(created)) {
-                self.tracker.results.lock().unwrap().push((a, b));
+                let proof = crate::fileid::proof_of_path(&b);
+                let is_dir = std::fs::symlink_metadata(&b).is_ok_and(|m| m.is_dir());
+                self.tracker.results.lock().unwrap().push(UndoItem::plain(a, b, proof, is_dir));
             }
         }
     }
@@ -581,7 +651,10 @@ mod tests {
     #[test]
     fn finished_results_keep_the_original_allocation_and_order() {
         let t = Tracker::new(Box::new(|_, _, _| {}), Default::default());
-        let expected = vec![(PathBuf::from("a"), PathBuf::from("b")), (PathBuf::from("資料"), PathBuf::from("c"))];
+        let expected = vec![
+            UndoItem::plain(PathBuf::from("a"), PathBuf::from("b"), None, false),
+            UndoItem::plain(PathBuf::from("資料"), PathBuf::from("c"), None, false),
+        ];
         *t.results.lock().unwrap() = expected.clone();
         let address = t.results.lock().unwrap().as_ptr();
         let results = t.take_finished_results();
@@ -623,7 +696,7 @@ mod tests {
         assert!(calls.load(Ordering::Relaxed) > 0);
         let res = t.results.lock().unwrap().clone();
         assert_eq!(res.len(), 1);
-        assert!(res[0].1.ends_with("dst\\x.txt"), "{res:?}");
+        assert!(res[0].dst.ends_with("dst\\x.txt"), "{res:?}");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

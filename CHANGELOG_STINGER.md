@@ -341,3 +341,17 @@ on top.
   resume but warn that Undo is unavailable instead of reconstructing history;
   duplicate journals prefer the undo-capable one; undo skips destinations that
   are already gone.
+- SF-027-C.1 (local, safety hotfix): Resume and Undo no longer adopt user files
+  or folders that appeared at a destination after a crash. Journals (`.jrn4`)
+  record object identities (rename source, planned replace target, created
+  folders, created destination/temporary, finished destinations) and
+  Resume/Undo verify them through pinned file handles; anything that cannot be
+  proven is left untouched with a warning, foreign files in a recreated folder
+  are kept, and replace conflicts never fall back to the shell. Finished and
+  created identities are flushed per file, so a killed run keeps the proof of
+  its completed files and Resume can finish or remove its own partial copy
+  without touching another object; a displaced original is deleted only once
+  the new copy is proven in place, and file systems without identities keep
+  the previous name-based rule with a limited-Undo warning. Undo after Replace
+  still removes the new file without restoring the overwritten original, now
+  reported explicitly. Older journals stay resumable without automatic Undo.

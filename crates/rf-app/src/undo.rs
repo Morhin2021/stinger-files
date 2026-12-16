@@ -7,7 +7,7 @@ use std::sync::{Arc, Weak};
 
 use gpui_kit::*;
 use parking_lot::Mutex;
-use rf_win::fileops::Transfer;
+use rf_win::fileops::{Transfer, UndoExclusion, UndoItem, UndoReport};
 
 #[derive(Debug, Clone)]
 pub enum UndoOp {
@@ -15,8 +15,8 @@ pub enum UndoOp {
     Created { path: PathBuf },
     /// Several items made by one command (the shortcuts of "Paste shortcut" or "Create shortcut"): one Ctrl+Z takes them all away.
     CreatedAll { paths: Vec<PathBuf> },
-    /// (source, result) pairs reported by the shell.
-    Transferred { kind: Transfer, pairs: Vec<(PathBuf, PathBuf)> },
+    /// Objects made by a copy or move, with the identity needed for a safe Undo (SF-027-C.1).
+    Transferred { kind: Transfer, items: Vec<UndoItem> },
     /// (original path, path inside the Recycle Bin)
     Recycled { pairs: Vec<(PathBuf, PathBuf)> },
     /// "Flatten folder" on `dir`.
@@ -97,7 +97,11 @@ impl History {
         if matches!(op, UndoOp::Recycled { .. }) {
             self.replay = Arc::downgrade(&ticket);
         } else if redo {
-            self.record(op.clone());
+            // A redone transfer is a fresh copy or move with new objects: the old identities
+            // cannot be undone again, so it does not go back on the undo stack (SF-027-C.1).
+            if !matches!(op, UndoOp::Transferred { .. }) {
+                self.record(op.clone());
+            }
         } else if !matches!(op, UndoOp::Created { .. } | UndoOp::CreatedAll { .. }) {
             self.redo.push(op.clone());
         }
@@ -164,7 +168,8 @@ pub fn last_made(path: &std::path::Path) -> bool {
 
 fn top_made(stack: &[UndoOp], path: &std::path::Path) -> bool {
     match stack.last() {
-        Some(UndoOp::Transferred { pairs, .. } | UndoOp::Recycled { pairs }) => pairs.iter().any(|(_, made)| made == path),
+        Some(UndoOp::Transferred { items, .. }) => items.iter().any(|it| it.dst == path),
+        Some(UndoOp::Recycled { pairs }) => pairs.iter().any(|(_, made)| made == path),
         _ => false,
     }
 }
@@ -172,7 +177,7 @@ fn top_made(stack: &[UndoOp], path: &std::path::Path) -> bool {
 #[cfg(test)]
 mod tests {
     // (not `use super::*`: the toolkit's glob brings an attribute named `test` that shadows the real one)
-    use super::{PathBuf, Transfer, UndoOp, present_pairs, top_made};
+    use super::{PathBuf, Transfer, UndoItem, UndoOp, present_items, top_made};
 
     fn recycled(bin: &str) -> UndoOp {
         UndoOp::Recycled { pairs: vec![("source".into(), bin.into())] }
@@ -280,22 +285,44 @@ mod tests {
     }
 
     #[test]
-    fn present_pairs_drops_destinations_that_are_already_gone() {
+    fn redo_of_a_transfer_does_not_return_its_stale_identities_to_undo() {
+        let mut h = super::History::new();
+        let item = UndoItem::plain(PathBuf::from("src.bin"), PathBuf::from("dst.bin"), None, false);
+        h.push(UndoOp::Transferred { kind: Transfer::Copy, items: vec![item] });
+        let (op, ticket) = h.take(false).expect("undo");
+        assert!(matches!(op, UndoOp::Transferred { .. }));
+        assert_eq!(h.redo.len(), 1, "the undo went to the redo stack");
+        drop(ticket);
+        let (op, ticket) = h.take(true).expect("redo");
+        assert!(matches!(op, UndoOp::Transferred { .. }));
+        drop(ticket);
+        assert!(h.undo.is_empty(), "a redone transfer has new objects and cannot be undone from the old record");
+        assert!(h.redo.is_empty());
+    }
+
+    #[test]
+    fn present_items_drops_destinations_that_are_already_gone() {
         let dir = std::env::temp_dir().join(format!("rf-undo-present-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let there = dir.join("there.txt");
         let gone = dir.join("gone.txt");
         std::fs::write(&there, b"x").unwrap();
-        let pairs = vec![(dir.join("s1"), there.clone()), (dir.join("s2"), gone)];
-        assert_eq!(present_pairs(pairs), vec![(dir.join("s1"), there)]);
+        let items = vec![
+            UndoItem::plain(dir.join("s1"), there.clone(), None, false),
+            UndoItem::plain(dir.join("s2"), gone, None, false),
+        ];
+        assert_eq!(present_items(items), vec![UndoItem::plain(dir.join("s1"), there, None, false)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn the_undo_button_of_a_card_needs_its_own_record_on_top_of_the_stack() {
         let made = PathBuf::from(r"C:\rf-test-card\made.bin");
-        let copy = UndoOp::Transferred { kind: Transfer::Copy, pairs: vec![(PathBuf::from(r"C:\rf-test-card\src.bin"), made.clone())] };
+        let copy = UndoOp::Transferred {
+            kind: Transfer::Copy,
+            items: vec![UndoItem::plain(PathBuf::from(r"C:\rf-test-card\src.bin"), made.clone(), None, false)],
+        };
         let bin = UndoOp::Recycled { pairs: vec![(PathBuf::from(r"C:\rf-test-card\gone.bin"), PathBuf::from(r"C:\$Recycle.Bin\S-1\$R123.bin"))] };
         assert!(!top_made(&[], &made), "an empty stack");
         assert!(top_made(&[copy.clone()], &made));
@@ -319,10 +346,69 @@ pub fn forget_organized(token: u64) -> bool {
     true
 }
 
-/// Drops pairs whose destination is already gone (removed by the user after a crash or resume):
-/// Undo must not fail on them or touch anything else (SF-027-C).
-fn present_pairs(pairs: Vec<(PathBuf, PathBuf)>) -> Vec<(PathBuf, PathBuf)> {
-    pairs.into_iter().filter(|(_, dst)| std::fs::symlink_metadata(dst).is_ok()).collect()
+/// Drops items whose destination is already gone (removed by the user after a crash or resume):
+/// Undo must not fail on them or touch anything else (SF-027-C.1).
+fn present_items(items: Vec<UndoItem>) -> Vec<UndoItem> {
+    items.into_iter().filter(|it| std::fs::symlink_metadata(&it.dst).is_ok()).collect()
+}
+
+fn undo_transferred(kind: Transfer, items: Vec<UndoItem>, cx: &mut App) {
+    let items = present_items(items);
+    if items.is_empty() {
+        return;
+    }
+    let what = match kind {
+        Transfer::Copy => t!("Kopyalama"),
+        Transfer::Move => t!("Taşıma"),
+    };
+    let prefix = format!("{} {what}", t!("Geri alınıyor:"));
+    let report: Arc<std::sync::Mutex<Option<UndoReport>>> = Arc::default();
+    let shared = report.clone();
+    let id_cell = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let id_done = id_cell.clone();
+    let title_done = prefix.clone();
+    let id = crate::status_center::start_with_id(
+        cx,
+        prefix,
+        move |t| {
+            let cancel = t.cancel.clone();
+            let stopped = || cancel.load(std::sync::atomic::Ordering::Relaxed);
+            let r = match kind {
+                Transfer::Copy => rf_win::undofs::undo_copy(&items, &stopped),
+                Transfer::Move => rf_win::undofs::undo_move(&items, &stopped),
+            };
+            let cancelled = stopped();
+            *shared.lock().unwrap() = Some(r);
+            Ok(!cancelled)
+        },
+        Some(Box::new(move |_ok, cx: &mut App| {
+            let Some(r) = report.lock().unwrap().take() else { return };
+            let id = id_done.get();
+            if id == 0 {
+                return;
+            }
+            let others = r.excluded.iter().filter(|e| !matches!(e, UndoExclusion::ReplacedOriginal)).count();
+            let replaced = r.excluded.iter().any(|e| matches!(e, UndoExclusion::ReplacedOriginal));
+            let partial = (others > 0).then(|| {
+                crate::organizer::plural(
+                    others,
+                    t!("Undo is partial: 1 item was changed or could not be verified and was left untouched."),
+                    t!("Undo is partial: {n} items were changed or could not be verified and were left untouched."),
+                )
+            });
+            let replaced_note = replaced.then(|| t!("Undo removed the new item(s); replaced originals are not restored.").to_string());
+            let note = match (partial, replaced_note) {
+                (Some(a), Some(b)) => Some(format!("{a} {b}")),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(note) = note {
+                crate::status_center::set_result(cx, id, Some(format!("{title_done} — {note}")), None);
+            }
+        })),
+    );
+    id_cell.set(id);
 }
 
 fn undo_op(op: UndoOp, ticket: Arc<()>, cx: &mut App) {
@@ -335,23 +421,7 @@ fn undo_op(op: UndoOp, ticket: Arc<()>, cx: &mut App) {
         }
         UndoOp::Created { path } => crate::status_center::delete_ex(cx, vec![path], false, false),
         UndoOp::CreatedAll { paths } => crate::status_center::delete_ex(cx, paths, false, false),
-        UndoOp::Transferred { kind: Transfer::Copy, pairs } => {
-            let pairs = present_pairs(pairs);
-            if pairs.is_empty() { return; }
-            crate::status_center::delete_ex(cx, pairs.into_iter().map(|(_, dst)| dst).collect(), false, false)
-        }
-        UndoOp::Transferred { kind: Transfer::Move, pairs } => {
-            // Move everything back, grouped by original folder.
-            let mut groups: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> = Default::default();
-            for (src, dst) in present_pairs(pairs) {
-                if let Some(parent) = src.parent() {
-                    groups.entry(parent.to_path_buf()).or_default().push(dst);
-                }
-            }
-            for (dir, items) in groups {
-                crate::status_center::transfer_ex(cx, Transfer::Move, items, dir, false);
-            }
-        }
+        UndoOp::Transferred { kind, items } => undo_transferred(kind, items, cx),
         UndoOp::Recycled { pairs } => {
             let n = pairs.len();
             let mut work = PendingReplay { history: &HISTORY, ticket, pairs: Some(pairs), redo: false };
@@ -401,15 +471,19 @@ pub fn redo(cx: &mut App) {
             });
         }
         UndoOp::Created { .. } | UndoOp::CreatedAll { .. } => {}
-        UndoOp::Transferred { kind, pairs } => {
+        UndoOp::Transferred { kind, items } => {
             let mut groups: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> = Default::default();
-            for (src, dst) in pairs {
-                if let Some(parent) = dst.parent() {
-                    groups.entry(parent.to_path_buf()).or_default().push(src);
+            for it in items {
+                let (from, to) = match kind {
+                    Transfer::Copy => (it.src, it.dst.parent().map(|p| p.to_path_buf())),
+                    Transfer::Move => (it.dst, it.src.parent().map(|p| p.to_path_buf())),
+                };
+                if let Some(dir) = to {
+                    groups.entry(dir).or_default().push(from);
                 }
             }
-            for (dir, items) in groups {
-                crate::status_center::transfer_ex(cx, kind, items, dir, false);
+            for (dir, sources) in groups {
+                crate::status_center::transfer_ex(cx, kind, sources, dir, false);
             }
         }
         UndoOp::Recycled { pairs } => {

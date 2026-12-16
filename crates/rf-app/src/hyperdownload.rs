@@ -638,7 +638,9 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui_kit::App) {
                         }
                         let _ = rpc.call("aria2.removeDownloadResult", vec![json!(gid)]);
                         if let Some(p) = s.path {
-                            t.results.lock().unwrap().push((PathBuf::from(&url), p));
+                            let proof = rf_win::fileid::proof_of_path(&p);
+                            let is_dir = p.is_dir();
+                            t.results.lock().unwrap().push(rf_win::fileops::UndoItem::plain(PathBuf::from(&url), p, proof, is_dir));
                         }
                         (t.on_progress)(1, 1, None);
                         return Ok(true);

@@ -82,6 +82,10 @@ pub fn op_failure_text(err: &anyhow::Error) -> String {
         let n = m.left.to_string();
         return crate::t!("{n} öğenin taşındığı doğrulanamadı. Kaynağı ve hedefi kontrol edin.").replace("{n}", &n);
     }
+    if let Some(s) = err.downcast_ref::<rf_win::fastcopy::SkippedFiles>() {
+        let n = s.left.to_string();
+        return crate::t!("{n} item(s) could not be transferred because their destination could not be confirmed as part of this operation; they were left untouched.").replace("{n}", &n);
+    }
     if let Some(s) = err.downcast_ref::<EngineStalled>() {
         return crate::t!("Windows'un dosya motoru {n} saniyede başlamadı; Explorer kapanmış ya da takılmış olabilir. İşlem yine de bitebilir: Windows'un kendi penceresine bakın.").replace("{n}", &s.waited.as_secs().to_string());
     }
@@ -133,6 +137,10 @@ mod tests {
         let m: anyhow::Error = rf_win::fastcopy::MoveIncomplete { left: 4 }.into();
         let text = op_failure_text(&m);
         assert!(text.contains('4') && !text.contains("{n}"), "{text}");
+        // A destination that could not be confirmed as ours is left untouched and counted.
+        let s: anyhow::Error = rf_win::fastcopy::SkippedFiles { left: 2 }.into();
+        let text = op_failure_text(&s);
+        assert!(text.contains('2') && !text.contains("{n}"), "{text}");
         // anything else is its own text
         assert_eq!(op_failure_text(&anyhow::anyhow!("disk full")), "disk full");
     }

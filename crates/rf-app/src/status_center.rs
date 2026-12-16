@@ -1204,12 +1204,12 @@ fn transfer_inner(
         } else {
             fileops::transfer_tracked(kind, &sources, &dest, t.clone())
         };
-        let pairs = t.take_finished_results();
+        let items = t.take_finished_results();
         // what now sits directly in the destination: the new item, or the folder a merge went into
         let mut tops: Vec<std::path::PathBuf> = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        for (_, dst) in &pairs {
-            if let Some(first) = dst.strip_prefix(&top).ok().and_then(|rel| rel.components().next()) {
+        for it in &items {
+            if let Some(first) = it.dst.strip_prefix(&top).ok().and_then(|rel| rel.components().next()) {
                 let p = top.join(first);
                 if seen.insert(p.clone()) {
                     tops.push(p);
@@ -1221,9 +1221,9 @@ fn transfer_inner(
             crate::places::note_arrivals(&tops);
         }
         *landed.lock().unwrap() = tops;
-        if record && !pairs.is_empty() {
-            *marker.lock().unwrap() = pairs.first().map(|(_, made)| made.clone());
-            crate::undo::push(crate::undo::UndoOp::Transferred { kind, pairs });
+        if record && !items.is_empty() {
+            *marker.lock().unwrap() = items.first().map(|it| it.dst.clone());
+            crate::undo::push(crate::undo::UndoOp::Transferred { kind, items });
         }
         r
     }, Some(on_done));
@@ -1425,6 +1425,9 @@ pub fn resume_job(cx: &mut App, job: rf_win::fastcopy::Interrupted) {
                 let note = match reason {
                     rf_win::fastcopy::UndoLimit::LegacyJournal => t!("Undo is unavailable: this job was resumed from an older journal."),
                     rf_win::fastcopy::UndoLimit::SourceMissing => t!("Undo is partial: a source disappeared before it could be confirmed."),
+                    rf_win::fastcopy::UndoLimit::UnverifiedDestination => {
+                        t!("Undo is partial: a destination could not be confirmed as ours and was left untouched.")
+                    }
                 };
                 crate::status_center::set_result(cx, id, Some(format!("{title_done} — {note}")), None);
             }
@@ -1437,13 +1440,13 @@ pub fn resume_job(cx: &mut App, job: rf_win::fastcopy::Interrupted) {
         let r = rf_win::fastcopy::resume(&job.journal, t.clone());
         let limited = *t.undo_limited.lock().unwrap();
         *outcome.lock().unwrap() = limited;
-        let mut pairs = t.take_finished_results();
+        let mut items = t.take_finished_results();
         if matches!(limited, Some(rf_win::fastcopy::UndoLimit::LegacyJournal)) {
-            pairs.clear();
+            items.clear();
         }
-        if !pairs.is_empty() {
-            *marker.lock().unwrap() = pairs.first().map(|(_, made)| made.clone());
-            crate::undo::push(crate::undo::UndoOp::Transferred { kind: job.kind, pairs });
+        if !items.is_empty() {
+            *marker.lock().unwrap() = items.first().map(|it| it.dst.clone());
+            crate::undo::push(crate::undo::UndoOp::Transferred { kind: job.kind, items });
         }
         r
     }, Some(on_done));
@@ -1898,10 +1901,11 @@ pub(crate) fn delete_recorded(
             fileops::delete_tracked(&paths, permanent, t.clone())
         };
         if record {
-            let pairs = t.take_finished_results();
-            if pairs.is_empty() {
+            let items = t.take_finished_results();
+            if items.is_empty() {
                 return r;
             }
+            let pairs: Vec<(std::path::PathBuf, std::path::PathBuf)> = items.into_iter().map(|it| (it.src, it.dst)).collect();
             *marker.lock().unwrap() = pairs.first().map(|(_, bin)| bin.clone());
             let op = crate::undo::UndoOp::Recycled { pairs };
             match history {
@@ -2455,9 +2459,9 @@ mod tests {
         let forward = tracker();
         assert!(rf_win::fastcopy::transfer(Transfer::Move, std::slice::from_ref(&src), &target, forward.clone()).unwrap());
         assert!(!src.exists());
-        let pairs = forward.results.lock().unwrap().clone();
-        assert_eq!(pairs.len(), 1);
-        let (original, moved) = &pairs[0];
+        let items = forward.results.lock().unwrap().clone();
+        assert_eq!(items.len(), 1);
+        let (original, moved) = (&items[0].src, &items[0].dst);
         assert_eq!(original, &src.join("item"));
         assert_eq!(moved, &merged.join("item"));
         let parent = original.parent().unwrap();

@@ -183,7 +183,7 @@ impl Recycler for ShellRecycler {
         // `false`: to the Recycle Bin, never permanently
         crate::fileops::delete_tracked(paths, false, self.tracker.clone())?;
         let results = self.tracker.results.lock().unwrap();
-        Ok(results[before.min(results.len())..].to_vec())
+        Ok(results[before.min(results.len())..].iter().map(|it| (it.src.clone(), it.dst.clone())).collect())
     }
 }
 

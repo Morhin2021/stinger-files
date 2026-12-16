@@ -966,3 +966,200 @@ search-pipe (`\x01quit`), DirectLook (PID 17172) завершился сам;
 побайтно не изменились. Откат не потребовался.
 
 Push и публикация не выполнялись.
+
+## SF-027-C.1 — безопасные Resume/Undo по идентичности объектов, 2026-12-16
+
+Hotfix поверх `d3162984` (SF-027-C). Причина: `.jrn3` хранил undo-пары по
+путям, а Resume/Undo доверяли самому факту существования пути. Если после
+аварии пользователь создал/заменил файл в месте назначения (или пересоздал
+каталог), Resume мог присвоить этот объект операции, а Undo — удалить его,
+рекурсивно удалить посторонние файлы в восстановленном каталоге или
+перезаписать подменённый оригинал при replace/rename. Ограничение
+Replace/Undo (перезаписанный оригинал не восстанавливается) не было
+зафиксировано явно.
+
+Реализация:
+- `rf-win/src/fileid.rs` (новый): `FileId` (серийный номер тома + индекс файла
+  NTFS/ReFS с handle), `Strength` (Strong только локальные NTFS/ReFS; сетевые
+  пути по написанию, типу диска и UNC-корню тома всегда Weak); `letter_root`,
+  `query_volume`, `volume_root`, `unc_root`; strong-ответы кэшируются по
+  точке монтирования вместе с serial и сверяются с serial handle, weak не
+  кэшируются; `proof_of_path`, `open_verified`, `open_verified_exclusive`,
+  `open_exclusive` (DELETE + запрет delete-sharing, проверка личности на
+  удерживаемом handle), `create_exclusive`, `open_for_write`, `delete_handle`,
+  `rename_handle_keep`, `is_destination_occupied`.
+- `rf-win/src/undofs.rs` (новый): Undo только через проверенные handle
+  (`remove_verified`, `undo_copy`, `undo_move`, `remove_created`,
+  `copy_back_verified` с удержанием проверенного handle на время `CopyFile2` в
+  эксклюзивно созданный файл, `move_back_verified`, cross-volume move);
+  `remove_tree` сохраняет постороннее содержимое (`ForeignContentKept`) и
+  необъяснённые остатки.
+- `rf-win/src/fastcopy.rs`: журнал `.jrn4` — идентичности `I` (источник
+  rename), `O` (планируемый оригинал replace), `T` (созданные каталоги), `X`
+  (файл назначения или `.rfpart`, созданный запуском до записи данных) и `F`
+  с идентичностью destination (`index:vol:index:created`); `undo_capable`
+  только v4; `interrupted()` сканирует `.jrn4`, дубликаты — по `rank()`. Для
+  v4 `X` пишется с немедленным flush сразу после `create_exclusive`, а `F` —
+  сразу на каждый завершённый файл (батчирование по 64/потоку осталось для
+  v1–v3). Задачи несут `src_id`/`planned_dst_id`/`started_id`; rename/copy/replace проверяют личности
+  источника и назначения на закреплённых handle (`open_replace_target`,
+  `swap_in` переносит проверенный оригинал в `-old.rfpart`); любой сбой после
+  открытия планового оригинала и любая неподтверждённая личность →
+  `JobFail::Unverified`, shell не получает задачу; `remove_verified`/
+  `remove_part`/`remove_old`/`clean_part` удаляют только по подтверждённой
+  личности (по имени — только на weak ФС или для legacy-журналов); `resume`
+  присваивает пары только проверенным объектам, продолжает или удаляет
+  частичную копию/`.rfpart` только при совпадении её личности с `X`,
+  остальные пропускает с `UndoLimit::UnverifiedDestination` и
+  считает в `SkippedFiles`; legacy-журналы возобновляются без автоматического
+  Undo (`UndoLimit::LegacyJournal`).
+- `rf-win/src/fileops.rs`: `UndoItem` с `proof`/`replace`/`kind`, `TreeProof`/
+  `TreeEntry` для каталогов, `UndoReport` с исключениями (`Unproven`,
+  `IdentityMismatch`, `ForeignContentKept`, `ReplacedOriginal`,
+  `DestinationOccupied`, `Unsupported`), `Tracker.undo_limited`.
+- `rf-app/src/undo.rs`, `status_center.rs`, `shellless.rs`, `i18n_en.rs`:
+  передачи proof через `UndoOp::Transferred`, `redo` не возвращает устаревшие
+  идентичности, новые предупреждения Resume/Undo (английский в обоих местах).
+- `set_journal_dir` в `cfg(test)` использует thread-local каталог журналов —
+  параллельные тесты не блокируют журналы друг друга (флаки `fastcopy::tests`).
+- `examples/resume_race.rs` принимает `.jrn4`.
+
+Ограничение (явно): Replace + Undo не восстанавливает перезаписанный оригинал;
+Undo удаляет новый объект и сообщает `ReplacedOriginal`; оставшийся
+`-old.rfpart` удаляется при resume только по плановой личности (или по имени на
+weak ФС).
+
+Ревью `stinger-reviewer`: 4 раунда. Раунд 1 — критические находки по TOCTOU и
+присвоению по пути (переписано на handle-проверки); раунд 2 — `copy_back_verified`
+и `remove_tree`; раунд 3 — 7 замечаний (маппинг `Io` в `Unverified`, счётчики
+`SkippedFiles`, `unc_root`/кэш только Strong, `remove_old` в ветках resume,
+`remove_verified` при `None`, handle в `copy_back_verified`, `remove_tree`
+145/foreign), все внесены; раунд 4 — 2 Low (ветка `None` в `remove_created`
+теперь удаляет только на weak ФС; rename с `src_id == None` на strong ФС при
+полученной идентичности → `Unverified`), внесены. Остаточные Low-риски:
+кэшируются только strong-ответы; legacy-журнал считает любой shell-сбой
+`unverified` в сообщении (данные целы); fresh replace без плановой личности
+считается неподтверждённым; шар, смонтированный в локальную папку,
+определяется через UNC-корень `GetVolumePathNameW` (на реальном шаре не
+проверялось); `finish_with_shell` при одновременном отказе shell/`bad`
+возвращает `PartlyDone` без счётчика `unverified`.
+
+Delta по находке `stinger-tester` (систематическая регрессия): `F`-записи
+батчились по 64 или по завершению потока, поэтому при kill после 16 из 128
+файлов `F` не было вовсе — Resume считал 16 файлов неподтверждёнными
+(`SkippedFiles`), журнал оставался навсегда, Undo был частичным; частичный
+файл/`.rfpart` после kill тоже пропускался навсегда. Исправлено: запись `X`
+сразу после `create_exclusive` (с flush), `F` сразу на каждый файл для v4,
+продолжение/удаление частичной копии и `.rfpart` только при совпадении
+личности с `X` (`clean_part`, ветки подготовки resume, проверка
+`started_id` в `copy_or_resume`), тесты
+`sf027c1_worker_records_finished_identity_before_the_run_ends`,
+`sf027c1_resume_finishes_its_own_partial_copy`,
+`sf027c1_resume_leaves_a_partial_copy_with_another_identity`,
+`sf027c1_resume_handles_a_replace_temporary_by_identity`; обновлён
+`resume_after_a_crash`.
+
+Ревью раунда 5 (по delta): 1 High, 2 Medium, 4 Low — все внесены.
+High: `remove_old` удалял вытесненный оригинал в ветках, где замена не
+подтверждена (чужой dst; пропавший источник при крэше между swap) — теперь
+оригинал удаляется только после доказанной замены, в ветках пропуска/пропажи
+источника `old`/`tmp` не трогаются, задача считается пропущенной с
+`UnverifiedDestination` и журнал сохраняется. Medium: (1) `clean_part` в
+ветке `!src_there` удалял свой `tmp`, после чего устаревший `tmp_there` давал
+ложный пропуск — очистка перенесена, `tmp_there` пересчитывается по факту;
+(2) weak ФС (FAT/exFAT/SMB) блокировала все завершённые/частичные файлы и
+rename в v4-resume — добавлен прежний path/name-fallback при
+`strength == Weak` (для strong ФС F без id по-прежнему не подтверждение,
+тест `sf027c1_resume_weak_fs_or_missing_id_excludes_undo` сохранён), в
+`clean_part` возвращён weak-fallback, weak resume выставляет
+`UnverifiedDestination`. Low: отмена replace-копии удаляет `tmp` через
+`remove_verified(&tmp, id)` (не по пути); отмена resume большой replace-копии
+удаляет свой `tmp` по id до возврата ошибки (журнал не остаётся с сиротой);
+флейки теста `sf027c1_worker_records_finished_identity_before_the_run_ends`
+устранены детерминированным тест-хуком после записи `F`; добавлены тесты
+`sf027c1_resume_keeps_displaced_original_when_destination_is_foreign`,
+`sf027c1_resume_keeps_original_and_temporary_when_source_vanished`,
+`sf027c1_continue_partial_copy_checks_identity`,
+`sf027c1_resume_continues_a_big_partial_copy` (ветка `j.resume`). Новые
+остаточные риски зафиксированы в CUSTOMIZATIONS.md: потеря питания/сбой ОС
+(flush без sync на каждую запись, sync ≤ раз в 250 мс), микроокно между
+`create_exclusive` и `X` при повторном крэше, legacy `.jrn3` replace с
+большим `.rfpart`, path-fallback на weak ФС. Тесты после раунда 5:
+`fastcopy::tests` 103 passed / 0 failed / 2 ignored (×3 прогона),
+`fileid::tests` 10/0/0, `undofs::tests` 12/0/0; бенч: plan 151.5–151.7 ms,
+`interrupted()` 13.8–13.9 ms, resume 260.1–262.1 ms, copy 360.4–467.3 ms.
+
+Ревью раунда 6 (подтвердило закрытие 7 пунктов раунда 5; 3 новые находки —
+внесены). Medium: (1) `Op::Rename` при `!src_there && !dst_there && replace`
+и существующем `-old.rfpart` молча терял вытесненный оригинал и закрывал
+журнал — теперь `UnverifiedDestination` + `skipped_files`/`skipped_srcs`,
+журнал сохраняется (тест `sf027c1_resume_keeps_original_when_rename_source_vanished`);
+(2) отмена resume replace-задачи, оригинал которой уже вынесен в `old`, а
+`dst` отсутствует, удаляла `tmp` и закрывала журнал — добавлены
+`old_displaced`/`stranded_old`: отмена во время подготовки (`resume`), во
+время создания папок и после воркеров (`run_jobs_prior`) засчитывает такую
+задачу как оставленную (`SkippedFiles`, `UnverifiedDestination`, журнал
+остаётся), а отмена копии/после копирования не удаляет `tmp` при вынесенном
+оригинале (`copy_or_resume`, `run_job_inner`); тесты
+`sf027c1_cancel_resume_keeps_displaced_original` (тест-хук `AFTER_PREP`),
+`sf027c1_cancel_during_resume_keeps_displaced_original`,
+`sf027c1_cancel_partial_replace_keeps_temporary_when_original_displaced`.
+Low: (3) legacy v1–v3 replace: `planned_ids` пуст, `remove_old(..., None)` на
+strong ФС не удаляет `-old.rfpart` по имени — осознанный отказ (данные не
+теряются, скрытая копия остаётся; legacy-журнал и так без автоматического
+Undo), зафиксировано в CUSTOMIZATIONS.md. Дополнительно `fileid::strength`
+возвращает `Option<Strength>`, добавлен `is_weak` (только подтверждённый
+Weak): транзиентный отказ опроса тома больше не включает name-based fallback
+на strong ФС. Тесты после раунда 6: `fastcopy::tests` 107 passed / 0 failed /
+2 ignored (×3 прогона), `fileid::tests` 10/0/0, `undofs::tests` 12/0/0;
+`cargo check --offline --locked -p rf-win --tests --examples -j 2` и
+`-p rf-app --tests -j 2` прошли, `git diff --check` чист; бенч (2 прогона):
+plan 153.6–155.4 ms, `interrupted()` 13.9 ms, resume 257.0–258.1 ms,
+copy 367.1–403.6 ms.
+
+Ревью раунда 7 (по правкам раунда 6): подтвердило закрытие всех 3 находок
+раунда 6; 6 Low/наблюдений — внесены. (1) Гонка «ошибка задачи → отмена»
+давала двойной счёт `unverified`/`skipped` — добавлен список уже учтённых
+индексов (`counted`), финальный скан его исключает. (2) `old_displaced`
+больше не требует отсутствия `dst`: вынесенный оригинал в `-old.rfpart`
+распознаётся и при занятом чужом `dst` (отмена/сбой не закрывают журнал).
+(3) `discard()` не восстанавливает оригинал из `-old.rfpart` — зафиксировано
+как явный Limit в CUSTOMIZATIONS.md (данные не теряются). (4) Добавлены тесты
+ветки отмены до создания папок (`sf027c1_cancel_before_resume_folders_keeps_displaced_original`),
+legacy `.jrn3` для исчезнувшего источника rename
+(`sf027c1_legacy_resume_keeps_original_when_rename_source_vanished`) и
+повторной отмены (2 раунда в `sf027c1_cancel_resume_keeps_displaced_original`);
+свежая ветка `copy_or_resume` при отмене с вынесенным оригиналом проверена в
+`sf027c1_cancel_partial_replace_keeps_temporary_when_original_displaced`.
+(5) В ранних выходах `run_jobs_prior` (отмена/ошибка создания папок) теперь
+пишутся `T`-записи созданных папок (`jr.dirs_batch`). (6) Та же защита
+`old_displaced` применена в не-resume ветке `copy_or_resume`. Тесты после
+раунда 7: `fastcopy::tests` 109 passed / 0 failed / 2 ignored (×3 прогона),
+`fileid::tests` 10/0/0, `undofs::tests` 12/0/0; `cargo check` rf-win/rf-app
+чисто, `git diff --check` чист; бенч (2 прогона): plan 156.0–168.3 ms,
+`interrupted()` 13.8–14.9 ms, resume 257.6–261.9 ms, copy 356.9–397.7 ms.
+
+Ревью раунда 8 (по дельте раунда 7): подтвердило корректность всех правок
+(двойной счёт, расширенный `old_displaced`, не-resume ветка, ранние `dirs_batch`,
+тесты); новых дефектов High/Medium нет. Добавлен тест
+`sf027c1_cancel_resume_keeps_displaced_original_when_destination_is_foreign`
+(вынесенный оригинал при занятом чужом `dst`), в остаточные риски
+CUSTOMIZATIONS.md внесено теоретическое совпадение pid-тега без журнала. Тесты
+после раунда 8: `fastcopy::tests` 110 passed / 0 failed / 2 ignored, `fileid`
+10/0/0, `undofs` 12/0/0.
+
+Финальная приёмка (2026-12-16): Release x64 `stingerfiles.exe` (59 540 480 байт,
+SHA-256 `9115C9B086BBDC5ACAE83EF173CF1678008463DA64E4C5A21C4305ACA8A362D1`,
+сборка 376.6 с) прошёл целевые тесты и изолированную GUI-приёмку на свежих
+профилях (en, лимит 2 МБ/с): 1) Copy 128 файлов → kill → Resume 128/128
+SHA-256 → Undo удалил всё, jobs/журнал пусты; 2) подмена destination после kill
+— посторонний файл не тронут, пропуск с предупреждением «Undo is partial…»;
+3) Replace на Resume — новый заменяет старый, Undo удаляет новый и сообщает
+«replaced originals are not restored»; 4a/b) legacy `.jrn3`/`.jrn2` —
+предупреждение, Resume 128/128 без автоматического Undo; 5) Cancel во время
+Resume — процесс жив, источник цел, чужие файлы не тронуты; 6) обычный Replace
+на NTFS + Undo — удалён новый, оригинал не восстановлен. Дефектов не выявлено;
+окно буфера журнала (`BufWriter`: при kill у только что скопированного файла
+может не быть `F`) безопасно обрабатывается Resume (перепроверка/перекопирование).
+
+Измерения и тесты — в BENCHMARKS.md.
