@@ -505,7 +505,7 @@ pub fn copy_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
         return;
     }
     let (tx, rx) = std::sync::mpsc::channel();
-    rf_win::sta::run(move |owner| {
+    rf_win::sta::run_clipboard(move |owner| {
         if let Err(e) = rf_win::clipboard::clear(owner) {
             log::warn!("clipboard: {e:#}");
         }
@@ -525,7 +525,7 @@ pub fn copy_items(cx: &mut gpui_kit::App, paths: Vec<PathBuf>) {
             return Ok(true);
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        rf_win::sta::run(move |owner| {
+        rf_win::sta::run_clipboard(move |owner| {
             let _ = tx.send(rf_win::clipboard::set_files(owner, &real, rf_win::fileops::Transfer::Copy));
         });
         rx.recv().map_err(|_| anyhow::anyhow!("pano"))??;

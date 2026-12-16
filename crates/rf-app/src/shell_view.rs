@@ -50,7 +50,7 @@ pub fn copy_items(cx: &mut gpui_kit::App, items: Vec<ShellChild>, cut: bool) {
         return;
     }
     let (tx, rx) = std::sync::mpsc::channel();
-    rf_win::sta::run(move |owner| {
+    rf_win::sta::run_clipboard(move |owner| {
         if let Err(e) = rf_win::clipboard::clear(owner) {
             log::warn!("clipboard: {e:#}");
         }
@@ -73,7 +73,7 @@ pub fn copy_items(cx: &mut gpui_kit::App, items: Vec<ShellChild>, cut: bool) {
         let kind = if cut { rf_win::fileops::Transfer::Move } else { rf_win::fileops::Transfer::Copy };
         let (tx, rx) = std::sync::mpsc::channel();
         let on_clip = real.clone();
-        rf_win::sta::run(move |owner| {
+        rf_win::sta::run_clipboard(move |owner| {
             let _ = tx.send(rf_win::clipboard::set_files(owner, &on_clip, kind).map(|()| rf_win::clipboard::sequence()));
         });
         let ours = rx.recv().map_err(|_| anyhow::anyhow!("clipboard"))??;
@@ -105,7 +105,7 @@ impl crate::folder_view::FolderView {
         sel.sort_unstable();
         let items: Vec<PathBuf> = if background { Vec::new() } else { sel.iter().filter_map(|&i| self.shell_items.get(i as usize)).map(|c| PathBuf::from(&c.parsing)).collect() };
         let (tx, rx) = futures::channel::oneshot::channel();
-        rf_win::sta::run(move |owner| {
+        rf_win::sta::run_menu(move |owner| {
             let mut pt = windows::Win32::Foundation::POINT::default();
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
@@ -140,7 +140,7 @@ pub fn copy_ftp(cx: &mut gpui_kit::App, items: Vec<(String, bool)>, cut: bool) {
         return;
     }
     let (tx, rx) = std::sync::mpsc::channel();
-    rf_win::sta::run(move |owner| {
+    rf_win::sta::run_clipboard(move |owner| {
         if let Err(e) = rf_win::clipboard::clear(owner) {
             log::warn!("clipboard: {e:#}");
         }
@@ -166,7 +166,7 @@ pub fn copy_ftp(cx: &mut gpui_kit::App, items: Vec<(String, bool)>, cut: bool) {
         let kind = if cut { rf_win::fileops::Transfer::Move } else { rf_win::fileops::Transfer::Copy };
         let (tx, rx) = std::sync::mpsc::channel();
         let on_clip = real.clone();
-        rf_win::sta::run(move |owner| {
+        rf_win::sta::run_clipboard(move |owner| {
             let _ = tx.send(rf_win::clipboard::set_files(owner, &on_clip, kind).map(|()| rf_win::clipboard::sequence()));
         });
         let ours = rx.recv().map_err(|_| anyhow::anyhow!("clipboard"))??;

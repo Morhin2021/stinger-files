@@ -1639,3 +1639,144 @@ ARM64 не собирались и не проверялись.
 (`--pick`, `--shell`, dock); выигрыш CPU при передаче запуска (ниже шага таймера).
 
 **Следующий шаг.** SF-029-C не начат; полная регрессия и push — в конце SF-029.
+
+## SF-029-C — состояния меню Windows 11, отдельные STA для меню и для буфера обмена (2026-12-17)
+
+**Цель.** Перенести в форк upstream-коммиты `69820066`, `aa60ac63`, `603c32d0`, `1e9cd4da`, `6d1d9d98`
+(база v1.1.3, HEAD до правки `d6221611`), не нарушив SF-013 (сессии меню живут на своём потоке),
+SF-025/SF-028 (меню для больших выделений, закреплённые строки WinRAR) и SF-003/SF-004; измерить
+поведение меню и буфера обмена до и после в одинаковых условиях.
+
+**Причины.** (1) Меню shell запрашивалось с `CMF_ASYNCVERBSTATE` всегда и читалось без
+`WM_INITMENUPOPUP` для верхнего меню: команды с отложенным состоянием («Edit with Notepad++», New+,
+WPS) попадали в серое, init-сообщение получали только подменю, поэтому в Stinger Files они оставались
+серыми, тогда как в Explorer работали (issues 1713, 1793, 2599); на Windows 10 флаг вообще включал
+асинхронность там, где нового меню нет. (2) Одно ожидание 150 мс после чтения могло пропустить
+состояние, пришедшее позже. (3) Построение меню (сессии, «Open with», команды упакованных
+приложений) стояло в общей очереди shell-STA за другими вызовами: «Open with» мог висеть на
+«Loading...» до минуты, а один никогда не возвращающийся обработчик (сервер «Ask M365 Copilot»,
+issue 2713) держал все следующие меню в «Loading...» до конца сессии — отмена вызов не освобождала
+поток. (4) Копирование, вырезание и вставка шли на том же общем shell-потоке: длинный запрос меню
+или зависший вызов оставляли Ctrl+C/X/V мёртвыми до конца сессии, без записи в лог (issue 2712).
+(5) Ключом команды для скрытия и закрепления была нормализованная подпись, поэтому команда, несущая
+в подписи имя файла или папки («Compress to "Song.zip"», «Extract to strata-engine-0.1.58-win...»),
+была разной для каждого файла: скрытие для одного файла не действовало для другого, а список
+увиденных команд рос с каждым файлом.
+
+**Что сделано (адаптация под форк).**
+- `crates/rf-win/src/osver.rs`: `WIN11_BUILD = 22000`, `is_win11()` — сборка ≥ 22000; при
+  нечитаемой сборке false (консервативно: асинхронные флаги получает только Windows 11, как у
+  upstream).
+- `crates/rf-win/src/ctxmenu.rs`: `query_flags(can_rename, extended, is_win11)` —
+  `CMF_ASYNCVERBSTATE` только на Windows 11; `init_submenu(cm3, cm2, hmenu, 0)` перед первым
+  `read_menu` (верхнее меню «открывается», как у Explorer с `TrackPopupMenu`); ожидание после
+  чтения — опрос `read_menu` + `apply_states` шагами 25 мс до 600 мс только на Windows 11, до
+  исчезновения необъяснимых серых строк (было одно ожидание 150 мс); классический путь `run_menu`
+  тоже через `query_flags`. `pump_messages_for` вынимает из прокачиваемых сообщений `sta::WM_RUN` /
+  `sta::WM_STOP` и отправляет их после, чтобы задание shell-потока не стартовало повторно внутри
+  `QueryContextMenu`/`read_menu` (правка по ревью; само меню живёт на menu-STA, поэтому откладываются
+  только задания других потоков).
+- `crates/rf-win/src/sta.rs`: отдельный clipboard-STA (`CLIPBOARD_THREAD`, `rf-clipboard-sta`, в
+  фиксированном списке `drain`) с `run_clipboard`; menu-потоки (`MENU_THREADS`, `rf-menu-sta`) с
+  `run_menu` и `run_menu_for(limit, …)`. `menu_thread()` берёт самый новый menu-поток, если он не
+  занят дольше лимита своего задания (не меньше `MENU_STUCK_AFTER` = 3 с); иначе — ранее
+  оставленный и освободившийся либо новый, не больше `MAX_SHELL_THREADS` = 6 (дальше переиспользуется
+  самый новый, задание ждёт, как в пуле shell). `ShellThread::busy()` отдаёт (start, limit),
+  `is_stuck` проверяет. `run_session` ищет сессию сначала в пуле shell (без изменений), затем в
+  `MENU_THREADS`; `WM_RUN`/`WM_STOP` стали `pub(crate)`. `run`/`run_for`/`run_with_limit` и пулы
+  shell, drag и preview не менялись.
+- `crates/rf-app/src/shell_exts.rs`: `variable_names(items, dir)` — имя файла и стем каждого
+  элемента и имя папки (для нескольких элементов), не короче 2 символов, длинные первыми, без
+  повторов; `command_key(title, names)` вычитает эти имена (и первые 6+ символов имени, обрезанного
+  через `...`/`…`) до `plain_title`, поэтому команда одна и та же независимо от файла в подписи. Все
+  функции принимают `names: &[String]`; `key_of` — теперь `#[cfg(test)]`-обёртка над
+  names-осведомлённым поиском.
+- `crates/rf-app/src/ctx_menu.rs`, `crates/rf-app/src/shell/desktop/menus.rs`: `names` считается
+  один раз на меню (`show_context_menu`, `BarMenu::New`, `load_shell_more`) и передаётся в
+  `with_packaged`, `note_seen`, фильтр скрытия и `split_shell_items`/`pinned_and_rest`/`rest_prefs`,
+  поэтому скрытие и seen-состояние используют `command_key`.
+- Вызовы в приложении: запись и чтение буфера обмена → `run_clipboard` (`archive_view.rs`, `ops.rs`,
+  `shell_view.rs`, `workspace.rs`, `shell/desktop/actions.rs`, `shell/desktop/operations.rs`);
+  построение и вызов меню → `run_menu` (`folder_view.rs`, `ops.rs`, `shell_view.rs`, `ctx_menu.rs`,
+  `workspace.rs`, `shell/desktop/menus.rs`); команды по существующей сессии меню → `run_session`
+  (`ctx_menu.rs:2398`, `shell/desktop/menus.rs:412`, SF-013); меню для больших выделений по SF-028
+  остаётся на `run_menu_for(limit, …)`.
+- Не переносилось: кусок upstream `6d1d9d98` в `cut_marks.rs` (`cancel()` с чтением буфера) — в
+  форке у `cut_marks.rs` такой функции нет, чтения буфера идут через `run_clipboard`.
+
+**Файлы (13).** `crates/rf-win/src/sta.rs`, `crates/rf-win/src/ctxmenu.rs`,
+`crates/rf-win/src/osver.rs`, `crates/rf-app/src/shell_exts.rs`, `crates/rf-app/src/ctx_menu.rs`,
+`crates/rf-app/src/ops.rs`, `crates/rf-app/src/shell_view.rs`, `crates/rf-app/src/archive_view.rs`,
+`crates/rf-app/src/workspace.rs`, `crates/rf-app/src/folder_view.rs`,
+`crates/rf-app/src/shell/desktop/menus.rs`, `crates/rf-app/src/shell/desktop/actions.rs`,
+`crates/rf-app/src/shell/desktop/operations.rs`. Новых зависимостей, изменений `Cargo.lock`,
+`cargo fmt` и workflows нет; обновлятор не трогался.
+
+**Тесты (2026-12-17, offline, locked).** `cargo check -p rf-app --lib --tests` — exit 0 (только
+ранее существовавшие предупреждения). `cargo test -p rf-win --lib -- sta::tests --test-threads=1`:
+11 passed — `a_clipboard_job_does_not_wait_for_the_work_of_the_shell_thread`,
+`a_menu_job_that_never_returns_does_not_hold_the_next_menus`,
+`a_call_gives_its_answer_and_a_call_from_inside_a_call_does_not_wait_for_itself`,
+`a_drag_does_not_wait_for_the_work_of_the_shell_thread`,
+`a_preview_job_does_not_wait_for_the_shell_thread`,
+`a_call_that_takes_too_long_gives_none_and_the_thread_lives_on`,
+`a_hung_shell_job_does_not_hold_the_next_one`, `a_long_expected_job_keeps_its_thread`,
+`repeated_hangs_stay_within_the_pool_and_recovered_threads_are_reused`,
+`a_recovered_thread_takes_the_next_hang`,
+`a_menu_command_stays_on_its_building_thread_after_a_replacement` (тест `repeated_hangs…` падает,
+если идёт первым в параллельном пакете: `pool_size()` до него равен 0, а пул статический; с
+`--test-threads=1` проходит). `cargo test -p rf-win --lib -- ctxmenu osver`: 12 passed, 1 ignored
+(`dump_shell_menu`, ручной) — `query_flags_uses_async_verb_state_only_on_win11` (у
+`query_flags(…, true)` есть `CMF_ASYNCVERBSTATE`, у `query_flags(…, false)` нет; флаги rename и
+extended сохранены), `state_wait_only_for_unexplained_grey_rows`,
+`fresh_states_are_applied_by_id`, `labels`, `windows_11_starts_at_build_22000`,
+`this_pc_tells_its_build`, `materials_start_with_windows_11_22h2` и др.
+`cargo test -p rf-app --lib -- shell_exts ctx_menu`: 34 passed, 2 ignored — включая
+`a_command_is_the_same_whatever_file_it_names` и
+`a_hidden_command_stays_hidden_whatever_file_it_names`. Полная регрессия отложена до конца SF-029.
+
+**Замеры (2026-12-17, Windows 11 сборка 26200, отдельный свежий профиль на прогон,
+`RUSTYFILES_MULTI_INSTANCE=1`, одно тестовое окно за раз, штатное закрытие, рабочий экземпляр
+пользователя не трогался; «до» — Release SF-029-B `CE447107…`, «после» — финальный Release этой
+правки `79E8C23D…`; таблицы и условия — в `BENCHMARKS.md`).**
+- Контекстное меню на 10 / 1 000 / 7 000 файлов (по 3 валидных прогона, медиана): попап
+  0,142 → 0,143 с, 0,142 → 0,143 с, 0,496 → 0,514 с; строка WinRAR читается через 0,68 → 0,69 с,
+  3,78 → 3,82 с, 22,17 → 22,20 с; средняя задержка UI 0,15–0,30 мс, в одном прогоне «после» —
+  единственный сэмпл 61,56 мс в момент слияния ответа на 7 000 элементов. В пределах шума; опрос
+  состояния Windows 11 измеримой задержки не добавляет.
+- Буфер обмена, пока на menu-STA ещё идёт запрос меню на 7 000 файлов (по 5 валидных прогонов,
+  медиана): Ctrl+C трёх файлов 16 544 → 244 мс (до правки копия стояла за shell-запросом; диапазон
+  16 532–16 626 → 244–245); Ctrl+V 244 → 244 мс.
+- Закреплённые строки на свежем профиле (оба бинарника): меню zip, txt и второго zip показывают
+  WinRAR, Text Utils Pack, Open with Sublime Text; классическое меню открывается с этими строками
+  включёнными (минимальная яркость 44). WinRAR, Sublime Text и 7-Zip установлены (список версий),
+  Text Utils Pack виден только по подписи в меню.
+
+**Release.** `cargo build --offline --locked --release -p rf-app --bin stingerfiles -j 2` (один раз
+для принятого кандидата, exit 0, только ранее существовавшие предупреждения; собран после правок по
+ревью), `target\release\stingerfiles.exe` 59 313 152 байта, SHA-256
+`79E8C23DF640CF69C7036FCFEB47D4A26A815DEBD0967A47A66C775DADC6D74F`. Установка не выполнялась,
+рабочий экземпляр пользователя (PID 18860, `directlook.exe` PID 3168) и `stinger-monitor.exe` не
+трогались, push не делался.
+
+**Ревью.** Независимый статический read-only обзор диффа 13 файлов (сабагент упёрся в лимит шагов, но
+отчёт непустой; upstream-диффы он не читал и тесты не запускал): блокеров нет. Исправлено после
+ревью: `ShellThread::busy()` читается в `menu_thread()` один раз; `pump_messages_for` откладывает
+`sta::WM_RUN`/`sta::WM_STOP`, чтобы задание shell-потока не стартовало повторно во время построения
+меню; этот раздел, changelog, progress и benchmarks. Принятые ограничения: постоянно серая
+не-простая строка держит опрос Windows 11 до потолка 600 мс (поведение upstream); `is_win11` false
+при нечитаемой сборке (upstream); `command_key` меняет ключи настроек только у команд без verb, в
+чью подпись входит имя файла, поэтому старые записи скрытия/закрепления по подписи для таких команд
+больше не совпадут (сама показываемая подпись та же); сравнение имён регистрозависимое (алгоритм
+upstream); `apply_states` сопоставляет дочерние подменю по подписи (upstream); вырезание в Корзине
+(`recycle_view.rs:200`) и вставка из Корзины (`ops.rs:663`, `invoke_verb`) по-прежнему идут через
+общий пул shell, как и вызовы verb без сессии меню и прочие не-меню `sta::run` (обнаружение
+расширений, свойства, настройки, быстрые команды, закладки, ferry, addons, иконка приложения): они
+больше не ждут меню или буфер обмена, но стоят друг за другом.
+
+**Не проверено.** Windows 10 (машина на Windows 11; ветка флага Windows 10 покрыта только
+`query_flags_…(…, false)`); сборка ARM64; полная регрессия (отложена до конца SF-029); случай
+зависшего обработчика «Ask M365 Copilot» (не воспроизводился, покрыт юнит-тестом); идентичность
+Text Utils Pack (проверена только по подписи в меню).
+
+**Следующий шаг.** SF-029-D не начат; полная регрессия и push — в конце SF-029.

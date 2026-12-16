@@ -203,7 +203,7 @@ impl DesktopView {
         let at = self.take_menu_point(Via::Menu);
         // GetClipboardData can block on a slow source app
         let (tx, rx) = oneshot::channel();
-        rf_win::sta::run(move |owner| {
+        rf_win::sta::run_clipboard(move |owner| {
             let _ = tx.send(rf_win::clipboard::get_files(owner).map_err(|e| log::warn!("desktop paste shortcut: {e:#}")).ok().flatten());
         });
         cx.spawn(async move |this, cx| {

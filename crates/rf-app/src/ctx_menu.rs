@@ -100,7 +100,7 @@ fn start_menu_job(target: ShellTarget, own: Vec<String>, pkg_items: Vec<PathBuf>
         _ => 1,
     };
     let limit = shell_wait_for(count).saturating_mul(2) + std::time::Duration::from_secs(5);
-    rf_win::sta::run_for(limit, move |owner| {
+    rf_win::sta::run_menu_for(limit, move |owner| {
         let packaged = packaged_commands(rf_win::pkgverbs::for_items(&pkg_items, background));
         let own: Vec<OwnProgram> = own
             .into_iter()
@@ -221,6 +221,9 @@ impl FolderView {
         // The first reply can discover and pin extensions. Cache under the resulting
         // preferences, not the snapshot taken before the shell query.
         let cache_target = Some(kind);
+        // SF-029-C: the names programs may put in their labels ("Compress to \"Song.zip\"") are taken out
+        // of the extension's key, so the same command keeps one key whatever files are selected.
+        let names = crate::shell_exts::variable_names(&items, &dir);
         let menu_weak = menu_view.downgrade();
         // SF-028: wait longer for a large selection instead of opening without the shell's rows (and WinRAR).
         let wait = shell_wait_for(items.len().max(1));
@@ -238,7 +241,7 @@ impl FolderView {
                         if let Some(ix) = shell.iter().position(|it| it.deferred.is_some() && it.verb.eq_ignore_ascii_case("openas")) {
                             open_with_later = shell.remove(ix).deferred;
                         }
-                        split_shell_items(&me, session, shell, background, cache_target.as_ref(), cx)
+                        split_shell_items(&me, session, shell, background, cache_target.as_ref(), &names, cx)
                     }
                     Err(e) => {
                         log::warn!("shell menu: {e}");
@@ -1090,15 +1093,16 @@ impl FolderView {
                     fluent_menu::show_context(menu, pos, window, cx)
                 };
                 // the shell's templates (Word, Excel…) join as soon as the shell answers
+                let names = crate::shell_exts::variable_names(&[], &dir);
                 let (tx, rx) = oneshot::channel();
-                rf_win::sta::run(move |owner| {
+                rf_win::sta::run_menu(move |owner| {
                     let _ = tx.send(rf_win::ctxmenu::build(owner, &ShellTarget::Background(dir), false).ok());
                 });
                 let weak = view.downgrade();
                 cx.spawn(async move |_, cx| {
                     let Some(Some((session, shell))) = shell_answer(cx, SHELL_WAIT, rx).await else { return };
                     let _ = cx.update(|cx| {
-                        if let (_, _, Pending::Ready(items), _) = split_shell_items(&me, session, shell, true, None, cx) {
+                        if let (_, _, Pending::Ready(items), _) = split_shell_items(&me, session, shell, true, None, &names, cx) {
                             if let Some(m) = weak.upgrade() {
                                 m.update(cx, |m, cx| m.set_root((*items).clone(), cx));
                             }
@@ -2009,7 +2013,7 @@ fn packaged_items(cmds: Vec<Packaged>) -> Vec<Item> {
             if c.sub.is_empty() {
                 let id = c.id;
                 Item::action(c.title, picture, move |_, _| {
-                    rf_win::sta::run(move |_| {
+                    rf_win::sta::run_menu(move |_| {
                         if let Err(e) = rf_win::pkgverbs::invoke(id) {
                             log::warn!("packaged menu command: {e:#}");
                         }
@@ -2234,7 +2238,7 @@ fn with_own_programs(me: &Me, own: Vec<OwnProgram>, rest: Pending) -> Pending {
 
 /// Turns the shell menu into our three lazy lists: "Show more options" (what is left after
 /// hiding our own commands), "Open with" and "New".
-fn split_shell_items(me: &Me, session: u64, shell: Vec<ShellItem>, background: bool, cache_target: Option<&String>, cx: &mut App) -> (Pending, Pending, Pending, Pending) {
+fn split_shell_items(me: &Me, session: u64, shell: Vec<ShellItem>, background: bool, cache_target: Option<&String>, names: &[String], cx: &mut App) -> (Pending, Pending, Pending, Pending) {
     let is_hidden = |it: &ShellItem| !it.verb.is_empty() && HIDDEN_VERBS.contains(&it.verb.to_ascii_lowercase().as_str());
     let has_child_verb = |it: &ShellItem, verb: &str| it.children.iter().any(|c| c.verb.eq_ignore_ascii_case(verb));
 
@@ -2259,15 +2263,15 @@ fn split_shell_items(me: &Me, session: u64, shell: Vec<ShellItem>, background: b
         }
         more_src.push(it);
     }
-    let more_prefs = crate::shell_exts::current(cx, &more_src);
-    let mut more_src = crate::shell_exts::apply(more_src, &more_prefs);
+    let more_prefs = crate::shell_exts::current(cx, &more_src, names);
+    let mut more_src = crate::shell_exts::apply(more_src, &more_prefs, names);
     crate::shell_exts::unique_tools(&mut more_src);
     // SF-006: the pinned rows go to the menu's own top level (see `pinned_exts_row`); the rest stays under
     // "Show more options". Each pinned row keeps its children and icon.
     // SF-019: the split always uses this session's own items — their `id` is only valid while this
     // COM session lives. The cache remembers only how the pinned rows looked (label, icon), so the
     // next menu can draw them before the shell answers; see `shell_exts::store_pinned_meta`.
-    let (pinned_src, more_src) = crate::shell_exts::pinned_and_rest(more_src, &more_prefs);
+    let (pinned_src, more_src) = crate::shell_exts::pinned_and_rest(more_src, &more_prefs, names);
     if let Some(sig) = cache_target.and_then(|kind| crate::shell_exts::pinned_signature(kind, &more_prefs)) {
         crate::shell_exts::store_pinned_meta(&pinned_src, sig);
     }
@@ -2286,8 +2290,8 @@ fn split_shell_items(me: &Me, session: u64, shell: Vec<ShellItem>, background: b
                 .into_iter()
                 .filter(|c| !c.separator && !c.verb.eq_ignore_ascii_case("NewFolder") && !c.verb.eq_ignore_ascii_case(".txt"))
                 .collect();
-            let rest_prefs = crate::shell_exts::current(cx, &rest);
-            let mut rest = crate::shell_exts::apply(std::mem::take(&mut rest), &rest_prefs);
+            let rest_prefs = crate::shell_exts::current(cx, &rest, names);
+            let mut rest = crate::shell_exts::apply(std::mem::take(&mut rest), &rest_prefs, names);
             let link = rest.iter().position(|c| c.verb.eq_ignore_ascii_case("NewLink")).map(|i| rest.remove(i));
             let mut items = vec![own_new_folder(me)];
             if let Some(link) = link {
@@ -2329,7 +2333,12 @@ fn tidy(items: Vec<ShellItem>) -> Vec<ShellItem> {
 /// drives…); `me` receives "Rename" if the shell asks for it.
 pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTarget, me: Me, cx: &mut App) {
     let (tx, rx) = oneshot::channel();
-    rf_win::sta::run(move |owner| {
+    let names = match &target {
+        ShellTarget::Items(items) => items.first().and_then(|p| p.parent()).map(|dir| crate::shell_exts::variable_names(items, dir)).unwrap_or_default(),
+        ShellTarget::One(path) => path.parent().map(|dir| crate::shell_exts::variable_names(std::slice::from_ref(path), dir)).unwrap_or_default(),
+        ShellTarget::Background(dir) => crate::shell_exts::variable_names(&[], dir),
+    };
+    rf_win::sta::run_menu(move |owner| {
         let _ = tx.send(rf_win::ctxmenu::build(owner, &target, false).map_err(|e| format!("{e:#}")));
     });
     cx.spawn(async move |cx| {
@@ -2341,8 +2350,8 @@ pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTar
                 Ok((session, shell)) => {
                     let is_hidden = |it: &ShellItem| !it.verb.is_empty() && HIDDEN_VERBS.contains(&it.verb.to_ascii_lowercase().as_str());
                     let keep: Vec<ShellItem> = shell.into_iter().filter(|it| !is_hidden(it)).collect();
-                    let keep_prefs = crate::shell_exts::current(cx, &keep);
-                    let keep = crate::shell_exts::apply(keep, &keep_prefs);
+                    let keep_prefs = crate::shell_exts::current(cx, &keep, &names);
+                    let keep = crate::shell_exts::apply(keep, &keep_prefs, &names);
                     Pending::Ready(Rc::new(to_items(&me, session, &tidy(keep), cx)))
                 }
                 Err(e) => {
@@ -2445,7 +2454,7 @@ impl FolderView {
             _ => ShellTarget::Items(items),
         };
         let (tx, rx) = oneshot::channel();
-        rf_win::sta::run(move |owner| {
+        rf_win::sta::run_menu(move |owner| {
             let _ = tx.send(rf_win::ctxmenu::build(owner, &target, false).map_err(|e| format!("{e:#}")));
         });
         let menu_weak = menu_view.downgrade();

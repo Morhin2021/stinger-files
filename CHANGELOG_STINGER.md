@@ -401,3 +401,14 @@ on top.
   3f5e75aa; the fork's updater stays off and its `startup()` still reads no settings). The
   single-folder start change is within run-to-run noise (469 → 457 ms median), the forwarded launch
   is unchanged because the fork's own 4 s "Show in folder" wait dominates it.
+- SF-029-C (local): context-menu rows whose state comes later ("Edit with Notepad++", New+, WPS) are
+  no longer greyed out: the top menu gets its init message as Explorer's does, and on Windows 11 the
+  menu state is now polled in 25 ms steps up to 600 ms instead of one 150 ms wait; `CMF_ASYNCVERBSTATE`
+  is passed only on Windows 11 (upstream 69820066, aa60ac63). Context menus have their own shell STA
+  and a handler that never returns leaves its thread behind instead of holding every later menu at
+  "Loading..." (upstream 1e9cd4da). Copy, cut and paste have a separate STA: with a 7 000-file context
+  menu's query running, Ctrl+C of 3 files dropped from 16 544 to 244 ms and Ctrl+V stays 244 ms
+  (upstream 6d1d9d98). A command whose label carries the selected file's name ("Compress to
+  "Song.zip"") is now one command whatever file it names, so hiding it holds for every file (upstream
+  603c32d0). Menu sessions stay on the thread that built them (SF-013), and the long-selection menu
+  behaviour of SF-028 is kept.

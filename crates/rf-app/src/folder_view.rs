@@ -7747,7 +7747,7 @@ impl FolderView {
                             let shift = unsafe {
                                 windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT.0 as i32) < 0
                             };
-                            rf_win::sta::run(move |owner| {
+                            rf_win::sta::run_menu(move |owner| {
                                 let mut pt = windows::Win32::Foundation::POINT::default();
                                 unsafe {
                                     let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);

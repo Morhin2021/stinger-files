@@ -94,15 +94,62 @@ pub fn pinned_meta(sig: u64) -> Option<Vec<PinnedMeta>> {
     cache.iter().find(|(saved, _, _)| *saved == sig).map(|(_, rows, _)| rows.clone())
 }
 
-/// The key an extension keeps in the settings: its lowercase verb, or `label:<normalized label>`
-/// for the extensions the shell gives no verb (a verb is language-independent; a label is not, and
-/// is only the fallback).
+/// The key an extension keeps in the settings: its lowercase verb, or `label:<normalized label>` for the extensions
+/// the shell gives no verb (a verb is language-independent; a label is not, and is only the fallback).
+#[cfg(test)]
 pub fn key_of(it: &ShellItem) -> String {
+    key_of_named(it, &[])
+}
+
+/// Like [`key_of`], with the selection's `names` ([`variable_names`]) taken out of a label, so a command that names
+/// the file it works on ("Compress to "Song.zip"") is the same command whatever the file is.
+pub fn key_of_named(it: &ShellItem, names: &[String]) -> String {
     let verb = it.verb.trim();
     if !verb.is_empty() {
         return verb.to_lowercase();
     }
-    format!("label:{}", normalize(&it.label))
+    format!("label:{}", command_key(&it.label, names).0)
+}
+
+/// The names programs may write into their commands for these items: each one's file name and name without
+/// extension, and the folder's name (for several items), the longest first. (SF-029-C, upstream 603c32d0.)
+pub fn variable_names(items: &[std::path::PathBuf], dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = items
+        .iter()
+        .flat_map(|p| [p.file_name(), p.file_stem()])
+        .chain([dir.file_name()])
+        .flatten()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| n.chars().count() >= 2)
+        .collect();
+    names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+    names.dedup();
+    names
+}
+
+/// A command's name with the items' `names` it carries taken out ("Compress to "Song.zip"" → "Compress to "….zip""),
+/// also where the program cut one short with an ellipsis ("Extract to strata-engine-0.1.58-win..." → "Extract to …").
+/// Returns (the key, compared like [`normalize`]; the name as listed).
+pub fn command_key(title: &str, names: &[String]) -> (String, String) {
+    const MARK: char = '\u{1}';
+    let mut t = title.replace('&', "");
+    for n in names {
+        if t.contains(n.as_str()) {
+            t = t.replace(n.as_str(), &MARK.to_string());
+            continue;
+        }
+        // a start of the name, of 6 characters or more, cut short with an ellipsis
+        let cuts: Vec<usize> = n.char_indices().map(|(i, _)| i).filter(|&i| n[..i].chars().count() >= 6).collect();
+        for &end in cuts.iter().rev() {
+            let start = &n[..end];
+            if let Some(found) = ["...", "…"].iter().map(|e| format!("{start}{e}")).find(|cut| t.contains(cut.as_str())) {
+                t = t.replace(&found, &MARK.to_string());
+                break;
+            }
+        }
+    }
+    let shown = t.replace(MARK, "…");
+    (normalize(&shown), shown)
 }
 
 fn normalize(label: &str) -> String {
@@ -148,7 +195,7 @@ fn tool(label: &str, verb: &str) -> Option<Tool> {
 
 // Use only the commands Windows returned for this selection. The persisted defaults
 // change position, never invocation, and never undo a later manual unpin or hide.
-fn pin_tools(prefs: &mut Vec<ShellExtPref>, items: &[ShellItem], text: &mut bool, sublime: &mut bool, winrar_menu: &mut bool) -> bool {
+fn pin_tools(prefs: &mut Vec<ShellExtPref>, items: &[ShellItem], names: &[String], text: &mut bool, sublime: &mut bool, winrar_menu: &mut bool) -> bool {
     let mut changed = false;
     // WinRAR can also supply one native submenu with an empty verb instead of
     // the individual commands handled by SF-014. Keep its original children.
@@ -157,7 +204,7 @@ fn pin_tools(prefs: &mut Vec<ShellExtPref>, items: &[ShellItem], text: &mut bool
             continue;
         }
         let Some(it) = items.iter().find(|it| is_an_entry(it) && tool(&it.label, &it.verb) == Some(kind)) else { continue };
-        let key = key_of(it);
+        let key = key_of_named(it, names);
         let Some(pref) = prefs.iter_mut().find(|p| p.key == key) else { continue };
         pref.pinned = true;
         pref.group.clear();
@@ -195,16 +242,16 @@ const WINRAR_GROUP: &str = "WinRAR";
 /// SF-014: brings WinRAR's rows to the menu itself, once, the first time a menu shows them, as one
 /// "WinRAR" submenu rather than four separate entries. `done` is the persisted marker, so a user who
 /// unpins them afterwards is not overruled on the next right click.
-pub fn pin_winrar_once(prefs: &mut Vec<ShellExtPref>, items: &[ShellItem], done: &mut bool) -> bool {
+pub fn pin_winrar_once(prefs: &mut Vec<ShellExtPref>, items: &[ShellItem], names: &[String], done: &mut bool) -> bool {
     if crate::archive_view::winrar().is_none() {
         return false;
     }
-    pin_winrar_entries(prefs, items, done)
+    pin_winrar_entries(prefs, items, names, done)
 }
 
 /// The decision of [`pin_winrar_once`] without the "is WinRAR installed" question, so the test does not
 /// depend on the machine's software.
-fn pin_winrar_entries(prefs: &mut Vec<ShellExtPref>, items: &[ShellItem], done: &mut bool) -> bool {
+fn pin_winrar_entries(prefs: &mut Vec<ShellExtPref>, items: &[ShellItem], names: &[String], done: &mut bool) -> bool {
     if *done {
         return false;
     }
@@ -214,7 +261,7 @@ fn pin_winrar_entries(prefs: &mut Vec<ShellExtPref>, items: &[ShellItem], done: 
             continue;
         }
         touched = true;
-        let key = key_of(it);
+        let key = key_of_named(it, names);
         match prefs.iter_mut().find(|p| p.key == key) {
             Some(p) => {
                 p.pinned = true;
@@ -238,10 +285,10 @@ fn pin_winrar_entries(prefs: &mut Vec<ShellExtPref>, items: &[ShellItem], done: 
 /// Adds the extensions in `items` that the list does not know yet (at its end, in the shell's order)
 /// and refreshes the labels of the known ones. Returns whether anything changed, so the caller only
 /// writes the settings file when a menu brought something new.
-pub fn remember(prefs: &mut Vec<ShellExtPref>, items: &[ShellItem]) -> bool {
+pub fn remember(prefs: &mut Vec<ShellExtPref>, items: &[ShellItem], names: &[String]) -> bool {
     let mut changed = false;
     for it in items.iter().filter(|it| is_an_entry(it)) {
-        let key = key_of(it);
+        let key = key_of_named(it, names);
         match prefs.iter_mut().find(|p| p.key == key) {
             Some(p) => {
                 let label = it.label.trim();
@@ -262,7 +309,7 @@ pub fn remember(prefs: &mut Vec<ShellExtPref>, items: &[ShellItem]) -> bool {
 /// The shell's list as the user arranged it. Items the preferences do not know stay where the shell
 /// put them (at the end of their section), and separators keep the shell's sections. A pinned item
 /// goes above everything, before a separator; grouping is ignored for it.
-pub fn apply(items: Vec<ShellItem>, prefs: &[ShellExtPref]) -> Vec<ShellItem> {
+pub fn apply(items: Vec<ShellItem>, prefs: &[ShellExtPref], names: &[String]) -> Vec<ShellItem> {
     if prefs.is_empty() {
         return items;
     }
@@ -276,7 +323,7 @@ pub fn apply(items: Vec<ShellItem>, prefs: &[ShellExtPref]) -> Vec<ShellItem> {
             sections.push(Vec::new());
             continue;
         }
-        if is_an_entry(&it) && by_key.get(key_of(&it).as_str()).is_some_and(|p| p.hidden) {
+        if is_an_entry(&it) && by_key.get(key_of_named(&it, names).as_str()).is_some_and(|p| p.hidden) {
             continue;
         }
         sections.last_mut().expect("a section is always open").push(it);
@@ -287,7 +334,7 @@ pub fn apply(items: Vec<ShellItem>, prefs: &[ShellExtPref]) -> Vec<ShellItem> {
         let mut keyed: Vec<(usize, ShellItem)> = std::mem::take(section)
             .into_iter()
             .map(|it| {
-                let r = if is_an_entry(&it) { rank.get(key_of(&it).as_str()).copied().unwrap_or(usize::MAX) } else { usize::MAX };
+                let r = if is_an_entry(&it) { rank.get(key_of_named(&it, names).as_str()).copied().unwrap_or(usize::MAX) } else { usize::MAX };
                 (r, it)
             })
             .collect();
@@ -300,7 +347,7 @@ pub fn apply(items: Vec<ShellItem>, prefs: &[ShellExtPref]) -> Vec<ShellItem> {
     for section in &mut sections {
         let mut i = 0;
         while i < section.len() {
-            let pin = is_an_entry(&section[i]) && by_key.get(key_of(&section[i]).as_str()).is_some_and(|p| p.pinned);
+            let pin = is_an_entry(&section[i]) && by_key.get(key_of_named(&section[i], names).as_str()).is_some_and(|p| p.pinned);
             if pin {
                 pinned.push(section.remove(i));
             } else {
@@ -308,18 +355,18 @@ pub fn apply(items: Vec<ShellItem>, prefs: &[ShellExtPref]) -> Vec<ShellItem> {
             }
         }
     }
-    pinned.sort_by_key(|it| rank.get(key_of(it).as_str()).copied().unwrap_or(usize::MAX));
+    pinned.sort_by_key(|it| rank.get(key_of_named(it, names).as_str()).copied().unwrap_or(usize::MAX));
 
     // SF-014: pinned rows that share a group become one pinned submenu ("WinRAR" and its commands), so
     // related commands take a single row at the top instead of one row each.
-    if pinned.iter().any(|it| group_of(it, &by_key).is_some_and(|g| !g.is_empty())) {
-        pinned = grouped(pinned, &by_key);
+    if pinned.iter().any(|it| group_of(it, &by_key, names).is_some_and(|g| !g.is_empty())) {
+        pinned = grouped(pinned, &by_key, names);
     }
 
     // a group becomes one submenu where its first member was
     for section in &mut sections {
-        if section.iter().any(|it| group_of(it, &by_key).is_some_and(|g| !g.is_empty())) {
-            *section = grouped(std::mem::take(section), &by_key);
+        if section.iter().any(|it| group_of(it, &by_key, names).is_some_and(|g| !g.is_empty())) {
+            *section = grouped(std::mem::take(section), &by_key, names);
         }
     }
 
@@ -348,7 +395,7 @@ pub fn apply(items: Vec<ShellItem>, prefs: &[ShellExtPref]) -> Vec<ShellItem> {
 /// The pinned ones are shown at the context menu's own top level, not under "Show more options";
 /// each keeps its children, so a pinned extension with a submenu keeps that submenu, and its icon
 /// comes along in the same `ShellItem`.
-pub fn pinned_and_rest(items: Vec<ShellItem>, prefs: &[ShellExtPref]) -> (Vec<ShellItem>, Vec<ShellItem>) {
+pub fn pinned_and_rest(items: Vec<ShellItem>, prefs: &[ShellExtPref], names: &[String]) -> (Vec<ShellItem>, Vec<ShellItem>) {
     if !prefs.iter().any(|p| p.pinned) {
         return (Vec::new(), items);
     }
@@ -357,24 +404,24 @@ pub fn pinned_and_rest(items: Vec<ShellItem>, prefs: &[ShellExtPref]) -> (Vec<Sh
     // its own row has no verb and none of the members' keys.
     let is_pinned = |it: &ShellItem| {
         is_an_entry(it)
-            && (pinned.contains(key_of(it).as_str())
-                || (!it.children.is_empty() && it.children.iter().all(|c| is_an_entry(c) && pinned.contains(key_of(c).as_str()))))
+            && (pinned.contains(key_of_named(it, names).as_str())
+                || (!it.children.is_empty() && it.children.iter().all(|c| is_an_entry(c) && pinned.contains(key_of_named(c, names).as_str()))))
     };
     items.into_iter().partition(is_pinned)
 }
 
-fn group_of<'a>(it: &ShellItem, by_key: &'a HashMap<&str, &'a ShellExtPref>) -> Option<&'a str> {
+fn group_of<'a>(it: &ShellItem, by_key: &'a HashMap<&str, &'a ShellExtPref>, names: &[String]) -> Option<&'a str> {
     if !is_an_entry(it) {
         return None;
     }
-    by_key.get(key_of(it).as_str()).map(|p| p.group.as_str()).filter(|g| !g.is_empty())
+    by_key.get(key_of_named(it, names).as_str()).map(|p| p.group.as_str()).filter(|g| !g.is_empty())
 }
 
-fn grouped(items: Vec<ShellItem>, by_key: &HashMap<&str, &ShellExtPref>) -> Vec<ShellItem> {
+fn grouped(items: Vec<ShellItem>, by_key: &HashMap<&str, &ShellExtPref>, names: &[String]) -> Vec<ShellItem> {
     let mut slots: Vec<Option<ShellItem>> = items.into_iter().map(Some).collect();
     let mut out = Vec::with_capacity(slots.len());
     for i in 0..slots.len() {
-        let Some(group) = slots[i].as_ref().and_then(|it| group_of(it, by_key)).map(str::to_string) else {
+        let Some(group) = slots[i].as_ref().and_then(|it| group_of(it, by_key, names)).map(str::to_string) else {
             if let Some(it) = slots[i].take() {
                 out.push(it);
             }
@@ -382,7 +429,7 @@ fn grouped(items: Vec<ShellItem>, by_key: &HashMap<&str, &ShellExtPref>) -> Vec<
         };
         let mut members = Vec::new();
         for slot in &mut slots[i..] {
-            if slot.as_ref().is_some_and(|it| group_of(it, by_key) == Some(group.as_str())) {
+            if slot.as_ref().is_some_and(|it| group_of(it, by_key, names) == Some(group.as_str())) {
                 if let Some(it) = slot.take() {
                     members.push(it);
                 }
@@ -412,17 +459,17 @@ fn separator() -> ShellItem {
 /// Notes the extensions a menu is about to show. New keys join the settings after the user's own
 /// arrangement, and the file is written once the menu work settles (a menu that adds nothing writes
 /// nothing). Called from menu building, so it neither refreshes windows nor saves on the spot.
-pub fn note_in_app(cx: &mut App, items: &[ShellItem]) {
+pub fn note_in_app(cx: &mut App, items: &[ShellItem], names: &[String]) {
     use std::sync::atomic::{AtomicU64, Ordering};
     let mut prefs = cx.global::<Settings>().menu.shell_exts.clone();
     let mut winrar_pinned = cx.global::<Settings>().menu.winrar_pinned;
     let mut text = cx.global::<Settings>().menu.text_utils_pinned;
     let mut sublime = cx.global::<Settings>().menu.sublime_pinned;
     let mut winrar_menu = cx.global::<Settings>().menu.winrar_menu_pinned;
-    let remembered = remember(&mut prefs, items);
-    let tools = pin_tools(&mut prefs, items, &mut text, &mut sublime, &mut winrar_menu);
+    let remembered = remember(&mut prefs, items, names);
+    let tools = pin_tools(&mut prefs, items, names, &mut text, &mut sublime, &mut winrar_menu);
     // SF-014: WinRAR's add/extract rows join the menu's own level without a trip through the settings.
-    let pinned = pin_winrar_once(&mut prefs, items, &mut winrar_pinned);
+    let pinned = pin_winrar_once(&mut prefs, items, names, &mut winrar_pinned);
     if !remembered && !pinned && !tools {
         return;
     }
@@ -448,8 +495,8 @@ pub fn note_in_app(cx: &mut App, items: &[ShellItem]) {
 }
 
 /// The preferences of a menu, ready for [`apply`] after the menu's extensions were noted.
-pub fn current(cx: &mut App, items: &[ShellItem]) -> Vec<ShellExtPref> {
-    note_in_app(cx, items);
+pub fn current(cx: &mut App, items: &[ShellItem], names: &[String]) -> Vec<ShellExtPref> {
+    note_in_app(cx, items, names);
     cx.global::<Settings>().menu.shell_exts.clone()
 }
 
@@ -482,16 +529,16 @@ mod tests {
         text.deferred = Some(3);
         let items = vec![sub, item("Other", "other"), text, item("Open with Sublime", ""), item("Unrelated", "free")];
         let (mut t, mut s, mut w) = (false, false, false);
-        remember(&mut p, &items);
-        assert!(super::pin_tools(&mut p, &items, &mut t, &mut s, &mut w));
-        let mut arranged = apply(items.clone(), &p);
+        remember(&mut p, &items, &[]);
+        assert!(super::pin_tools(&mut p, &items, &[], &mut t, &mut s, &mut w));
+        let mut arranged = apply(items.clone(), &p, &[]);
         super::unique_tools(&mut arranged);
-        let (pins, rest) = super::pinned_and_rest(arranged, &p);
+        let (pins, rest) = super::pinned_and_rest(arranged, &p, &[]);
         assert_eq!(labels(&pins), ["Other", "Text Utils Pack", "Open with Sublime Text"]);
         assert_eq!((pins[1].deferred, pins[2].id), (Some(3), 42));
         assert_eq!(labels(&rest), ["---", "Unrelated"]);
         p.iter_mut().find(|r| r.key == "sublimetext").unwrap().pinned = false;
-        assert!(!super::pin_tools(&mut p, &items, &mut t, &mut s, &mut w));
+        assert!(!super::pin_tools(&mut p, &items, &[], &mut t, &mut s, &mut w));
         assert!(!p.iter().find(|r| r.key == "sublimetext").unwrap().pinned);
     }
 
@@ -501,11 +548,11 @@ mod tests {
         native.children.push(item("Extract", "WinRAR.ExtractHere"));
         let items = vec![native, item("Text Utils Pack", "textutilspack")];
         let mut p = prefs(&[("textutilspack", true, false, "")]);
-        remember(&mut p, &items);
+        remember(&mut p, &items, &[]);
         let (mut text, mut sublime, mut winrar) = (false, false, false);
-        assert!(super::pin_tools(&mut p, &items, &mut text, &mut sublime, &mut winrar));
+        assert!(super::pin_tools(&mut p, &items, &[], &mut text, &mut sublime, &mut winrar));
         assert!(winrar && !sublime);
-        let (pinned, rest) = super::pinned_and_rest(apply(items, &p), &p);
+        let (pinned, rest) = super::pinned_and_rest(apply(items, &p, &[]), &p, &[]);
         assert!(rest.is_empty());
         assert_eq!(labels(&pinned), ["WinRAR"]);
         assert_eq!(labels(&pinned[0].children), ["Extract"]);
@@ -538,12 +585,12 @@ mod tests {
                     let _ = tx.send(result);
                 });
                 let items = rx.recv_timeout(std::time::Duration::from_secs(8)).unwrap().unwrap();
-                remember(&mut p, &items);
-                super::pin_tools(&mut p, &items, &mut t, &mut s, &mut native);
-                super::pin_winrar_once(&mut p, &items, &mut w);
-                let mut arranged = apply(items, &p);
+                remember(&mut p, &items, &[]);
+                super::pin_tools(&mut p, &items, &[], &mut t, &mut s, &mut native);
+                super::pin_winrar_once(&mut p, &items, &[], &mut w);
+                let mut arranged = apply(items, &p, &[]);
                 super::unique_tools(&mut arranged);
-                let (pins, rest) = super::pinned_and_rest(arranged, &p);
+                let (pins, rest) = super::pinned_and_rest(arranged, &p, &[]);
                 let names = labels(&pins);
                 eprintln!("{:?} top={names:?}", path.extension());
                 for it in &rest {
@@ -616,12 +663,12 @@ mod tests {
     #[test]
     fn new_extensions_join_the_end_and_labels_are_refreshed() {
         let mut p = prefs(&[("7zip", false, false, "")]);
-        assert!(remember(&mut p, &[item("7-Zip", "7zip"), item("Defender", "scan")]));
+        assert!(remember(&mut p, &[item("7-Zip", "7zip"), item("Defender", "scan")], &[]));
         assert_eq!(p.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(), ["7zip", "scan"]);
-        assert!(!remember(&mut p, &[item("7-Zip", "7zip")]), "the same label is not a change");
-        assert!(remember(&mut p, &[item("7-Zip 25", "7zip")]));
+        assert!(!remember(&mut p, &[item("7-Zip", "7zip")], &[]), "the same label is not a change");
+        assert!(remember(&mut p, &[item("7-Zip 25", "7zip")], &[]));
         assert_eq!(p[0].label, "7-Zip 25");
-        assert!(!remember(&mut p, &[item("7-Zip 25", "7zip")]));
+        assert!(!remember(&mut p, &[item("7-Zip 25", "7zip")], &[]));
     }
 
     /// SF-014: WinRAR's add/extract rows are pinned once and grouped into one submenu; its other rows stay in
@@ -638,7 +685,7 @@ mod tests {
         ];
         let mut p = prefs(&[("winrar.extracthere", false, false, ""), ("7zip", false, false, "")]);
         let mut done = false;
-        assert!(super::pin_winrar_entries(&mut p, &items, &mut done));
+        assert!(super::pin_winrar_entries(&mut p, &items, &[], &mut done));
         assert!(done, "the marker says it was done");
         for key in ["winrar.extracthere", "winrar.addoptions", "winrar.extractfolder", "winrar.extractoptions"] {
             let e = p.iter().find(|e| e.key == key).unwrap_or_else(|| panic!("{key} is known"));
@@ -650,7 +697,7 @@ mod tests {
         assert_eq!(p.iter().filter(|e| e.key == "winrar.extracthere").count(), 1, "no duplicate row");
         // the user unpins one afterwards: the marker stops the next menu from pinning it again
         p.iter_mut().find(|e| e.key == "winrar.addoptions").unwrap().pinned = false;
-        assert!(!super::pin_winrar_entries(&mut p, &items, &mut done));
+        assert!(!super::pin_winrar_entries(&mut p, &items, &[], &mut done));
         assert!(!p.iter().find(|e| e.key == "winrar.addoptions").unwrap().pinned);
     }
 
@@ -673,9 +720,9 @@ mod tests {
         items.extend(background);
         let mut p = Vec::new();
         let mut done = false;
-        assert!(super::pin_winrar_entries(&mut p, &items, &mut done));
-        let arranged = apply(items, &p);
-        let (pinned, rest) = super::pinned_and_rest(arranged, &p);
+        assert!(super::pin_winrar_entries(&mut p, &items, &[], &mut done));
+        let arranged = apply(items, &p, &[]);
+        let (pinned, rest) = super::pinned_and_rest(arranged, &p, &[]);
         assert_eq!(labels(&pinned), ["WinRAR"], "one row, not four");
         assert_eq!(labels(&pinned[0].children), ["Extract Here", "Add to archive...", "Extract to folder", "Extract files..."]);
         assert!(pinned[0].icon.is_some(), "the submenu keeps the shell's icon");
@@ -688,7 +735,7 @@ mod tests {
     fn no_winrar_rows_leave_the_marker_alone() {
         let mut p = Vec::new();
         let mut done = false;
-        assert!(!super::pin_winrar_entries(&mut p, &[item("7-Zip", "7zip")], &mut done));
+        assert!(!super::pin_winrar_entries(&mut p, &[item("7-Zip", "7zip")], &[], &mut done));
         assert!(!done);
         assert!(p.is_empty());
     }
@@ -696,7 +743,7 @@ mod tests {
     #[test]
     fn hiding_takes_an_extension_out_and_pinning_puts_it_first_after_a_separator() {        let items = vec![item("A", "a"), item("B", "b"), item("C", "c")];
         let p = prefs(&[("a", false, false, ""), ("b", true, false, ""), ("c", false, true, "")]);
-        assert_eq!(labels(&apply(items, &p)), ["C", "---", "A"]);
+        assert_eq!(labels(&apply(items, &p, &[])), ["C", "---", "A"]);
     }
 
     #[test]
@@ -705,7 +752,7 @@ mod tests {
         a.children = vec![item("A1", "a1"), item("A2", "a2")];
         let items = vec![a, item("B", "b"), separator(), item("C", "c")];
         let p = prefs(&[("a", false, true, ""), ("b", false, false, ""), ("c", false, false, "")]);
-        let (pinned, rest) = super::pinned_and_rest(apply(items, &p), &p);
+        let (pinned, rest) = super::pinned_and_rest(apply(items, &p, &[]), &p, &[]);
         assert_eq!(labels(&pinned), ["A"]);
         assert_eq!(labels(&pinned[0].children), ["A1", "A2"], "the submenu stays with its row");
         assert_eq!(labels(&rest), ["---", "B", "---", "C"], "the rest keeps the shell's sections");
@@ -715,7 +762,7 @@ mod tests {
     fn with_nothing_pinned_every_row_stays_in_the_more_list() {
         let items = vec![item("A", "a"), item("B", "b")];
         let p = prefs(&[("a", false, false, ""), ("b", true, false, "")]);
-        let (pinned, rest) = super::pinned_and_rest(apply(items, &p), &p);
+        let (pinned, rest) = super::pinned_and_rest(apply(items, &p, &[]), &p, &[]);
         assert!(pinned.is_empty());
         assert_eq!(labels(&rest), ["A"]);
     }
@@ -724,14 +771,14 @@ mod tests {
     fn the_position_in_the_list_is_the_order_and_unknown_items_stay_at_the_end() {
         let items = vec![item("A", "a"), item("B", "b"), item("New", "new")];
         let p = prefs(&[("b", false, false, ""), ("a", false, false, "")]);
-        assert_eq!(labels(&apply(items, &p)), ["B", "A", "New"]);
+        assert_eq!(labels(&apply(items, &p, &[])), ["B", "A", "New"]);
     }
 
     #[test]
     fn a_group_becomes_one_submenu_where_its_first_member_was() {
         let items = vec![item("A", "a"), item("B", "b"), item("C", "c"), item("D", "d")];
         let p = prefs(&[("a", false, false, ""), ("b", false, false, "Tools"), ("c", false, false, ""), ("d", false, false, "Tools")]);
-        let out = apply(items, &p);
+        let out = apply(items, &p, &[]);
         assert_eq!(labels(&out), ["A", "Tools", "C"]);
         assert_eq!(labels(&out[1].children), ["B", "D"]);
     }
@@ -742,7 +789,7 @@ mod tests {
         items.push(separator());
         items.push(item("C", "c"));
         let p = prefs(&[("a", false, false, ""), ("b", false, false, ""), ("c", false, false, "")]);
-        assert_eq!(labels(&apply(items, &p)), ["A", "B", "---", "C"]);
+        assert_eq!(labels(&apply(items, &p, &[])), ["A", "B", "---", "C"]);
     }
 
     #[test]
@@ -751,7 +798,7 @@ mod tests {
         // a menu with 60 shell extensions: note + apply are what every right click runs
         let items: Vec<ShellItem> = (0..60).map(|i| item(&format!("Extension {i}"), &format!("verb{i}"))).collect();
         let mut full = Vec::new();
-        remember(&mut full, &items);
+        remember(&mut full, &items, &[]);
         for e in &mut full {
             e.group = if e.key.ends_with('0') { "Tools".into() } else { String::new() };
         }
@@ -759,7 +806,7 @@ mod tests {
         full[1].hidden = true;
         let t = std::time::Instant::now();
         for _ in 0..10_000 {
-            std::hint::black_box(apply(items.clone(), &full));
+            std::hint::black_box(apply(items.clone(), &full, &[]));
         }
         let per = t.elapsed().as_secs_f64() * 1e6 / 10_000.0;
         println!("apply, 60 extensions arranged: {per:.2} us/menu");
@@ -769,13 +816,42 @@ mod tests {
     #[test]
     fn an_empty_preference_list_leaves_the_shells_menu_alone() {
         let items = vec![item("A", "a"), item("B", "b")];
-        assert_eq!(labels(&apply(items, &[])), ["A", "B"]);
+        assert_eq!(labels(&apply(items, &[], &[])), ["A", "B"]);
     }
 
     #[test]
     fn everything_hidden_leaves_nothing() {
         let items = vec![item("A", "a"), item("B", "b")];
-        assert!(apply(items, &prefs(&[("a", true, false, ""), ("b", true, false, "")])).is_empty());
+        assert!(apply(items, &prefs(&[("a", true, false, ""), ("b", true, false, "")]), &[]).is_empty());
+    }
+
+    #[test]
+    fn a_command_is_the_same_whatever_file_it_names() {
+        use super::{command_key, variable_names};
+        use std::path::{Path, PathBuf};
+        let song = variable_names(&[PathBuf::from(r"E:\Music\03. Dragon Valley.flac")], Path::new(r"E:\Music"));
+        let other = variable_names(&[PathBuf::from(r"C:\x\notes.txt")], Path::new(r"C:\x"));
+        assert_eq!(command_key("Comprimir a \"03. Dragon Valley.zip\"", &song), command_key("Comprimir a \"notes.zip\"", &other));
+        assert_eq!(command_key("Comprimir a \"03. Dragon Valley.zip\"", &song).1, "Comprimir a \"….zip\"");
+        // .zip and .7z stay two commands
+        assert_ne!(command_key("Comprimir a \"notes.zip\"", &other).0, command_key("Comprimir a \"notes.7z\"", &other).0);
+        // a name the program cut short
+        let long = variable_names(&[PathBuf::from(r"E:\strata-engine-0.1.58-windows-x86_64.tar.gz")], Path::new(r"E:\"));
+        assert_eq!(command_key("Extraer en strata-engine-0.1.58-win...\\", &long).1, "Extraer en …\\");
+        // a command without the item's name is left as it is
+        assert_eq!(command_key("&Hashes", &song), ("hashes".to_string(), "Hashes".to_string()));
+    }
+
+    #[test]
+    fn a_hidden_command_stays_hidden_whatever_file_it_names() {
+        use super::key_of_named;
+        let song = crate::shell_exts::variable_names(&[std::path::PathBuf::from(r"E:\Music\Song.flac")], std::path::Path::new(r"E:\Music"));
+        let other = crate::shell_exts::variable_names(&[std::path::PathBuf::from(r"C:\x\notes.txt")], std::path::Path::new(r"C:\x"));
+        let first = item("Compress to \"Song.zip\"", "");
+        let second = item("Compress to \"notes.zip\"", "");
+        let p = prefs(&[(key_of_named(&first, &song).as_str(), true, false, "")]);
+        let out = apply(vec![second, item("Other", "other")], &p, &other);
+        assert_eq!(labels(&out), ["Other"], "the same command hidden for another file");
     }
 
     #[test]
@@ -792,7 +868,7 @@ mod tests {
         assert!(old.shell_exts.is_empty(), "a file written before SF-006 has no extensions");
         assert!(!old.shell_submenu);
         let mut menu = old.clone();
-        remember(&mut menu.shell_exts, &[item("7-Zip", "7zip")]);
+        remember(&mut menu.shell_exts, &[item("7-Zip", "7zip")], &[]);
         menu.shell_exts[0].pinned = true;
         menu.shell_exts[0].group = "Tools".into();
         let text = toml::to_string(&menu).unwrap();

@@ -1186,3 +1186,50 @@ Other checks: dumpbin `/imports` — 42 delayed-loaded DLLs in the after binary,
 order, unreachable folder passed over). Not measured: CPU to first window separately from the 4.5 s total;
 settings parse in isolation (Release `app running` → `settings loaded` was 14–15 ms both before and after;
 the fork's `startup()` never read settings, so upstream's double parse did not exist here).
+
+## SF-029-C — context menu on Windows 11, menu STA, clipboard STA (2026-12-17)
+
+Conditions: Windows 11 build 26200, one fresh isolated profile per run (`RUSTYFILES_CONFIG_DIR`,
+`RUSTYFILES_MULTI_INSTANCE=1`, no pinned flags and no shell-extension keys: the first menu discovers and pins,
+the second draws them, as on a fresh install); one run at a time; every test window closed with
+`CloseMainWindow` and its exit confirmed; the user's running instance (PID 18860, `directlook.exe` PID 3168)
+untouched and not counted (the only entries in `leftovers` in every run). "Before" = SF-029-B Release binary
+(`CE447107…`), "after" = final Release of SF-029-C (`79E8C23D…`). Harness scripts, screenshots and JSON logs:
+`%TEMP%\opencode\SF029C\gui\` (not in the repository). Fixtures: 10, 1 000 and 7 000 copied files; the popup
+is found by window class and its rows read by OCR (English UI).
+
+Context menu (Apps key on the selection; popup = time from the key to the popup window; WinRAR = time until the
+`WinRAR` row is readable in the popup; UI = interface-thread latency sampled every 0.25 s while the popup is
+open (`SendMessageTimeout` round-trip); median of 3 valid runs, range in parentheses):
+
+| Case | Before popup | After popup | Before WinRAR | After WinRAR | Before UI max | After UI max |
+|---|---|---|---|---|---|---|
+| 10 files selected | 0.142 s (0.142–0.143) | 0.143 s (0.142–0.143) | 0.68 s (0.67–0.68) | 0.69 s (0.68–0.69) | 0.39–5.73 ms | 0.55–3.84 ms |
+| 1 000 files selected | 0.142 s (0.142–0.143) | 0.143 s (0.143–0.143) | 3.78 s (3.78–3.79) | 3.82 s (3.77–4.50) | 0.72–5.39 ms | 1.42–10.50 ms |
+| 7 000 files selected | 0.496 s (0.495–0.518) | 0.514 s (0.494–0.516) | 22.17 s (22.13–22.21) | 22.20 s (22.16–22.39) | 0.93–9.72 ms | 2.69–61.56 ms |
+
+Menu timings are unchanged within run-to-run noise: the popup still opens at once and the shell's own
+`QueryContextMenu` (22 s for 7 000 files, on the menu STA) still decides when WinRAR appears; the Windows 11 state
+poll adds no measurable delay. UI average while the 7 000-item menu was open: 0.16–0.30 ms, 35 samples per run,
+0 missed. One after run had a single 61.56 ms UI sample when the 7 000-item answer was merged into the menu;
+the other two after runs peaked at 2.69 and 14.86 ms.
+
+Clipboard while a 7 000-item menu query is still running (Apps key on 7 000 files, Esc after 0.5 s; the query
+keeps the menu thread for ~22 s; clipboard emptied; Ctrl+C on 3 files in another folder, CF_HDROP polled; then
+Ctrl+V into an empty folder); median of 5 valid runs (range):
+
+| Case | Before | After |
+|---|---|---|
+| Ctrl+C of 3 files (CF_HDROP holds 3) | 16 544 ms (16 532–16 626) — queued behind the menu's shell query | 244 ms (244–245) |
+| Ctrl+V of 3 files | 244 ms (243–245) | 244 ms (243–246) |
+
+Pinned rows (functional check, fresh profile on both binaries): the zip, txt and second zip menus show
+`WinRAR`, `Text Utils Pack` and `Open with Sublime Text` after the first menu discovered and pinned them; the
+classic menu (`#32768`) opens with the same rows enabled (minimum pixel luminance 44 on `WinRAR`, `Text`,
+`Utils`, `Pack`, `Sublime` — enabled text; greyed rows are lighter). `Text Utils Pack` appears in the menus by
+that label only; it is not in the Uninstall registry list, so its identity was not verified further.
+
+Not measured: Windows 10 (this machine is Windows 11; the Windows 10 flag path is covered by a unit test only),
+ARM64 build, full regression (deferred to the end of SF-029). A permanently grey non-plain row keeps the
+Windows 11 poll at its 600 ms cap per menu (upstream behaviour), and a hung packaged-app handler was not
+reproduced here (covered by unit test).

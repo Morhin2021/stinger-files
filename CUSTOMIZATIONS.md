@@ -1627,3 +1627,129 @@ built or smoke-tested.
 
 **Not verified.** ARM64 build; Windows 10 (this machine is Windows 11); all delay-load service paths
 (`--pick`, `--shell`, dock); the forwarded-launch CPU gain (below timer granularity).
+
+## SF-029-C — Windows 11 menu states, a shell thread for menus and one for the clipboard (local)
+
+Upstream `69820066`, `aa60ac63`, `603c32d0`, `1e9cd4da`, `6d1d9d98`, adapted to the fork (base v1.1.3, HEAD
+`d6221611` before this change). Keeps SF-013 (menu sessions stay on the thread that built them), SF-025/SF-028
+(long-selection menus, pinned archive rows) and SF-003/SF-004 (updater stays off).
+
+**Cause.** Four separate faults around context menus and the clipboard. (1) On Windows 10/11 the shell menu was
+requested with `CMF_ASYNCVERBSTATE` unconditionally and read without ever sending `WM_INITMENUPOPUP` to the top
+menu: commands whose state arrives later (Notepad++'s "Edit with Notepad++", New+, WPS) were put in greyed out
+and only submenus got the init message, so those rows stayed grey in Stinger Files while Explorer's menu had
+them working (issues 1713, 1793, 2599); on Windows 10 the flag itself made states come asynchronously where
+there is no new menu to need it. (2) A single 150 ms wait after the read could miss a state that arrived
+later. (3) Menu builds (sessions, "Open with", packaged-app commands) queued on the shared shell STA behind
+every other shell call, so "Open with" could stand at "Loading..." for up to a minute; and one handler that
+never returned (the packaged "Ask M365 Copilot" server, issue 2713) held every later menu at "Loading..." for
+the rest of the session — a cancel did not free the thread. (4) Copy, cut and paste queued on the same shared
+shell thread: a long menu query or one call into another program that never returned left Ctrl+C, Ctrl+X and
+Ctrl+V doing nothing for the rest of the session, with nothing in the log (issue 2712). (5) A command's key
+for hiding and pinning was its normalized label, so a command whose label carries the selection's file or
+folder name ("Compress to "Song.zip"", "Extract to strata-engine-0.1.58-win...") was a different command for
+every file: hiding it for one file did not hide it for another, and the seen list grew per file.
+
+**Fix (fork adaptations).**
+- `crates/rf-win/src/osver.rs`: `WIN11_BUILD = 22000`, `is_win11()` = build ≥ 22000; false when the build
+  cannot be read (conservative: only Windows 11 gets the async-state flags, as upstream).
+- `crates/rf-win/src/ctxmenu.rs`: `query_flags(can_rename, extended, is_win11)` — `CMF_ASYNCVERBSTATE` only on
+  Windows 11; `init_submenu(cm3, cm2, hmenu, 0)` before the first `read_menu` (the top menu is "opened" as
+  Explorer's `TrackPopupMenu` does); the wait after the read is now a Windows 11-only poll of `read_menu` +
+  `apply_states` in 25 ms steps up to 600 ms, ending as soon as no unexplained grey row remains (was one
+  150 ms wait); the classic `run_menu` path uses `query_flags` too. `pump_messages_for` now takes `sta::WM_RUN`
+  / `sta::WM_STOP` out of the pumped messages and re-posts them afterwards, so a job posted to the shell thread
+  while a menu is being built cannot start re-entrantly inside `QueryContextMenu`/`read_menu` (a review fix;
+  the menu job runs on the menu STA, not the shell thread, so only other threads' jobs are deferred).
+- `crates/rf-win/src/sta.rs`: a dedicated clipboard STA (`CLIPBOARD_THREAD`, `rf-clipboard-sta`, in `drain`'s
+  fixed list) with `run_clipboard`; menu threads (`MENU_THREADS`, `rf-menu-sta`) with `run_menu` and
+  `run_menu_for(limit, …)`. `menu_thread()` returns the newest menu thread unless it has been busy past its
+  running job's limit (at least `MENU_STUCK_AFTER` = 3 s); then a recovered earlier menu thread or a fresh
+  one, capped at `MAX_SHELL_THREADS` = 6 (past that the newest is reused and the job waits, as the shell pool
+  does). `ShellThread::busy()` exposes (start, limit); `is_stuck` checks it. `run_session` looks the session
+  up in the shell pool first (unchanged) and then in `MENU_THREADS`; `WM_RUN`/`WM_STOP` are `pub(crate)`.
+  `run`/`run_for`/`run_with_limit` and the shell, drag and preview pools are unchanged.
+- `crates/rf-app/src/shell_exts.rs`: `variable_names(items, dir)` — each item's file name and stem and the
+  folder's name (for several items), at least 2 characters, longest first, deduped; `command_key(title, names)`
+  removes those names (and the first 6+ characters of one cut short with `...`/`…`) before `plain_title`, so a
+  command is the same one whatever file it names. Every function takes `names: &[String]`; `key_of` is now a
+  `#[cfg(test)]` wrapper around the names-aware lookup.
+- `crates/rf-app/src/ctx_menu.rs`, `crates/rf-app/src/shell/desktop/menus.rs`: `names` is computed once per
+  menu (`show_context_menu`, `BarMenu::New`, `load_shell_more`) and passed to `with_packaged`, `note_seen`,
+  the hidden filter and `split_shell_items`/`pinned_and_rest`/`rest_prefs`, so hide and seen state use
+  `command_key`.
+- App call sites: clipboard writes and reads → `run_clipboard` (`archive_view.rs`, `ops.rs`, `shell_view.rs`,
+  `workspace.rs`, `shell/desktop/actions.rs`, `shell/desktop/operations.rs`); menu builds and invocations →
+  `run_menu` (`folder_view.rs`, `ops.rs`, `shell_view.rs`, `ctx_menu.rs`, `workspace.rs`,
+  `shell/desktop/menus.rs`); shell commands on an existing menu session → `run_session` (`ctx_menu.rs:2398`,
+  `shell/desktop/menus.rs:412`, SF-013); the SF-028 long-selection menu keeps `run_menu_for(limit, …)`.
+- Not applied: upstream `6d1d9d98`'s `cut_marks.rs` hunk (`cancel()` reading the clipboard) — the fork's
+  `cut_marks.rs` has no such function; its clipboard reads go through `run_clipboard`.
+
+**Files (13).** `crates/rf-win/src/sta.rs`, `crates/rf-win/src/ctxmenu.rs`, `crates/rf-win/src/osver.rs`,
+`crates/rf-app/src/shell_exts.rs`, `crates/rf-app/src/ctx_menu.rs`, `crates/rf-app/src/ops.rs`,
+`crates/rf-app/src/shell_view.rs`, `crates/rf-app/src/archive_view.rs`, `crates/rf-app/src/workspace.rs`,
+`crates/rf-app/src/folder_view.rs`, `crates/rf-app/src/shell/desktop/menus.rs`,
+`crates/rf-app/src/shell/desktop/actions.rs`, `crates/rf-app/src/shell/desktop/operations.rs`. No new
+dependency, no `Cargo.lock` change, no `cargo fmt`, no workflows; updater untouched.
+
+**Tests (2026-12-17, offline, locked).** `cargo check -p rf-app --lib --tests` exit 0 (only pre-existing
+warnings). `cargo test -p rf-win --lib -- sta::tests --test-threads=1`: 11 passed —
+`a_clipboard_job_does_not_wait_for_the_work_of_the_shell_thread`,
+`a_menu_job_that_never_returns_does_not_hold_the_next_menus`,
+`a_call_gives_its_answer_and_a_call_from_inside_a_call_does_not_wait_for_itself`,
+`a_drag_does_not_wait_for_the_work_of_the_shell_thread`,
+`a_preview_job_does_not_wait_for_the_shell_thread`,
+`a_call_that_takes_too_long_gives_none_and_the_thread_lives_on`,
+`a_hung_shell_job_does_not_hold_the_next_one`, `a_long_expected_job_keeps_its_thread`,
+`repeated_hangs_stay_within_the_pool_and_recovered_threads_are_reused`, `a_recovered_thread_takes_the_next_hang`,
+`a_menu_command_stays_on_its_building_thread_after_a_replacement` (the `repeated_hangs…` test also fails when
+run first in a parallel batch because `pool_size()` starts at 0 and tests share the static pool; it passes
+with `--test-threads=1`). `cargo test -p rf-win --lib -- ctxmenu osver`: 12 passed, 1 ignored
+(`dump_shell_menu`, manual) — `query_flags_uses_async_verb_state_only_on_win11`
+(`query_flags(…, true)` has `CMF_ASYNCVERBSTATE`, `query_flags(…, false)` has not, rename/extended flags kept),
+`state_wait_only_for_unexplained_grey_rows`, `fresh_states_are_applied_by_id`, `labels`,
+`windows_11_starts_at_build_22000`, `this_pc_tells_its_build`, `materials_start_with_windows_11_22h2`, …
+`cargo test -p rf-app --lib -- shell_exts ctx_menu`: 34 passed, 2 ignored — including
+`a_command_is_the_same_whatever_file_it_names` and `a_hidden_command_stays_hidden_whatever_file_it_names`.
+Full regression is deferred to the end of SF-029.
+
+**Measurements (2026-12-17, Windows 11 build 26200, one fresh isolated profile per run,
+`RUSTYFILES_MULTI_INSTANCE=1`, one test window at a time closed gracefully, user instance untouched; "before" =
+SF-029-B Release `CE447107…`, "after" = final Release of SF-029-C `79E8C23D…`; details and tables in
+`BENCHMARKS.md`).**
+- Context menu, 10 / 1 000 / 7 000 files selected (3 valid runs each, median): popup 0.142 → 0.143 s,
+  0.142 → 0.143 s, 0.496 → 0.514 s; WinRAR row readable 0.68 → 0.69 s, 3.78 → 3.82 s, 22.17 → 22.20 s; UI
+  latency average 0.15–0.30 ms, one after run with a single 61.56 ms sample when the 7 000-item answer was
+  merged. Unchanged within noise; the Windows 11 state poll adds no measurable delay.
+- Clipboard while a 7 000-item menu query is still running on the menu STA (5 valid runs each, median):
+  Ctrl+C of 3 files 16 544 → 244 ms (before the copy queued behind the shell query; range 16 532–16 626 →
+  244–245); Ctrl+V 244 → 244 ms.
+- Pinned rows on a fresh profile (both binaries): zip, txt and second zip menus show WinRAR, Text Utils
+  Pack, Open with Sublime Text; classic menu opens with those rows enabled (minimum luminance 44);
+  WinRAR, Sublime Text and 7-Zip are installed (version list), Text Utils Pack only appears by label.
+
+**Release.** `cargo build --offline --locked --release -p rf-app --bin stingerfiles -j 2` (once for the
+accepted candidate, exit 0, only pre-existing warnings; built after the review fixes), `target\release\stingerfiles.exe`
+59,313,152 bytes, SHA-256 `79E8C23DF640CF69C7036FCFEB47D4A26A815DEBD0967A47A66C775DADC6D74F`. Not installed;
+the user's running instance (PID 18860, `directlook.exe` PID 3168) and `stinger-monitor.exe` were not touched;
+no push.
+
+**Review.** Independent read-only static review of the 13-file diff (the reviewer subagent hit its step limit
+but returned a non-empty report; it did not read upstream diffs and did not run tests): no blockers. Fixed
+after the review: `ShellThread::busy()` read once in `menu_thread()`; `pump_messages_for` defers `sta::WM_RUN`
+/ `sta::WM_STOP` so a shell job cannot start re-entrantly during a menu build; this entry, changelog, progress
+and benchmarks. Known limits, accepted: a permanently grey non-plain row keeps the Windows 11 poll at its
+600 ms cap (upstream behaviour); `is_win11` is false when the build cannot be read (upstream); `command_key`
+changes the settings keys only for verb-less commands whose label embeds the file name, so old label-based
+hide/pin entries for such commands no longer match (the label shown is the same); name matching is
+case-sensitive (upstream algorithm); `apply_states` matches child submenus by label (upstream); the Recycle
+Bin cut (`recycle_view.rs:200`) and the Recycle Bin paste (`ops.rs:663`, `invoke_verb`) still use the shared
+shell pool, as do verbs invoked without a menu session and other non-menu `sta::run` callers (shell extension
+discovery, properties, settings, quick commands, bookmarks, ferry, addons, app icon); they no longer wait
+behind a menu or the clipboard, but still queue behind each other.
+
+**Not verified.** Windows 10 (this machine is Windows 11; the Windows 10 flag path is covered by
+`query_flags_…(…, false)` only); ARM64 build; full regression (deferred to the end of SF-029); the packaged
+"Ask M365 Copilot" hung-handler case (not reproduced; covered by a unit test); `Text Utils Pack` identity
+(verified only by its menu label).

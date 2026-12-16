@@ -3379,7 +3379,7 @@ impl Workspace {
                 Vec::new()
             };
             let p2 = path.clone();
-            rf_win::sta::run(move |owner| {
+            rf_win::sta::run_menu(move |owner| {
                 let mut pt = windows::Win32::Foundation::POINT::default();
                 unsafe {
                     let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
@@ -3536,7 +3536,7 @@ impl Workspace {
                 let p = path.clone();
                 move |_: &mut Window, _: &mut App| {
                     let p = p.clone();
-                    rf_win::sta::run(move |owner| {
+                    rf_win::sta::run_clipboard(move |owner| {
                         if let Err(e) = rf_win::clipboard::set_files(owner, &[p], kind) {
                             log::warn!("clipboard: {e:#}");
                         }
