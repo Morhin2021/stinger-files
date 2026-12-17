@@ -169,45 +169,82 @@ fn item_tip_card(
     v_flex().min_w(px(220.)).max_w(px(360.)).py(px(2.)).gap(px(8.)).child(title).child(div().h(px(1.)).bg(p.divider)).child(table).into_any_element()
 }
 
+/// What the day groups of a date compare a time with: worked out once for a whole list, not once per entry.
+struct DayCtx {
+    now: chrono::DateTime<chrono::Local>,
+    today: chrono::NaiveDate,
+    today_week: chrono::IsoWeek,
+    last_week: chrono::IsoWeek,
+    last_month: (i32, u32),
+}
+
+impl DayCtx {
+    fn new(now: chrono::DateTime<chrono::Local>) -> Self {
+        use chrono::Datelike;
+        let today = now.date_naive();
+        let last_month = if now.month() == 1 { (now.year() - 1, 12) } else { (now.year(), now.month() - 1) };
+        DayCtx { now, today, today_week: today.iso_week(), last_week: (today - chrono::Duration::days(7)).iso_week(), last_month }
+    }
+
+    /// A time as the local calendar shows it, or None for no time (0 or less).
+    fn local(&self, ms: i64) -> Option<chrono::NaiveDateTime> {
+        use chrono::TimeZone;
+        chrono::Local.timestamp_millis_opt(ms).single().filter(|_| ms > 0).map(|t| t.naive_local())
+    }
+}
+
 /// "Today / yesterday / this week / last week ..." of a time, newest first.
 ///
 /// (Discussion 1095: "when grouping by date, there are no these groups: in the future, last week, last month, last year", as
 /// Directory Opus has them; File Explorer has last week and last month too.)
-fn relative_day(ms: i64, now: chrono::DateTime<chrono::Local>) -> (u32, String) {
-    use chrono::{Datelike, TimeZone};
-    let Some(t) = chrono::Local.timestamp_millis_opt(ms).single().filter(|_| ms > 0) else {
-        return (10, "Bilinmiyor".into());
+#[cfg(test)]
+fn relative_day(ms: i64, now: chrono::DateTime<chrono::Local>) -> (u32, &'static str) {
+    relative_day_in(ms, &DayCtx::new(now))
+}
+
+fn relative_day_in(ms: i64, ctx: &DayCtx) -> (u32, &'static str) {
+    use chrono::Datelike;
+    let Some(t) = ctx.local(ms) else {
+        return (10, "Bilinmiyor");
     };
-    let (day, today) = (t.date_naive(), now.date_naive());
-    let days = (today - day).num_days();
-    let last_week = (today - chrono::Duration::days(7)).iso_week();
-    let (last_month_year, last_month) = if now.month() == 1 { (now.year() - 1, 12) } else { (now.year(), now.month() - 1) };
+    let (day, now) = (t.date(), &ctx.now);
+    let days = (ctx.today - day).num_days();
     match days {
-        d if d < 0 => (0, "Gelecekte".into()),
-        0 => (1, "Bugün".into()),
-        1 => (2, "Dün".into()),
-        d if d < 7 && day.iso_week() == today.iso_week() => (3, "Bu hafta".into()),
-        d if d < 14 && day.iso_week() == last_week => (4, "Geçen hafta".into()),
-        _ if t.year() == now.year() && t.month() == now.month() => (5, "Bu ay".into()),
-        _ if t.year() == last_month_year && t.month() == last_month => (6, "Geçen ay".into()),
-        _ if t.year() == now.year() => (7, "Bu yıl".into()),
-        _ if t.year() == now.year() - 1 => (8, "Geçen yıl".into()),
-        _ => (9, "Daha eski".into()),
+        d if d < 0 => (0, "Gelecekte"),
+        0 => (1, "Bugün"),
+        1 => (2, "Dün"),
+        d if d < 7 && day.iso_week() == ctx.today_week => (3, "Bu hafta"),
+        d if d < 14 && day.iso_week() == ctx.last_week => (4, "Geçen hafta"),
+        _ if t.year() == now.year() && t.month() == now.month() => (5, "Bu ay"),
+        _ if (t.year(), t.month()) == ctx.last_month => (6, "Geçen ay"),
+        _ if t.year() == now.year() => (7, "Bu yıl"),
+        _ if t.year() == now.year() - 1 => (8, "Geçen yıl"),
+        _ => (9, "Daha eski"),
     }
 }
 
-/// The calendar year, month or day of a time; the order puts the newest first.
-fn calendar_key(g: GroupBy, ms: i64) -> (u32, String) {
-    use chrono::{Datelike, TimeZone};
-    let Some(t) = chrono::Local.timestamp_millis_opt(ms).single().filter(|_| ms > 0) else {
-        return (u32::MAX, "Bilinmiyor".into());
-    };
-    let (y, m, d) = (t.year().clamp(0, 9999) as u32, t.month(), t.day());
+/// The calendar year, month and day of a time, for Group by Year, Month and Day.
+fn calendar_parts(ctx: &DayCtx, ms: i64) -> Option<(u32, u32, u32)> {
+    use chrono::Datelike;
+    let t = ctx.local(ms)?;
+    Some((t.year().clamp(0, 9999) as u32, t.month(), t.day()))
+}
+
+/// The order of a calendar group (the newest first). It tells the group apart, so its label is made once per group.
+fn calendar_rank(g: GroupBy, (y, m, d): (u32, u32, u32)) -> u32 {
     match g {
-        GroupBy::Year => (10_000 - y, y.to_string()),
-        GroupBy::Month => ((10_000 - y) * 12 + (12 - m), format!("{} {y}", crate::i18n::t(MONTHS[(m as usize - 1).min(11)]))),
+        GroupBy::Year => 10_000 - y,
+        GroupBy::Month => (10_000 - y) * 12 + (12 - m),
+        _ => (10_000 - y) * 372 + (12 - m) * 31 + (31 - d),
+    }
+}
+
+fn calendar_label(g: GroupBy, (y, m, _): (u32, u32, u32), ms: i64) -> String {
+    match g {
+        GroupBy::Year => y.to_string(),
+        GroupBy::Month => format!("{} {y}", crate::i18n::t(MONTHS[(m as usize - 1).min(11)])),
         // (the day alone, in the system's own short date: a split on the space of the full date-time would cut "17 Nov 2026" to "17")
-        _ => ((10_000 - y) * 372 + (12 - m) * 31 + (31 - d), format::date(ms)),
+        _ => format::date(ms),
     }
 }
 
@@ -321,35 +358,75 @@ enum Row {
     Item(usize),
 }
 
-fn group_key(g: GroupBy, e: &Entry, now: chrono::DateTime<chrono::Local>) -> (u32, String) {
-    match g {
-        GroupBy::None | GroupBy::Tag | GroupBy::Folder | GroupBy::Property => (0, String::new()),
-        GroupBy::Created => relative_day(e.created_ms, now),
-        GroupBy::Year | GroupBy::Month | GroupBy::Day => calendar_key(g, e.modified_ms),
-        GroupBy::Type => {
-            if e.is_dir() { (0, "Klasörler".into()) } else { (1, icons::type_label(e)) }
+/// The groups of a list, each once: a group is told apart by its order number and its label.
+struct GroupTable {
+    groups: Vec<(u32, std::borrow::Cow<'static, str>)>,
+    by_rank: HashMap<u32, Vec<u32>>,
+}
+
+impl GroupTable {
+    /// The index of the group `(rank, label)`. When the rank alone tells the group (`unique`) the label is made only for the first
+    /// entry of it: a list of 100,000 files has a few dozen days, not 100,000 labels.
+    fn id(&mut self, rank: u32, unique: bool, label: impl FnOnce() -> std::borrow::Cow<'static, str>) -> u32 {
+        if let Some(ids) = self.by_rank.get(&rank) {
+            if unique {
+                return ids[0];
+            }
+            let label = label();
+            if let Some(&id) = ids.iter().find(|&&id| self.groups[id as usize].1 == label) {
+                return id;
+            }
+            return self.push(rank, label);
         }
-        GroupBy::Modified => relative_day(e.modified_ms, now),
+        self.push(rank, label())
+    }
+
+    fn push(&mut self, rank: u32, label: std::borrow::Cow<'static, str>) -> u32 {
+        let id = self.groups.len() as u32;
+        self.groups.push((rank, label));
+        self.by_rank.entry(rank).or_default().push(id);
+        id
+    }
+}
+
+/// The group (an index into `table`) of an entry for the keys the entry alone gives.
+fn group_id(g: GroupBy, e: &Entry, ctx: &DayCtx, table: &mut GroupTable) -> u32 {
+    use std::borrow::Cow::{Borrowed, Owned};
+    let day = |table: &mut GroupTable, ms| {
+        let (rank, label) = relative_day_in(ms, ctx);
+        table.id(rank, true, || Borrowed(label))
+    };
+    match g {
+        GroupBy::None | GroupBy::Tag | GroupBy::Folder | GroupBy::Property => table.id(0, true, || Borrowed("")),
+        GroupBy::Created => day(table, e.created_ms),
+        GroupBy::Modified => day(table, e.modified_ms),
+        GroupBy::Year | GroupBy::Month | GroupBy::Day => match calendar_parts(ctx, e.modified_ms) {
+            Some(parts) => table.id(calendar_rank(g, parts), true, || Owned(calendar_label(g, parts, e.modified_ms))),
+            None => table.id(u32::MAX, true, || Borrowed("Bilinmiyor")),
+        },
+        GroupBy::Type => {
+            if e.is_dir() { table.id(0, true, || Borrowed("Klasörler")) } else { table.id(1, false, || Owned(icons::type_label(e))) }
+        }
         GroupBy::Size => {
             if e.is_dir() {
-                return (0, "Klasörler".into());
+                return table.id(0, true, || Borrowed("Klasörler"));
             }
-            match e.size {
-                0 => (1, "Boş".into()),
-                s if s < 16 * 1024 => (2, "Çok küçük (< 16 KB)".into()),
-                s if s < 1024 * 1024 => (3, "Küçük (< 1 MB)".into()),
-                s if s < 128 * 1024 * 1024 => (4, "Orta (< 128 MB)".into()),
-                s if s < 1024 * 1024 * 1024 => (5, "Büyük (< 1 GB)".into()),
-                _ => (6, "Çok büyük (≥ 1 GB)".into()),
-            }
+            let (rank, label) = match e.size {
+                0 => (1, "Boş"),
+                s if s < 16 * 1024 => (2, "Çok küçük (< 16 KB)"),
+                s if s < 1024 * 1024 => (3, "Küçük (< 1 MB)"),
+                s if s < 128 * 1024 * 1024 => (4, "Orta (< 128 MB)"),
+                s if s < 1024 * 1024 * 1024 => (5, "Büyük (< 1 GB)"),
+                _ => (6, "Çok büyük (≥ 1 GB)"),
+            };
+            table.id(rank, true, || Borrowed(label))
         }
         GroupBy::Name => {
             let c = e.name.chars().next().unwrap_or('#');
             if c.is_alphabetic() {
-                let up: String = if c == 'i' { "İ".into() } else { c.to_uppercase().collect() };
-                (1, up)
+                table.id(1, false, || Owned(if c == 'i' { "İ".into() } else { c.to_uppercase().collect() }))
             } else {
-                (0, "#".into())
+                table.id(0, true, || Borrowed("#"))
             }
         }
     }
@@ -576,6 +653,28 @@ fn compute_view_ranked(entries: &[Entry], filter: &Filter, sort: SortSpec, group
     view_from_sorted(entries, Arc::new(all), filter, sort, group, extra)
 }
 
+/// Entries from which a new sort is made off the interface thread (the listing streams in and sorts at the end from the same
+/// count, see `apply`).
+const SORT_OFF_THREAD_FROM: usize = 20_000;
+
+/// Whether a sort of `len` entries is made on a background thread. Not when the order needs more than the entries (ranks of a tag or
+/// path sort, a grouping by tag, folder or property column): those are made with the view's own state.
+fn sorts_off_thread(len: usize, group: GroupBy, sort: SortSpec) -> bool {
+    len >= SORT_OFF_THREAD_FROM && !group.needs_extra() && !sort.key.needs_ranks()
+}
+
+/// Whether a view made under `job` for the entries of `entries_gen` may still be installed: nothing else has started or installed a
+/// view since (`view_job`), and the entries are still those it was made from.
+fn view_is_wanted(job: u64, view_job: u64, entries_gen: u64, wanted_gen: u64) -> bool {
+    job == view_job && entries_gen == wanted_gen
+}
+
+/// Whether a view computed elsewhere still matches the current entries and settings: a view made for another folder, filter, sort
+/// or grouping is dropped rather than shown. An extra grouping (tag, folder, property column) is made with the view's own state.
+fn view_fits_current(view: &View, entries_len: usize, filter: &Filter, sort: SortSpec, group: GroupBy) -> bool {
+    view.len == entries_len && view.spec == (filter.clone(), sort, group) && !group.needs_extra()
+}
+
 /// The group of an entry (by its index) for the keys the entry alone can't give: its tag, its
 /// folder. Without it such a grouping puts everything in one nameless group.
 type Extra<'a> = Option<&'a dyn Fn(u32) -> (u32, String)>;
@@ -587,25 +686,56 @@ fn view_from_sorted(entries: &[Entry], sorted: Arc<Vec<u32>>, filter: &Filter, s
     let mut rows = Vec::new();
     let mut row_of_vi = Vec::new();
     if group != GroupBy::None {
-        let now = chrono::Local::now();
-        let keys: std::collections::HashMap<u32, (u32, String)> = v
+        let ctx = DayCtx::new(chrono::Local::now());
+        let mut table = GroupTable { groups: Vec::new(), by_rank: HashMap::new() };
+        // the group of every visible entry, in `v`'s order
+        let ids: Vec<u32> = v
             .iter()
             .map(|&i| match extra {
-                Some(f) if group.needs_extra() => (i, f(i)),
-                _ => (i, group_key(group, &entries[i as usize], now)),
+                Some(f) if group.needs_extra() => {
+                    let (rank, label) = f(i);
+                    table.id(rank, false, || label.into())
+                }
+                _ => group_id(group, &entries[i as usize], &ctx, &mut table),
             })
             .collect();
-        // stable: keeps the sort order inside each group
-        v.sort_by(|a, b| keys[a].cmp(&keys[b]));
-        let mut current: Option<&(u32, String)> = None;
+        // The groups in their order (sorting the few groups, not the entries); groups that compare equal take the same place.
+        let mut order: Vec<u32> = (0..table.groups.len() as u32).collect();
+        let cmp = |a: &(u32, std::borrow::Cow<'static, str>), b: &(u32, std::borrow::Cow<'static, str>)| a.cmp(b);
+        order.sort_by(|&a, &b| cmp(&table.groups[a as usize], &table.groups[b as usize]));
+        let mut place = vec![0usize; order.len()];
+        let mut places = 0;
+        for (k, &g) in order.iter().enumerate() {
+            if k > 0 && cmp(&table.groups[order[k - 1] as usize], &table.groups[g as usize]) != std::cmp::Ordering::Equal {
+                places += 1;
+            }
+            place[g as usize] = places;
+        }
+        // stable (keeps the sort order inside each group): a counting sort by the group's place
+        let mut start = vec![0usize; places + 2];
+        for &g in &ids {
+            start[place[g as usize] + 1] += 1;
+        }
+        for k in 1..start.len() {
+            start[k] += start[k - 1];
+        }
+        let mut grouped = vec![0u32; v.len()];
+        let mut group_of = vec![0u32; v.len()];
+        for (&i, &g) in v.iter().zip(&ids) {
+            let at = &mut start[place[g as usize]];
+            grouped[*at] = i;
+            group_of[*at] = g;
+            *at += 1;
+        }
+        v = grouped;
+        let mut current: Option<u32> = None;
         let mut header_ix = 0;
         row_of_vi = Vec::with_capacity(v.len());
-        for (vi, i) in v.iter().enumerate() {
-            let k = &keys[i];
-            if current != Some(k) {
-                current = Some(k);
+        for (vi, &g) in group_of.iter().enumerate() {
+            if current != Some(g) {
+                current = Some(g);
                 header_ix = rows.len();
-                rows.push(Row::Header(k.1.clone().into(), 0));
+                rows.push(Row::Header(table.groups[g as usize].1.to_string().into(), 0));
             }
             if let Row::Header(_, n) = &mut rows[header_ix] {
                 *n += 1;
@@ -816,6 +946,10 @@ pub struct FolderView {
     sorted_cache: Option<(SortSpec, u64, Arc<Vec<u32>>)>,
     /// Changes whenever `entries` do (cache key of `sorted_cache`).
     entries_gen: u64,
+    /// The sort of a big folder made off the interface thread (see `rebuild_after_sort`) and the number it was started under: a
+    /// result is used only while nothing else has started or installed a view since.
+    view_task: Option<Task<()>>,
+    view_job: u64,
     /// Whether any entry is a cloud file, for the entries generation it was worked out for (the
     /// Sync column; asked several times per frame).
     cloud_cache: std::cell::Cell<Option<(u64, bool)>>,
@@ -1134,6 +1268,8 @@ impl FolderView {
             entries: Vec::new(),
             sorted_cache: None,
             entries_gen: 0,
+            view_task: None,
+            view_job: 0,
             cloud_cache: Default::default(),
             parents: Vec::new(),
             shell_items: Vec::new(),
@@ -2991,6 +3127,28 @@ impl FolderView {
         cx.notify();
     }
 
+    /// [`Self::rebuild_visible`] for a change of the sort (a header click, the Sort menu, Folders first). A big folder's new order is
+    /// made on a background thread and the old order stays on the screen until it is ready: sorting 100,000 names took about 130 ms
+    /// of a frozen window. A result that comes after the user did anything that makes another view is dropped (`view_job`).
+    fn rebuild_after_sort(&mut self, cx: &mut Context<Self>) {
+        let cached = matches!(&self.sorted_cache, Some((sort, generation, s)) if *sort == self.sort && *generation == self.entries_gen && s.len() == self.entries.len());
+        if !sorts_off_thread(self.entries.len(), self.group, self.sort) || cached {
+            self.rebuild_visible();
+            return;
+        }
+        self.view_job += 1;
+        let (job, entries_gen) = (self.view_job, self.entries_gen);
+        let (entries, filter, sort, group) = (self.entries.clone(), self.filter.clone(), self.sort, self.group);
+        self.view_task = Some(cx.spawn(async move |this, cx| {
+            let view = cx.background_spawn(async move { compute_view(&entries, &filter, sort, group, None) }).await;
+            let _ = this.update(cx, |v, cx| {
+                if view_is_wanted(job, v.view_job, entries_gen, v.entries_gen) && v.try_install_view(Some(view)) {
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     fn rebuild_visible(&mut self) {
         let view = {
             let tags = self.tag_snap.clone();
@@ -3125,19 +3283,19 @@ impl FolderView {
 
     /// Uses a view computed elsewhere if it still matches the current entries and settings.
     fn try_install_view(&mut self, view: Option<View>) -> bool {
-        match view {
-            // (a grouping that needs the tag store or the parents was not computed off this thread)
-            Some(v) if v.len == self.entries.len() && v.spec == (self.filter.clone(), self.sort, self.group) && !self.group.needs_extra() => {
-                self.install_view(v);
-                true
-            }
-            _ => false,
+        if let Some(v) = view.filter(|v| view_fits_current(v, self.entries.len(), &self.filter, self.sort, self.group)) {
+            self.install_view(v);
+            return true;
         }
+        false
     }
 
     fn install_view(&mut self, view: View) {
         // (installed only when it matches the current entries: see try_install_view)
         self.sorted_cache = Some((view.spec.1, self.entries_gen, view.sorted));
+        // (a sort still being made off the thread is older than this view now)
+        self.view_job += 1;
+        self.view_task = None;
         self.rows = view.rows;
         self.row_of_vi = view.row_of_vi;
         self.visible = view.visible;
@@ -3595,7 +3753,7 @@ impl FolderView {
         // and by the ranks a moment later would be two sorts and a flicker)
         self.sortx_ensure(cx);
         if !self.sortx_must_wait() {
-            self.rebuild_visible();
+            self.rebuild_after_sort(cx);
         }
         self.remember_layout(cx);
         cx.notify();
@@ -3616,7 +3774,7 @@ impl FolderView {
         self.measure_all_for_size_sort(cx);
         self.sortx_ensure(cx);
         if !self.sortx_must_wait() {
-            self.rebuild_visible();
+            self.rebuild_after_sort(cx);
         }
         self.remember_layout(cx);
         cx.notify();
@@ -9742,5 +9900,165 @@ mod date_group_tests {
             .map(|t| super::relative_day(t.timestamp_millis(), now).0)
             .collect();
         assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+    }
+}
+
+#[cfg(test)]
+mod sf029f_view_tests {
+    use super::{GroupBy, Row, View, compute_view, sorts_off_thread, view_fits_current, view_is_wanted};
+    use chrono::TimeZone;
+    use rf_core::entry::Filter;
+    use rf_core::{Entry, EntryKind, SortKey, SortSpec};
+
+    /// The headers of a grouped view, in order, with how many items each holds.
+    fn headers(v: &View) -> Vec<(String, usize)> {
+        v.rows.iter().filter_map(|r| if let Row::Header(l, n) = r { Some((l.to_string(), *n)) } else { None }).collect()
+    }
+
+    #[test]
+    fn grouping_by_size_orders_the_groups_and_keeps_the_sort_inside_each() {
+        let f = Filter { show_hidden: true, show_system: true, ..Filter::default() };
+        let es = vec![
+            Entry::new("big.bin", EntryKind::File, 5_000_000, 1, 0, 0),
+            Entry::new("a-dir", EntryKind::Dir, 0, 1, 0, 0),
+            Entry::new("empty.txt", EntryKind::File, 0, 1, 0, 0),
+            Entry::new("big2.bin", EntryKind::File, 6_000_000, 1, 0, 0),
+            Entry::new("tiny.txt", EntryKind::File, 10, 1, 0, 0),
+        ];
+        let v = compute_view(&es, &f, SortSpec::default(), GroupBy::Size, None);
+        assert_eq!(
+            headers(&v),
+            [("Klasörler".into(), 1), ("Boş".into(), 1), ("Çok küçük (< 16 KB)".into(), 1), ("Orta (< 128 MB)".into(), 2)]
+        );
+        let names: Vec<&str> = v.visible.iter().map(|&i| &*es[i as usize].name).collect();
+        assert_eq!(names, ["a-dir", "empty.txt", "tiny.txt", "big.bin", "big2.bin"]);
+        // every item row points at its place in the visible list, after its header
+        assert_eq!(v.row_of_vi, [1, 3, 5, 7, 8]);
+    }
+
+    #[test]
+    fn grouping_by_year_puts_the_newest_first_and_unknown_dates_last() {
+        let f = Filter { show_hidden: true, show_system: true, ..Filter::default() };
+        let ms = |y: i32| chrono::Local.with_ymd_and_hms(y, 6, 15, 12, 0, 0).unwrap().timestamp_millis();
+        let es = vec![
+            Entry::new("old.txt", EntryKind::File, 1, ms(2019), 0, 0),
+            Entry::new("none.txt", EntryKind::File, 1, 0, 0, 0),
+            Entry::new("new.txt", EntryKind::File, 1, ms(2024), 0, 0),
+            Entry::new("new2.txt", EntryKind::File, 1, ms(2024), 0, 0),
+        ];
+        let v = compute_view(&es, &f, SortSpec::default(), GroupBy::Year, None);
+        assert_eq!(headers(&v), [("2024".into(), 2), ("2019".into(), 1), ("Bilinmiyor".into(), 1)]);
+    }
+
+    /// Every grouping keeps the sort order inside its groups, counts each group right and keeps `row_of_vi` pointing at the item
+    /// rows: the counting sort replaced a stable sort of all entries.
+    #[test]
+    fn every_grouping_keeps_the_order_and_the_rows_consistent() {
+        let now = chrono::Local::now();
+        let now_ms = now.timestamp_millis();
+        let entries: Vec<Entry> = (0..300)
+            .map(|i| {
+                let name = match i % 6 {
+                    0 => format!("Rapor Şubat {i}.PDF"),
+                    1 => format!("IMG_{i:06}.JPG"),
+                    2 => format!("notes-{}-{i}.txt", i * 7 % 997),
+                    3 => format!("Çalışma_{i}.docx"),
+                    4 => format!("Photo {i}.png"),
+                    _ => format!("#{i}.log"),
+                };
+                let kind = if i % 37 == 0 { EntryKind::Dir } else { EntryKind::File };
+                let size = (i as u64 * 7_919) % 2_000_000_000;
+                let modified = if i % 29 == 0 { 0 } else { now_ms - (i as i64 * 86_400_000 * 37 % (5 * 365 * 86_400_000)) };
+                let created = if i % 31 == 0 { 0 } else { now_ms - (i as i64 * 3_600_000 * 41 % (3 * 365 * 86_400_000)) };
+                Entry::new(&name, kind, size, modified, created, 0)
+            })
+            .collect();
+        let f = Filter { show_hidden: true, show_system: true, ..Filter::default() };
+        let sort = SortSpec::default();
+        let base = compute_view(&entries, &f, sort, GroupBy::None, None);
+        let base_pos: std::collections::HashMap<u32, usize> = base.visible.iter().enumerate().map(|(p, &i)| (i, p)).collect();
+        for g in [GroupBy::Type, GroupBy::Modified, GroupBy::Size, GroupBy::Name, GroupBy::Created, GroupBy::Year, GroupBy::Month, GroupBy::Day] {
+            let v = compute_view(&entries, &f, sort, g, None);
+            assert_eq!(v.visible.len(), entries.len(), "{g:?}: every entry is shown");
+            assert_eq!(v.row_of_vi.len(), entries.len(), "{g:?}");
+            let mut seen = vec![false; entries.len()];
+            for &i in &v.visible {
+                assert!(!seen[i as usize], "{g:?}: {i} twice");
+                seen[i as usize] = true;
+            }
+            // rows: a header, then its items; `row_of_vi` points at the item row of each visible index
+            let mut items = 0usize;
+            let mut current: Option<(String, usize, usize)> = None;
+            let mut group_orders: Vec<Vec<usize>> = Vec::new();
+            for (row_ix, r) in v.rows.iter().enumerate() {
+                match r {
+                    Row::Header(label, n) => {
+                        if let Some((l, got, want)) = current.take() {
+                            assert_eq!(got, want, "{g:?}: the count of {l:?} is its items");
+                        }
+                        current = Some((label.to_string(), 0, *n));
+                        group_orders.push(Vec::new());
+                    }
+                    Row::Item(vi) => {
+                        assert_eq!(*vi, items, "{g:?}: items follow their visible order");
+                        assert_eq!(v.row_of_vi[*vi], row_ix, "{g:?}: row_of_vi[{vi}]");
+                        let order = group_orders.last_mut().expect("an item under a header");
+                        order.push(base_pos[&v.visible[*vi]]);
+                        current.as_mut().expect("an item under a header").1 += 1;
+                        items += 1;
+                    }
+                }
+            }
+            assert_eq!(items, entries.len(), "{g:?}: every visible index has a row");
+            if let Some((l, got, want)) = current.take() {
+                assert_eq!(got, want, "{g:?}: the count of {l:?} is its items");
+            }
+            for order in group_orders {
+                assert!(order.windows(2).all(|w| w[0] < w[1]), "{g:?}: the sort order is kept inside a group: {order:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_big_folders_sort_off_the_thread_and_only_when_the_entries_alone_decide_the_order() {
+        let by = |key| SortSpec { key, ..SortSpec::default() };
+        assert!(!sorts_off_thread(19_999, GroupBy::None, by(SortKey::Name)));
+        assert!(sorts_off_thread(20_000, GroupBy::None, by(SortKey::Name)));
+        assert!(sorts_off_thread(100_000, GroupBy::Modified, by(SortKey::Size)));
+        // a grouping that asks the tag store or the parents, and the sorts by rank, are made where that state is
+        assert!(!sorts_off_thread(100_000, GroupBy::Tag, by(SortKey::Name)));
+        assert!(!sorts_off_thread(100_000, GroupBy::Folder, by(SortKey::Name)));
+        assert!(!sorts_off_thread(100_000, GroupBy::Property, by(SortKey::Name)));
+        assert!(!sorts_off_thread(100_000, GroupBy::None, by(SortKey::Tag)));
+        assert!(!sorts_off_thread(100_000, GroupBy::None, by(SortKey::Path)));
+        assert!(sorts_off_thread(100_000, GroupBy::Day, by(SortKey::Sync)));
+    }
+
+    /// A late sort result is used only while no other view was started or installed and the entries are the same, and a view made
+    /// for another folder, filter, sort or grouping is dropped: the guards `rebuild_after_sort` and `try_install_view` use.
+    #[test]
+    fn a_late_result_is_dropped_after_another_view_or_new_entries() {
+        let es = vec![
+            Entry::new("a.txt", EntryKind::File, 1, 1, 0, 0),
+            Entry::new("b.txt", EntryKind::File, 2, 2, 0, 0),
+            Entry::new("c-dir", EntryKind::Dir, 0, 3, 0, 0),
+        ];
+        let f = Filter::default();
+        let sort = SortSpec::default();
+        let v = compute_view(&es, &f, sort, GroupBy::None, None);
+        assert!(view_fits_current(&v, es.len(), &f, sort, GroupBy::None));
+        assert!(!view_fits_current(&v, es.len() + 1, &f, sort, GroupBy::None), "the folder changed");
+        assert!(!view_fits_current(&v, es.len(), &Filter { query: "a".into(), ..f.clone() }, sort, GroupBy::None), "the filter changed");
+        let other = SortSpec { key: SortKey::Size, ..sort };
+        assert!(!view_fits_current(&v, es.len(), &f, other, GroupBy::None), "the sort changed");
+        assert!(!view_fits_current(&v, es.len(), &f, sort, GroupBy::Size), "the grouping changed");
+        let tag = |_| (0, "Kırmızı".to_string());
+        let tagged = compute_view(&es, &f, sort, GroupBy::Tag, Some(&tag));
+        assert!(!view_fits_current(&tagged, es.len(), &f, sort, GroupBy::Tag), "an extra grouping is never taken from elsewhere");
+        // (view_job: the job started is still the newest; entries_gen: the entries are those it was made from)
+        assert!(view_is_wanted(3, 3, 7, 7));
+        assert!(view_is_wanted(3, 3, 8, 8));
+        assert!(!view_is_wanted(3, 4, 7, 7), "another view was started or installed");
+        assert!(!view_is_wanted(3, 3, 6, 7), "the entries changed");
     }
 }

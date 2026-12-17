@@ -2018,3 +2018,136 @@ measured); encrypted split archives through `write_zip_encrypted_split` (unchang
 full regression (deferred to the end of SF-029).
 
 **Next step.** SF-029-F not started; full regression and push at the end of SF-029.
+
+## SF-029-F — big folders sort off the thread; date and size grouping without per-entry work; one query parse per list (local)
+
+Upstream `7b7650bc`, `8f5723e4`, `94234419`, `39a086d2`, adapted to the fork (base v1.1.3, HEAD
+`9433e2c2` = SF-029-E before this change). Keeps the SF-024-C junction checks, the SF-025
+split/limit writers, the SF-028 export path and the fork's updater rules (SF-003/SF-004). No new
+dependency, no `Cargo.lock` change, no `cargo fmt`, no workflows.
+
+**Cause.** Three costs on big folders: (1) every sort click rebuilt the whole view on the UI
+thread (upstream `94234419` measured 130–142 ms for a 100 000-entry Name sort click); (2) grouping
+recomputed the "today / this week / last month" context, parsed the calendar date and built a
+`String` header per entry and then sorted all entries a second time by group (upstream
+`39a086d2`); (3) the filter re-parsed the query and allocated a lower-cased copy of every name for
+each entry (upstream `7b7650bc`, `8f5723e4`).
+
+**Fix (fork adaptations).**
+- `crates/rf-core/src/entry.rs`: `Query { query, by_ext, conds }` with
+  `Cond::{Patterns(Vec<String>), Text(String)}`. The fork has no regular-expression condition, so
+  plain text stays one `Text` condition and a `;` in a name is still found as it is. `Query::new`
+  parses `ext:` words through the existing `namefilter`; text with `*`/`?` becomes `Patterns`
+  split at `;` (trimmed, non-empty), otherwise one folded `Text`. `with_query(query, f)` keeps
+  the last parsed `Query` in a `thread_local! RefCell<Option<Query>>` keyed by the query string;
+  `Filter::accepts` uses it for the name and the label fallback. `contains_folded` /
+  `fold_case_into` reuse a thread-local buffer and compare folded text; `glob_ascii` handles
+  `*`/`?` on folded text; `fold_case` wraps `fold_case_into`.
+- `crates/rf-app/src/folder_view.rs`: `DayCtx` (now, today, today's ISO week, last week, last
+  month) built once per list; `relative_day_in(ms, &DayCtx)`; `calendar_parts` /
+  `calendar_rank` / `calendar_label`; `GroupTable` maps a group key to an id, keeps the labels
+  and lists the visible indices per group; `group_id` produces the fork's Size buckets (Boş …
+  Çok büyük), Name initials as the fork wrote them (uppercase, `i` → `İ`), Type labels from
+  `icons::type_label`, "Klasörler", and `(u32::MAX, "Bilinmiyor")` for unknown dates.
+  `view_from_sorted` fills a `GroupTable` in sort order and then lays the groups out with a
+  stable counting sort (group order: rank, then label, as before) instead of stable-sorting all
+  entries again; rows and `row_of_vi` are unchanged. The extra groupings (`Tag`, `Folder`,
+  `Property`) and the fork's `Size`/`Name` rules are kept; the fork has no `compare_strs`/collate
+  in Name grouping, so the label comparison stays the plain tuple comparison it was.
+- Background sort: `SORT_OFF_THREAD_FROM = 20_000`; `sorts_off_thread(len, group, sort)` is true
+  only when the entries alone decide the order: un-grouped, no extra grouping, and no rank sort
+  (`Tag`, `Path`, `Sync`) that needs state on the UI thread. `FolderView` gained `view_task:
+  Option<Task<()>>` and `view_job: u64`. `set_sort` and `set_sort_spec` call
+  `rebuild_after_sort(cx)`: a cached sorted order (`sorted_cache` matching sort, entries
+  generation and length) still rebuilds synchronously; otherwise it bumps `view_job`, clones the
+  entries, filter, sort and grouping, builds the view on `cx.background_spawn`, and installs it
+  only when `view_is_wanted(job, view_job, entries_gen, wanted_gen)` (same job, same entries) and
+  `try_install_view`'s `view_fits_current` (length, filter, sort, grouping equal, no extra
+  grouping) accepts it. `install_view` bumps `view_job` and clears `view_task`, so any other view
+  (navigation, filter, grouping, watcher patch, size re-sort, property sort, tags, collapse)
+  invalidates a pending result. Below the threshold, and for sorts that need UI state, the
+  synchronous `rebuild_visible` path stays. Upstream's `SortThen`/streaming state does not exist
+  in the fork and was not imported.
+- Tests: `entry.rs` `fold_tests::turkish_matching` extended with `contains_folded` against
+  `contains_ignore_case` (16 pairs), an empty needle and buffer reuse; new
+  `fold_tests::each_new_filter_text_is_matched_as_itself` (100 `*.pdf{i}` queries plus `*.pdf`,
+  `r?por*`, `İŞ*.TXT`, `*.md;*.txt`, `a;b`, `ext:txt`, `*`); `folder_view.rs` new
+  `sf029f_view_tests`: Size group order/names/`row_of_vi`, Year newest first with `Bilinmiyor`
+  last, 300 entries through all eight groupings (sort order kept inside each group, header
+  counts, rows, `row_of_vi`), threshold/group/rank rules of `sorts_off_thread`, and the
+  stale-result guards (`view_fits_current`, `view_is_wanted`).
+
+**Files (2).** `crates/rf-core/src/entry.rs`, `crates/rf-app/src/folder_view.rs`. The temporary
+measurement module `sf029f_bench_tests` was removed before the commit (kept outside the
+repository in `%TEMP%\opencode\SF029F\bench_module.rs`).
+
+**Tests (2026-12-17, offline, locked).** `cargo test -p rf-core --lib --offline --locked`: 482 passed, 0 failed. `cargo test -p rf-app
+--lib --offline --locked -- folder_view::`: 77 passed, 0 failed, 2 ignored (including the 5 new
+`sf029f_view_tests` and the existing `calendar_and_extra_groups`, `date_group_tests`,
+`filtering_the_sorted_order_matches_a_full_sort`). `cargo check -p rf-app --lib --offline
+--locked` exit 0 (only pre-existing warnings; cargo prints exit 1 because of pre-existing
+`natord`/lint warnings on stderr). New: `fold_tests::turkish_matching` extended (16 pairs
+`contains_folded` against `contains_ignore_case`, empty needle including an ASCII haystack,
+`fold_case_into` buffer reuse) and `fold_tests::each_new_filter_text_is_matched_as_itself`;
+`sf029f_view_tests` (Size order/names/`row_of_vi`, Year newest first with `Bilinmiyor` last,
+300 entries through all eight groupings, `sorts_off_thread` rules, stale-result guards).
+Review fix: `contains_ignore_case` returns true for an empty needle before the ASCII
+`windows` path (it panicked on `windows(0)`; pre-existing latent bug, the old filter never
+passed an empty text), covered by the new assertions.
+
+**Measurements (2026-12-17, Windows 11 build 26200, Ryzen 9 9900X3D 12C/24T, dev test profile:
+`rf-core` opt-level 2, `rf-app` opt-level 0, one run per size, synthetic in-memory `Entry`
+records 10 000 / 100 000 / 1 000 000, no files on disk; "before" = `git archive 9433e2c2`,
+"after" = `git archive 9433e2c2` plus the SF-029-F diff; full table and conditions in
+`BENCHMARKS.md`).** Grouping 1.5–10× faster: at 1 000 000 entries Day 8.77 → 3.21 s, Month
+7.08 → 3.13 s, Year 5.26 → 3.15 s, Modified 5.10 → 3.15 s, Created 1.64 → 0.65 s, Size
+2.05 → 0.20 s, Name 1.41 → 0.47 s, Type 1.68 → 1.01 s; at 100 000 Day 582 → 232 ms, Size
+105 → 14 ms, Name 100 → 34 ms; at 10 000 Day 33.4 → 15.0 ms, Size 9.5 → 1.6 ms. Un-grouped view
+(sort): Name 119 → 111 ms at 100 000 and 1774 → 1624 ms at 1 000 000, Size 270 → 237 ms,
+Modified 160 → 140 ms (2–9 %; 10 000 within noise). Filters: no measurable gain on this set
+("ş"/"rapor"/"çalış"/"IMG_00": 100 000 14.7–17.4 → 13.8–16.6 ms, 1 000 000 187–210 → 178–209 ms);
+plain-text queries already did one case-folded comparison per name, and the time is dominated by
+the base view from sorted indices. Peak working set 16.9 → 16.3 MB (10 000), 41.4 → 35.1 MB
+(100 000), 284.9 → 217.4 MB (1 000 000); CPU 2.89 → 1.48 s and 38.62 → 20.30 s. Fingerprints of
+`visible`, `row_of_vi` and rows (labels, counts, item indices) for 3 sorts, 8 groupings and 4
+filters matched before/after at all three sizes (45 of 45 lines). Background sort: a sort click
+on ≥ 20 000 entries clones the entries on the UI thread (5.6 ms at 100 000, 57.7 ms at 1 000 000
+in the dev profile) and builds the view on the background executor; GUI frame times in a live
+window were not measured.
+
+**Review.** One read-only independent review round (non-empty report; the reviewer had no shell, so its
+file/line findings were checked here against the code and HEAD `9433e2c2`, and the tests were
+run here). Findings and decisions: (1) "blocker: the test expects `Orta (≤ 128 MB)` while the
+code returns `Orta (< 128 MB)`" — not confirmed: both code and test say `Orta (< 128 MB)` and
+the test passes; the reviewer read a stale copy. (2) "major: `GroupBy::Name` lost locale
+collation" — not a regression: at HEAD `group_key` built the same uppercase initial (`i` → `İ`)
+and `view_from_sorted` ordered groups by the plain `(u32, String)` tuple; the fork has no
+`compare_strs`/collate here; the Name-group fingerprints match before/after. (3) "major:
+`Msg::View` is lost when `View` and `Done` arrive in separate channel batches" — pre-existing
+at HEAD (`apply`/`apply_soft` are unchanged by SF-029-F); the race only drops the listing
+thread's precomputed view and falls back to `rebuild_visible`, so the result stays correct;
+left unchanged here (would need a pending-view field cleared at listing start; recorded as a
+follow-up). (4) "`resort_for_sizes` still calls `rebuild_visible` directly" — pre-existing and
+also unchanged upstream; with Size sort and folder-size counting each size update re-sorts
+synchronously; left unchanged (not in the upstream patches; recorded as a follow-up). (5)
+"overlapping background sorts are not interrupted" — same as upstream: stale results are
+dropped by the guards, only extra CPU; not changed. (6) "`contains_ignore_case` panics on an
+empty ASCII needle (`windows(0)`)" — confirmed and fixed: early `return true` for an empty
+needle plus assertions; `contains_folded` already had the guard. (7) nits: `view_is_wanted(3,
+3, 8, 8)` checks entries equality with equal jobs (not trivial); the literal `20_000` in
+`apply` is pre-existing; tests for the `Msg::View`/`Done` split and for real background-task
+timing were not added (pre-existing streaming code not touched).
+
+**Release.** `cargo build --offline --locked --release -p rf-app --bin stingerfiles -j 2`
+(exit 0, only the pre-existing warnings; built once on the final code),
+`target\release\stingerfiles.exe` 59 814 400 bytes, SHA-256
+`0C05B91F660D15EB8E1C7CBEABBE7B62088CC01183B4CB0EEAB32999A4B23176`. Not installed; no push.
+
+**Not verified.** Release-profile timings; GUI frame times in a live window (only `compute_view`
+and the clone were timed, and the background-sort guards are covered by unit tests); pattern and
+`ext:` filter queries in the benchmark; Windows 10; ARM64; full regression (deferred to the end
+of SF-029); external unpackers (WinRAR, 7-Zip) on the new SF-029-E archives (AES ZIP, solid 7z,
+TAR.GZ, big ZIP) — to be checked at the acceptance of SF-029.
+
+**Next step.** Full regression at the end of SF-029 (including `rf-archive --test-threads=1`),
+WinRAR/7-Zip check of the SF-029-E archives, push. SF-029-G not started.

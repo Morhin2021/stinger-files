@@ -119,15 +119,108 @@ impl Filter {
         // emptied the list until Enter)
         // ("ext:pdf" words ask for the extension, the words beside them for the name: see `namefilter`)
         if !self.query.is_empty() {
-            let by_ext = crate::namefilter::has_ext_word(&self.query).then(|| crate::namefilter::parse(&self.query));
-            let text = by_ext.as_ref().map_or(self.query.as_str(), |f| f.name.as_str());
-            let found = |name: &str| text.is_empty() || if text.contains(['*', '?']) { matches_patterns(text, name) } else { contains_ignore_case(name, text) };
-            if by_ext.as_ref().is_some_and(|f| !f.ext_ok(&e.name)) || (!found(&e.name) && !e.label.as_deref().is_some_and(found)) {
+            let kept = with_query(&self.query, |q| {
+                let found = |name: &str| q.finds(name);
+                !(q.by_ext.as_ref().is_some_and(|f| !f.ext_ok(&e.name)) || (!found(&e.name) && !e.label.as_deref().is_some_and(found)))
+            });
+            if !kept {
                 return false;
             }
         }
         true
     }
+}
+
+/// A filter text taken apart once for all the names of a folder, not once per name.
+struct Query {
+    /// The text it was made for: a new text makes a new `Query`.
+    query: String,
+    by_ext: Option<crate::namefilter::NameFilter>,
+    /// Any of them finds a name; none finds every name.
+    conds: Vec<Cond>,
+}
+
+enum Cond {
+    /// `*` / `?` patterns, folded.
+    Patterns(Vec<String>),
+    /// Folded: see [`contains_folded`].
+    Text(String),
+}
+
+impl Query {
+    fn new(query: &str) -> Self {
+        let by_ext = crate::namefilter::has_ext_word(query).then(|| crate::namefilter::parse(query));
+        let text = by_ext.as_ref().map_or(query, |f| f.name.as_str());
+        // (the text stays one condition, as it always was: a `;` in a name is still found as it is)
+        let conds = if text.is_empty() {
+            Vec::new()
+        } else if text.contains(['*', '?']) {
+            vec![Cond::Patterns(text.split(';').map(|p| fold_case(p.trim())).filter(|p| !p.is_empty()).collect())]
+        } else {
+            vec![Cond::Text(fold_case(text))]
+        };
+        Query { query: query.to_string(), by_ext, conds }
+    }
+
+    fn finds(&self, name: &str) -> bool {
+        self.conds.is_empty()
+            || self.conds.iter().any(|c| match c {
+                Cond::Patterns(p) => matches_folded(p, name),
+                Cond::Text(t) => contains_folded(name, t),
+            })
+    }
+}
+
+/// Runs `f` with the [`Query`] of `query`, kept per thread until the text changes. Typing in the filter box of a big folder made a
+/// new query for every name before: now once per keystroke.
+fn with_query<R>(query: &str, f: impl FnOnce(&Query) -> R) -> R {
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<Query>> = const { std::cell::RefCell::new(None) };
+    }
+    LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        if last.as_ref().is_none_or(|q| q.query != query) {
+            *last = Some(Query::new(query));
+        }
+        f(last.as_ref().unwrap())
+    })
+}
+
+/// [`matches_patterns`] with the patterns folded beforehand.
+fn matches_folded(patterns: &[String], name: &str) -> bool {
+    if patterns.iter().any(|p| p == "*" || p == "*.*") {
+        return true;
+    }
+    if name.is_ascii() && patterns.iter().all(|p| p.is_ascii()) {
+        return patterns.iter().any(|p| glob_ascii(p.as_bytes(), name.as_bytes()));
+    }
+    let name: Vec<char> = fold_case(name).chars().collect();
+    patterns.iter().any(|p| glob(&p.chars().collect::<Vec<_>>(), &name))
+}
+
+/// [`glob`] on an ASCII name against a lowercase ASCII pattern, without case.
+fn glob_ascii(p: &[u8], s: &[u8]) -> bool {
+    let (mut pi, mut si, mut star, mut mark) = (0, 0, None, 0);
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == s[si].to_ascii_lowercase()) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = Some(pi);
+            mark = si;
+            pi += 1;
+        } else if let Some(st) = star {
+            pi = st + 1;
+            mark += 1;
+            si = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 /// Does `name` match one of the patterns of `spec` ("*.txt;*.md", "*.*", "rapor-??.pdf")?
@@ -163,6 +256,10 @@ fn glob(p: &[char], s: &[char]) -> bool {
 }
 
 pub fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    // (an empty needle finds everything; `windows(0)` below would panic on an ASCII haystack)
+    if needle.is_empty() {
+        return true;
+    }
     if needle.is_ascii() && haystack.is_ascii() {
         let n = needle.as_bytes();
         haystack.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
@@ -171,34 +268,66 @@ pub fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
     }
 }
 
+/// [`contains_ignore_case`] for a needle that is folded already (`fold_case`), which a filter does once for all the names of a
+/// folder. A name that is not plain ASCII is folded in a buffer kept per thread: typing in the filter box of a 100,000-file folder
+/// with a Turkish letter in the text or in the names no longer allocates two strings per name per keystroke.
+pub fn contains_folded(haystack: &str, folded_needle: &str) -> bool {
+    if folded_needle.is_empty() {
+        return true;
+    }
+    if folded_needle.is_ascii() && haystack.is_ascii() {
+        let n = folded_needle.as_bytes();
+        return haystack.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    thread_local! {
+        static NAME: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    }
+    NAME.with(|buf| {
+        let mut buf = buf.borrow_mut();
+        fold_case_into(haystack, &mut buf);
+        buf.contains(folded_needle)
+    })
+}
+
 /// Lenient case and normalization folding for matching typed text against names: compose NFD to
 /// NFC (macOS APFS/Finder hands out NFD for accented Latin and Arabic Hamza forms while keyboards
 /// send NFC), lowercase, drop the combining dot `"İ".to_lowercase()` produces (so "işlem" finds
 /// "İşlem"), strip Arabic Tashkeel/Tatweel (`\u{0640}`, `\u{064B}..=\u{065F}`, `\u{0670}`), map
 /// Alef Wasla (`ٱ`) to bare Alef (`ا`), and treat dotless `ı` as `i`.
 pub fn fold_case(s: &str) -> String {
+    let mut out = String::new();
+    fold_case_into(s, &mut out);
+    out
+}
+
+/// [`fold_case`] into `out` (its old text goes), for a caller that folds many names with one buffer.
+pub fn fold_case_into(s: &str, out: &mut String) {
     use unicode_normalization::{IsNormalized, UnicodeNormalization as _, is_nfc_quick};
+    out.clear();
     // (plain ASCII, and a name already composed, which nearly every name made on Windows is, skip the composing: this runs for
     // every name a filter or a pattern looks at)
     if s.is_ascii() {
-        return s.to_ascii_lowercase();
+        out.push_str(s);
+        out.make_ascii_lowercase();
+        return;
     }
     let composed: std::borrow::Cow<str> = if is_nfc_quick(s.chars()) == IsNormalized::Yes { s.into() } else { s.nfc().collect::<String>().into() };
-    composed
-        .chars()
-        .flat_map(char::to_lowercase)
-        .filter(|&c| {
-            c != '\u{307}'
-                && c != '\u{0640}'
-                && !('\u{064B}'..='\u{065F}').contains(&c)
-                && c != '\u{0670}'
-        })
-        .map(|c| match c {
-            'ı' => 'i',
-            '\u{0671}' => 'ا',
-            _ => c,
-        })
-        .collect()
+    out.extend(
+        composed
+            .chars()
+            .flat_map(char::to_lowercase)
+            .filter(|&c| {
+                c != '\u{307}'
+                    && c != '\u{0640}'
+                    && !('\u{064B}'..='\u{065F}').contains(&c)
+                    && c != '\u{0670}'
+            })
+            .map(|c| match c {
+                'ı' => 'i',
+                '\u{0671}' => 'ا',
+                _ => c,
+            }),
+    );
 }
 
 #[cfg(test)]
@@ -212,6 +341,40 @@ mod fold_tests {
         assert!(contains_ignore_case("IMG_001.jpg", "ımg"));
         assert!(contains_ignore_case("Şeker.txt", "şek"));
         assert!(!contains_ignore_case("Şeker.txt", "sek"));
+        // the folded needle finds what contains_ignore_case finds, for every mix of ASCII and other letters
+        for (h, n) in [
+            ("İşlem raporu.txt", "işlem"), ("ılık.txt", "ilik"), ("IMG_001.jpg", "ımg"), ("Şeker.txt", "şek"), ("Şeker.txt", "sek"),
+            ("cafe\u{0301}.pdf", "café"), ("مُشْرُوعـنا.docx", "مشروعنا"), ("Report.PDF", "port"), ("Report.PDF", "PORT"), ("Çalışma", "A"),
+            ("ılık", "I"), ("abc", "\u{307}"), ("abc", "x"), ("", "a"), ("Rapor Şubat.PDF", "ş"), ("Rapor Şubat.PDF", "S"),
+        ] {
+            assert_eq!(contains_folded(h, &fold_case(n)), contains_ignore_case(h, n), "{h:?} / {n:?}");
+        }
+        assert!(contains_folded("abc", ""), "an empty needle finds everything");
+        assert!(contains_ignore_case("abc", ""), "an empty needle finds everything, ASCII haystack too");
+        assert!(contains_ignore_case("", ""));
+        let mut buf = String::from("old");
+        fold_case_into("ÇALIŞ", &mut buf);
+        assert_eq!(buf, fold_case("ÇALIŞ"));
+    }
+
+    #[test]
+    fn each_new_filter_text_is_matched_as_itself() {
+        let file = |n: &str| Entry::new(n, EntryKind::File, 0, 0, 0, 0);
+        // a session types many expressions: every key of one makes a new one (and the per-thread query must follow it)
+        for i in 0..100 {
+            let f = Filter { query: format!("*.pdf{i}"), ..Default::default() };
+            assert!(f.accepts(&file(&format!("rapor.pdf{i}"))) && !f.accepts(&file(&format!("rapor.pdf{}", i + 1))), "{i}");
+        }
+        let names = ["Rapor-12.PDF", "notes.md", "işlem.txt", "a;b.txt"];
+        let kept = |q: &str| names.iter().map(|n| Filter { query: q.into(), ..Default::default() }.accepts(&file(n))).collect::<Vec<_>>();
+        assert_eq!(kept("*.pdf"), [true, false, false, false]);
+        assert_eq!(kept("r?por*"), [true, false, false, false]);
+        assert_eq!(kept("İŞ*.TXT"), [false, false, true, false]);
+        assert_eq!(kept("*.md;*.txt"), [false, true, true, true]);
+        assert_eq!(kept("a;b"), [false, false, false, true]);
+        assert_eq!(kept("*.pdf"), [true, false, false, false]);
+        assert_eq!(kept("ext:txt"), [false, false, true, true]);
+        assert_eq!(kept("*"), [true, true, true, true]);
     }
 
     #[test]

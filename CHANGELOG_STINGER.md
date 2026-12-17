@@ -436,3 +436,16 @@ on top.
   1e1a1f22). Check-password opens an archive once too; the parallel Deflate output can differ by
   a few bytes between runs (valid alternative encodings; the unpacked content and CRC are the
   same).
+
+- SF-029-F (local): big folders sort in the background. A sort click on a folder of 20 000
+  entries or more (un-grouped, without tag/path rank sorts) clones the entries and builds the
+  new order off the UI thread; the old order stays until the result is ready, and a result
+  that arrives after another view (navigation, filter, grouping, watcher patch, size re-sort,
+  property/tag sort, collapse) is dropped (upstream 94234419). Grouping by date, size, type or
+  name now computes "today/this week/last month", calendar parts and headers once per list and
+  lays groups out with a stable counting sort instead of sorting all entries again (upstream
+  39a086d2); at 1 000 000 synthetic entries Day 8.8 s → 3.2 s, Size 2.05 s → 0.20 s, Name
+  1.41 s → 0.47 s. The filter parses its query once per list and reuses a folded-name buffer
+  (upstream 7b7650bc, 8f5723e4); no measurable gain on the plain-text benchmark, covered by
+  tests. Order, groups, counts and selection matched before/after by fingerprint at 10 000 /
+  100 000 / 1 000 000; `contains_ignore_case` no longer panics on an empty ASCII needle.

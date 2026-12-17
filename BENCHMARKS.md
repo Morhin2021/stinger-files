@@ -1331,3 +1331,69 @@ Not measured: Windows 10, ARM64, other filesystems, a solid 7z with members abov
 direct path), encrypted split archives (`write_zip_encrypted_split` stays sequential), `ParDeflate`
 at 32 threads, external unpackers (WinRAR/7-Zip) on the parallel streams, full regression (deferred
 to the end of SF-029).
+
+## SF-029-F — query cache, date/size grouping, big folders sort off the thread (2026-12-17)
+
+Conditions: Windows 11 build 26200, Ryzen 9 9900X3D (12 cores / 24 threads), 173.8 GB free, one
+process at a time, the user's running instance (PID 18860) untouched. Synthetic in-memory `Entry`
+records only (no files on disk): temporary ignored tests `sf029f_bench_{10k,100k,1m}` appended to
+`crates/rf-app/src/folder_view.rs` for the measurement and removed before the commit (the module
+stays outside the repository in `%TEMP%\opencode\SF029F\bench_module.rs`). "Before" = the same
+module appended to `git archive 9433e2c2` (SF-029-E) extracted to `%TEMP%\opencode\SF029F\before-tree`;
+"after" = `git archive 9433e2c2` plus the SF-029-F diff in `%TEMP%\opencode\SF029F\after-tree`.
+Both built as the dev test profile (`rf-core` opt-level 2, `rf-app` opt-level 0) with the shared
+`CARGO_TARGET_DIR`; one run per size and side, peak working set polled every 50 ms. Names: every
+fifth `Rapor Şubat {i}.PDF`, `IMG_{i:06}.JPG`, `notes-{…}-{i}.txt`, `Çalışma_{i}.docx`,
+`Photo {i}.png`; every 400th a folder; sizes `(i × 2654435761) % 5 000 000`; modified times over
+five years and created times over 900 000 s ending 2027-01-15T08:00:00Z; no labels. Each sort case
+is a full `compute_view`; the grouped and filter cases call `view_from_sorted` on the already
+sorted Name order (so their times do not include the Name sort).
+
+| Case (ms, one run per size) | 10 000 | 100 000 | 1 000 000 |
+|---|---|---|---|
+| Sort Name (un-grouped view) | 7.6 → 8.0 | 119.3 → 111.4 | 1774.3 → 1623.6 |
+| Sort Size | 0.8 → 0.7 | 11.8 → 12.8 | 270.2 → 237.1 |
+| Sort Modified | 0.9 → 0.7 | 8.0 → 8.6 | 159.5 → 140.3 |
+| Clone of entries (what a sort click pays on the UI thread) | 0.7 → 0.5 | 5.8 → 5.6 | 62.9 → 57.7 |
+| Group Modified | 27.9 → 12.0 | 445.8 → 238.1 | 5097.3 → 3148.9 |
+| Group Created | 10.8 → 5.0 | 119.2 → 49.6 | 1637.3 → 650.1 |
+| Group Day | 33.4 → 15.0 | 582.0 → 232.3 | 8765.1 → 3205.9 |
+| Group Month | 35.1 → 11.8 | 535.1 → 230.2 | 7076.5 → 3129.8 |
+| Group Year | 23.5 → 12.1 | 447.8 → 232.8 | 5259.2 → 3146.6 |
+| Group Type | 9.9 → 7.5 | 116.9 → 76.8 | 1682.1 → 1014.4 |
+| Group Size | 9.5 → 1.6 | 104.6 → 14.0 | 2046.1 → 203.6 |
+| Group Name | 8.0 → 4.4 | 99.9 → 34.3 | 1414.5 → 472.8 |
+| Filter "ş" (kept 4 000 / 40 000 / 400 000) | 1.4 → 1.4 | 17.4 → 16.6 | 210.3 → 208.9 |
+| Filter "rapor" (2 000 / 20 000 / 200 000) | 1.3 → 1.8 | 15.0 → 15.1 | 190.7 → 178.2 |
+| Filter "çalış" (2 000 / 20 000 / 200 000) | 1.3 → 1.3 | 16.6 → 15.0 | 209.5 → 197.8 |
+| Filter "IMG_00" (2 000 / 2 000 / 2 000) | 1.3 → 1.7 | 14.7 → 13.8 | 187.0 → 202.2 |
+| Peak working set (MB) | 16.9 → 16.3 | 41.4 → 35.1 | 284.9 → 217.4 |
+| CPU (user + system, process) | 0.22–0.25 → 0.09–0.16 s | 2.89 → 1.48 s | 38.62 → 20.30 s |
+
+A first pass of the same harness had a bug in the filter loop (it passed the unfiltered `Filter`
+to `view_from_sorted`, so every filter kept all entries); the numbers above are from the corrected
+harness (the filter lines keep 4 000 / 40 000 / 400 000 etc. as listed), rerun on both trees.
+
+Content checks: each run printed 15 fingerprints (`FP …`: a `DefaultHasher` hash of `visible`,
+`row_of_vi` and the rows — header labels and counts and item indices — for the three sorts, eight
+groupings and four filters). `Compare-Object` between before and after: MATCH at all three sizes
+(45 of 45 lines). Grouping was 1.5–10× faster: the date groups (Modified/Created/Day/Month/Year)
+and Size gained most (per-entry date work and a second stable sort of all entries were removed);
+at 1 000 000 entries every date grouping is now ~3.1–3.2 s (before 5.1–8.8 s), Size 0.20 s
+(before 2.05 s), Name 0.47 s (before 1.41 s), Type 1.01 s (before 1.68 s). The un-grouped view
+(sort) is 2–9 % faster at 100 000 / 1 000 000 and within noise at 10 000. The filters show no
+measurable gain on this set: plain-text queries already did one case-folded comparison per name
+before, and the time is dominated by the base view from sorted indices (~15 ms at 100 000); the
+query cache and the ASCII glob path are covered by unit tests, and pattern or `ext:` queries were
+not timed here.
+
+Background sort: the benchmark times `compute_view` (what the background task runs) and the
+clone, not GUI frame times. With `SORT_OFF_THREAD_FROM = 20 000`, a sort click on a bigger folder
+clones the entries on the UI thread (5.6 ms at 100 000, 57.7 ms at 1 000 000 in this dev
+profile) and builds the view on the background executor; a stale result is dropped by the
+`view_job` / `entries_gen` and `view_fits_current` guards (unit tests), and a cached sorted order
+still rebuilds synchronously. The GUI itself was not instrumented in a running window.
+
+Not measured: Release profile timings, GUI frame times in a live window, pattern/`ext:` filter
+queries, Windows 10, ARM64, full regression (deferred to the end of SF-029), external unpackers
+(WinRAR/7-Zip) on the SF-029-E archives (deferred to the acceptance of SF-029).
