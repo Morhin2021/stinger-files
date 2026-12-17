@@ -142,7 +142,11 @@ impl Drop for DirectManipulationHandler {
         unsafe {
             self.viewport.Stop().log_err();
             self.viewport.Abandon().log_err();
-            self.manager.Deactivate(self.window).log_err();
+            // The window is usually gone by now (its state goes once the task that destroyed it ends), and Deactivate on a dead
+            // handle only logs "Invalid window handle", one line per closed window (upstream ccd515f, rustyfiles issue 2336).
+            if IsWindow(Some(self.window)).as_bool() {
+                self.manager.Deactivate(self.window).log_err();
+            }
         }
     }
 }

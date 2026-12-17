@@ -527,7 +527,7 @@ impl WindowsPlatform {
                             &all_windows,
                             &text_system,
                         ) {
-                            panic!("Device lost: {err}");
+                            panic!("Device lost: {err:#}");
                         }
                     }
                     // Hybrid renderer: a pre-warmed device of the other backend is ready.

@@ -2151,3 +2151,55 @@ TAR.GZ, big ZIP) — to be checked at the acceptance of SF-029.
 
 **Next step.** Full regression at the end of SF-029 (including `rf-archive --test-threads=1`),
 WinRAR/7-Zip check of the SF-029-E archives, push. SF-029-G not started.
+
+## SF-029-G — upstream gpui-pre-windows fixes selected by hand: dead window handle, task callbacks, 16384 px surface limit, hit test during a task, GPU preference (local)
+
+Upstream gpui-pre-windows commits after the vendor base `3386e2b5` (upstream main `6b024903`), mapped from upstream rustyfiles `Cargo.toml` bumps `2bb411e2`, `3abb14f7`, `96e5bb92`, `98b88934`, `57cc3dba`, `b448646d` (base v1.1.3, HEAD `3c287f1c` = SF-029-F before this change). The vendor crate is not bumped wholesale: the hybrid renderer (SF-007), the one-pass CF_HDROP reader, Mica Alt / Acrylic popups, KEEP_ACTIVE_LOOK, demand-driven frames, placing and MinSize stay as they are. No new dependency, no `Cargo.lock` change, no `cargo fmt`, no workflows. `e377495` (autohint, DirectWrite additions, new dependencies skrifa/zeno) is not transferred.
+
+**Cause.** Upstream fixed a group of Windows platform defects between the vendor base and `6b024903`; a wholesale crate bump would overwrite the fork's vendor changes, so the applicable fixes are applied by hand.
+
+**Fix.**
+- `vendor/gpui-pre-windows/src/direct_manipulation.rs` (`ccd515f`): `Drop` calls `Deactivate` only if `IsWindow` — a closed window's handle is already dead, so every closed window logged "Invalid window handle" (rustyfiles issue 2336).
+- `vendor/gpui-pre-windows/src/directx_devices.rs` (`0bb926b`, `6b02490`): a missing DXGI debug interface (Windows' Graphics Tools not installed) is checked with `is_ok()` and logged at info, not as an error; `user_gpu_preference()` reads `HKCU\Software\Microsoft\DirectX\UserGpuPreferences` for the program path, `gpu_preference_of()` parses `GpuPreference=N;`, `adapters_in_order()` keeps DXGI order when the user chose a GPU and otherwise moves the adapter driving the primary monitor first; `get_hardware_adapter` iterates that order; new unit test `gpu_preference_tests::the_preference_is_read_from_windows_value`.
+- `vendor/gpui-pre-windows/src/events.rs` (`0bb926b`, `0ee82fd`, `ab57f3e`): the moved and resize callbacks are skipped while `reentry::in_task()` (the task-end replay delivers them via `note_bounds`/`handle_replay_bounds`); a hit test during a task answers from `WindowsWindowState::last_control_area` (the last answer outside a task) instead of borrowing the app; the device-lost panic prints the whole anyhow chain (`{err:#}`).
+- `vendor/gpui-pre-windows/src/window.rs` (`ab57f3e`): `last_control_area: Cell<Option<WindowControlArea>>` field and `Cell::new(None)` init; the SF-007 CF_HDROP edits are untouched.
+- `vendor/gpui-pre-windows/src/directx_renderer.rs` (`0ee82fd`): `resize` clamps width and height to `MAX_SIDE = 16384` (Direct3D 11's surface side limit; rustyfiles issue 2394).
+- `vendor/gpui-pre-windows/src/platform.rs` (`0ee82fd`): the device-lost panic prints `{err:#}`.
+- `vendor/gpui-pre-windows/Cargo.toml` (`6b02490`): `"Win32_System_Registry"` added to the windows crate features (the only manifest change; `Cargo.toml.orig` is the reference copy, not used by cargo, and was not edited).
+- `vendor/gpui-pre-windows/FORK.md`: section listing the carried upstream commits.
+
+**Not transferred.** `e377495` (autohint + DirectWrite additions; adds skrifa/zeno dependencies — AGENTS.md: no new dependency without asking; also not needed for the listed stability fixes). `2db16da` (right-button drag hint) was already in the vendor base.
+
+**Tests.** `cargo test -p gpui-pre-windows --lib --offline --locked`: 38 passed, 1 failed —
+`keyboard::tests::test_keyboard_mapper` panics at `keyboard.rs:344` (`ctrl+;` maps to `$` on this
+machine's keyboard layout); reproduced identically on clean HEAD with the vendor edits stashed,
+and `keyboard.rs` is unchanged from upstream base `3386e2b5`, so pre-existing and not touched.
+New `directx_devices::gpu_preference_tests::the_preference_is_read_from_windows_value` passed
+(run alone: 1 passed, 38 filtered out). `cargo check -p gpui-pre-windows --offline --locked`
+exit 0 (only pre-existing `natord` and `windows-registry` warnings). `cargo check -p rf-app --lib
+--offline --locked` exit 0 (22 pre-existing warnings). `Cargo.lock` unchanged (`git diff --
+Cargo.lock` empty).
+
+**Review.** One read-only independent review round (non-empty report; the reviewer had no shell, so it read
+the files and compared them with the upstream commits via GitHub; the diff hunks were re-checked
+here against the upstream clone). No blocker or should-fix findings. Verified: every hunk
+matches upstream `ccd515f`, `0bb926b`, `0ee82fd`, `ab57f3e`, `6b02490`; `e377495` is not
+included; no new dependencies; the hit-test logic keeps base behaviour outside a task; the
+`MAX_SIDE` clamp is used for `ResizeBuffers`, `recreate_resources` and the stored size; the
+`reentry` replay delivers the skipped callbacks; the SF-007 CF_HDROP edits are untouched;
+`Win32_System_Registry` and the windows 0.62 signatures are right. Nits/info (all upstream parity
+or pre-existing, left unchanged): `\\?\` prefix and 256-u16 registry buffer edge cases,
+case-sensitive / first-match `GpuPreference=` parsing, HWND reuse race in `Drop`, a stale
+hit-test answer during a task, `Cargo.toml.orig` not updated (not used by cargo), missing unit
+tests for `adapters_in_order` / the registry read / the clamp / the hit-test fallback,
+pre-existing `note_bounds` on a minimized window. The reviewer's remark that
+`CUSTOMIZATIONS.md` still said "SF-029-G not started" was the pre-edit state; this section is the
+update.
+
+**Release.** `cargo build --offline --locked --release -p rf-app --bin stingerfiles -j 2` (exit 0,
+only the pre-existing warnings; built once on the final code), `target\release\stingerfiles.exe`
+59 800 576 bytes, SHA-256 `3AA4E88C3A46C5E10D992BD9079BE983D57D28E7C2DC008B521F0E9CCB4213D5`. Not installed; no push.
+
+**Not verified.** Live GUI behaviour of the fixes: no window was driven with the new build (the user's running instance was not touched); `Deactivate` on a closed window, a hit test during a long task, a window stretched past 16384 px, a device-lost error message, the GPU preference / primary-monitor adapter choice on a hybrid laptop or multi-monitor setup, DPI changes and popup-menu closing were not exercised in a live window; no test for `adapters_in_order` or the registry read itself (only the `GpuPreference=` parser); Windows 10; ARM64; full regression (deferred to the end of SF-029); external unpackers (WinRAR, 7-Zip) on the SF-029-E archives.
+
+**Next step.** Full regression at the end of SF-029 (including `rf-archive --test-threads=1`), WinRAR/7-Zip check of the SF-029-E archives, push.

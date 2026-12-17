@@ -647,8 +647,13 @@ impl DirectXRenderer {
     }
 
     pub(crate) fn resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
-        let width = new_size.width.0.max(1) as u32;
-        let height = new_size.height.0.max(1) as u32;
+        // Direct3D 11 makes no surface longer than 16384 px on a side: a window stretched past that
+        // (two tall monitors, a window dragged larger) failed ResizeBuffers, and the rebuild with
+        // the same size failed again and ended the app (upstream 0ee82fd, rustyfiles #2394). Past
+        // the limit the surface stays at the limit and the rest of the window is not drawn.
+        const MAX_SIDE: i32 = 16384;
+        let width = new_size.width.0.clamp(1, MAX_SIDE) as u32;
+        let height = new_size.height.0.clamp(1, MAX_SIDE) as u32;
         if self.width == width && self.height == height {
             return Ok(());
         }

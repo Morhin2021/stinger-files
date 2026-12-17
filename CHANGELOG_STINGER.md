@@ -449,3 +449,16 @@ on top.
   (upstream 7b7650bc, 8f5723e4); no measurable gain on the plain-text benchmark, covered by
   tests. Order, groups, counts and selection matched before/after by fingerprint at 10 000 /
   100 000 / 1 000 000; `contains_ignore_case` no longer panics on an empty ASCII needle.
+
+- SF-029-G (local): selected upstream gpui-pre-windows fixes brought in by hand (the crate is
+  not bumped, so the fork's hybrid renderer, one-pass CF_HDROP reader, Mica Alt and
+  demand-driven frames stay): `Deactivate` in `DirectManipulationHandler::drop` only while the
+  window still exists (no "Invalid window handle" per closed window, upstream ccd515f); a
+  missing DXGI debug interface is logged at info, not as an error, and moved/resize callbacks
+  are skipped while a task holds the app (the task-end replay delivers them; upstream 0bb926b);
+  a hit test during a task answers from the last control area instead of borrowing the app
+  (upstream ab57f3e); the swap-chain surface is clamped to 16384 px a side (upstream 0ee82fd,
+  #2394) and the device-lost panic prints the error chain; the adapter driving the primary
+  monitor goes first unless the program has a GPU preference in Windows' graphics settings
+  (upstream 6b02490, `Win32_System_Registry` feature). Upstream e377495 (autohint, new
+  skrifa/zeno dependencies) is not included.

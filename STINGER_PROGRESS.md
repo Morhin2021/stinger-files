@@ -2205,3 +2205,96 @@ TAR.GZ, большой ZIP) — проверить при приёмке SF-029.
 
 **Следующий шаг.** Полная регрессия в конце SF-029 (включая `rf-archive --test-threads=1`),
 проверка архивов SF-029-E в WinRAR/7-Zip, push. SF-029-G не начат.
+
+## SF-029-G — выборочный перенос исправлений upstream gpui-pre-windows: мёртвый HWND, колбэки во время задачи, предел поверхности 16384 px, hit-test в задаче, выбор GPU (2026-12-17)
+
+**Цель.** Перенести в `vendor/gpui-pre-windows` только применимые исправления upstream, которые
+upstream rustyfiles подтянул обновлениями `Cargo.toml` (`2bb411e2` → gpui `0ee82fd`, `3abb14f7`
+→ `0bb926b`, `96e5bb92` → `ab57f3e`, `98b88934` → `ccd515f`, `57cc3dba` → `6b02490`, `b448646d`
+→ `e377495`; база вендора `3386e2b5`, upstream main `6b024903`), не обновляя GPUI целиком;
+сохранить гибридный рендерер SF-007, однопроходное чтение CF_HDROP, Mica Alt и дизайн Stinger;
+проверить «window not found», невалидный HWND, закрытие всплывающих меню, DPI, несколько
+мониторов, стабильность отрисовки; без новых зависимостей и изменений `Cargo.lock`; целевые
+тесты, независимое ревью, документация, локальный коммит; без установки и push; полная приёмка
+SF-029 — отдельно.
+
+**Что сделано.**
+- `vendor/gpui-pre-windows/src/direct_manipulation.rs` (`ccd515f`): `Drop` вызывает
+  `Deactivate` только при `IsWindow` — у закрытого окна хэндл уже мёртв, и каждое закрытое окно
+  писало в лог «Invalid window handle» (rustyfiles issue 2336).
+- `vendor/gpui-pre-windows/src/directx_devices.rs` (`0bb926b`, `6b02490`): отсутствие
+  отладочного интерфейса DXGI (не установлены «Графические средства» Windows) проверяется
+  через `is_ok()` и пишется в лог как info, а не ошибка; `user_gpu_preference()` читает
+  `HKCU\Software\Microsoft\DirectX\UserGpuPreferences` для пути программы,
+  `gpu_preference_of()` разбирает `GpuPreference=N;`, `adapters_in_order()` при выбранном
+  пользователем GPU сохраняет порядок DXGI, иначе поднимает первым адаптер, к которому
+  подключён основной монитор; `get_hardware_adapter` перебирает этот порядок; новый юнит-тест
+  `gpu_preference_tests::the_preference_is_read_from_windows_value`.
+- `vendor/gpui-pre-windows/src/events.rs` (`0bb926b`, `0ee82fd`, `ab57f3e`): колбэки moved и
+  resize пропускаются, пока `reentry::in_task()` (отложенная доставка в конце задачи через
+  `note_bounds`/`handle_replay_bounds`); hit-test во время задачи отвечает по
+  `WindowsWindowState::last_control_area` (последний ответ вне задачи) вместо заимствования
+  приложения; паника при потере устройства печатает всю цепочку anyhow (`{err:#}`).
+- `vendor/gpui-pre-windows/src/window.rs` (`ab57f3e`): поле
+  `last_control_area: Cell<Option<WindowControlArea>>` и инициализация `Cell::new(None)`;
+  правки SF-007 по CF_HDROP не тронуты.
+- `vendor/gpui-pre-windows/src/directx_renderer.rs` (`0ee82fd`): `resize` ограничивает ширину и
+  высоту значением `MAX_SIDE = 16384` (предел стороны поверхности Direct3D 11; rustyfiles
+  issue 2394).
+- `vendor/gpui-pre-windows/src/platform.rs` (`0ee82fd`): паника при потере устройства печатает
+  `{err:#}`.
+- `vendor/gpui-pre-windows/Cargo.toml` (`6b02490`): в features крейта windows добавлен
+  `"Win32_System_Registry"` (единственная правка манифеста; `Cargo.toml.orig` — справочная
+  копия, cargo её не использует, не менялась).
+- `vendor/gpui-pre-windows/FORK.md`: раздел со списком перенесённых upstream-коммитов.
+
+**Что не перенесено.** `e377495` (autohint + дополнения DirectWrite; добавляет зависимости
+skrifa/zeno — AGENTS.md запрещает новые зависимости без согласования; для перечисленных
+исправлений стабильности не требуется). `2db16da` (подсказка правой кнопки при перетаскивании)
+уже была в базе вендора. Закрытие всплывающих меню в форке идёт через `remove_window`/`drop` и
+не менялось; строка «window not found» в вендоре и крейтах не найдена; обработчик DPI меняет
+только `SetWindowPos`, и отложенный `WM_SIZE` в конце задачи подхватывает новые размеры.
+
+**Тесты.** `cargo test -p gpui-pre-windows --lib --offline --locked`: 38 прошло, 1 упало —
+`keyboard::tests::test_keyboard_mapper` падает на `keyboard.rs:344` (`ctrl+;` даёт `$` на
+раскладке этой машины); воспроизведено так же на чистом HEAD с отложенными правками вендора, а
+`keyboard.rs` не менялся относительно базы upstream `3386e2b5` — прежняя ошибка, не трогалась.
+Новый `directx_devices::gpu_preference_tests::the_preference_is_read_from_windows_value` прошёл
+(отдельным запуском: 1 прошёл, 38 отфильтровано). `cargo check -p gpui-pre-windows --offline
+--locked` exit 0 (только прежние предупреждения `natord` и `windows-registry`). `cargo check -p
+rf-app --lib --offline --locked` exit 0 (22 прежних предупреждения). `Cargo.lock` не изменён
+(`git diff -- Cargo.lock` пуст).
+
+**Ревью.** Один раунд независимого ревью только на чтение (отчёт непустой; у ревьюера не было shell,
+поэтому он читал файлы и сверял с upstream-коммитами через GitHub; хунки диффа перепроверены
+здесь по клону upstream). Блокирующих находок и находок «надо исправить» нет. Проверено: все
+хунки совпадают с upstream `ccd515f`, `0bb926b`, `0ee82fd`, `ab57f3e`, `6b02490`; `e377495` не
+включён; новых зависимостей нет; логика hit-test вне задачи сохраняет базовое поведение;
+ограничение `MAX_SIDE` используется для `ResizeBuffers`, `recreate_resources` и хранимого
+размера; отложенная доставка `reentry` доводит пропущенные колбэки; правки SF-007 по CF_HDROP
+не тронуты; `Win32_System_Registry` и сигнатуры windows 0.62 верны. Мелочи/info (всё как в
+upstream или было раньше, не менялось): краевые случаи с префиксом `\\?\` и буфером реестра
+в 256 `u16`, регистрозависимый разбор `GpuPreference=` с первым совпадением, гонка
+переиспользования HWND в `Drop`, устаревший ответ hit-test во время задачи, `Cargo.toml.orig`
+не обновлён (cargo его не использует), нет юнит-тестов на `adapters_in_order`, чтение реестра,
+ограничение размера и fallback hit-test, прежний `note_bounds` для свёрнутого окна. Замечание
+ревьюера, что в `CUSTOMIZATIONS.md` всё ещё написано «SF-029-G not started», — состояние до
+правки; этот раздел и есть обновление.
+
+**Release.** `cargo build --offline --locked --release -p rf-app --bin stingerfiles -j 2` (exit 0,
+только прежние предупреждения; собрано один раз на финальном коде),
+`target\release\stingerfiles.exe` 59 800 576 байт, SHA-256
+`3AA4E88C3A46C5E10D992BD9079BE983D57D28E7C2DC008B521F0E9CCB4213D5`. Не установлен; push не
+делался.
+
+**Не проверено.** Поведение исправлений в живом окне: новая сборка не запускалась в окне
+(запущенный экземпляр пользователя не трогался); `Deactivate` на закрытом окне, hit-test во
+время долгой задачи, окно больше 16384 px, сообщение паники при потере устройства, выбор GPU
+по предпочтению / адаптеру основного монитора на гибридном ноутбуке и в мультимониторной
+конфигурации, смена DPI и закрытие всплывающих меню в живом окне не проверялись; нет теста на
+`adapters_in_order` и само чтение реестра (только парсер `GpuPreference=`); Windows 10; ARM64;
+полная регрессия (отложена до конца SF-029); внешние распаковщики (WinRAR, 7-Zip) на архивах
+SF-029-E.
+
+**Следующий шаг.** Полная регрессия в конце SF-029 (включая `rf-archive --test-threads=1`),
+проверка архивов SF-029-E в WinRAR/7-Zip, push.

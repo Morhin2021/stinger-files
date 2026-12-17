@@ -73,6 +73,9 @@ pub struct WindowsWindowState {
     /// and when a forced render was requested while another draw was in
     /// progress and had to be deferred.
     pub force_render_pending: Cell<bool>,
+    /// The window control area the last hit test outside a task found: a hit test asked while a task holds the app is answered
+    /// from it (upstream ab57f3e; two "RefCell already borrowed" errors a second in the log).
+    pub last_control_area: Cell<Option<WindowControlArea>>,
 
     pub click_state: ClickState,
     pub current_cursor: Cell<Option<HCURSOR>>,
@@ -207,6 +210,7 @@ impl WindowsWindowState {
             last_visibility: Cell::new(None),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
+            last_control_area: Cell::new(None),
             click_state,
             current_cursor: Cell::new(current_cursor),
             cursor_visible,

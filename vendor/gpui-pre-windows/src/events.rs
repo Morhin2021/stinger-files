@@ -322,7 +322,11 @@ impl WindowsWindowInner {
                 )?);
             }
         }
-        if let Some(mut callback) = self.state.callbacks.moved.take() {
+        // (in a task the app is held: the move is told when the task ends, see `reentry`, and calling now only logged "RefCell
+        // already borrowed")
+        if !crate::reentry::in_task()
+            && let Some(mut callback) = self.state.callbacks.moved.take()
+        {
             callback();
             self.state.callbacks.moved.set(Some(callback));
         }
@@ -403,7 +407,10 @@ impl WindowsWindowInner {
                 .invalidate_devices
                 .store(true, std::sync::atomic::Ordering::Release);
         }
-        if let Some(mut callback) = self.state.callbacks.resize.take() {
+        // (in a task the app is held: the size is told when the task ends, see `reentry`)
+        if !crate::reentry::in_task()
+            && let Some(mut callback) = self.state.callbacks.resize.take()
+        {
             callback(new_logical_size, scale_factor);
             self.state.callbacks.resize.set(Some(callback));
         }
@@ -1292,27 +1299,32 @@ impl WindowsWindowInner {
             return None;
         }
 
-        let callback = self.state.callbacks.hit_test_window_control.take();
-        let drag_area = if let Some(mut callback) = callback {
+        // (in a task the app is held and the callback cannot borrow it: the last answer stands in, see `reentry`)
+        let callback = if crate::reentry::in_task() { None } else { self.state.callbacks.hit_test_window_control.take() };
+        let area = if let Some(mut callback) = callback {
             let area = callback();
             self.state
                 .callbacks
                 .hit_test_window_control
                 .set(Some(callback));
-            area.and_then(|area| match area {
-                WindowControlArea::Drag if self.is_movable => Some(HTCAPTION as _),
-                WindowControlArea::Drag => None,
-                WindowControlArea::Close => Some(HTCLOSE as _),
-                WindowControlArea::Max if self.is_resizable => Some(HTMAXBUTTON as _),
-                WindowControlArea::Max if self.is_movable => Some(HTCAPTION as _),
-                WindowControlArea::Max => Some(HTNOWHERE as _),
-                WindowControlArea::Min if self.is_minimizable => Some(HTMINBUTTON as _),
-                WindowControlArea::Min if self.is_movable => Some(HTCAPTION as _),
-                WindowControlArea::Min => Some(HTNOWHERE as _),
-            })
+            self.state.last_control_area.set(area);
+            area
+        } else if crate::reentry::in_task() {
+            self.state.last_control_area.get()
         } else {
             None
         };
+        let drag_area = area.and_then(|area| match area {
+            WindowControlArea::Drag if self.is_movable => Some(HTCAPTION as _),
+            WindowControlArea::Drag => None,
+            WindowControlArea::Close => Some(HTCLOSE as _),
+            WindowControlArea::Max if self.is_resizable => Some(HTMAXBUTTON as _),
+            WindowControlArea::Max if self.is_movable => Some(HTCAPTION as _),
+            WindowControlArea::Max => Some(HTNOWHERE as _),
+            WindowControlArea::Min if self.is_minimizable => Some(HTMINBUTTON as _),
+            WindowControlArea::Min if self.is_movable => Some(HTCAPTION as _),
+            WindowControlArea::Min => Some(HTNOWHERE as _),
+        });
 
         if !self.hide_title_bar {
             // If the OS draws the title bar, we don't need to handle hit test messages.
@@ -1714,7 +1726,7 @@ impl WindowsWindowInner {
             .borrow_mut()
             .handle_device_lost(&devices)
         {
-            panic!("Device lost: {err}");
+            panic!("Device lost: {err:#}");
         }
         // Make sure the first `draw_window` after recovery (whether it comes
         // from the forced WM_GPUI_FORCE_UPDATE_WINDOW or a stray WM_PAINT in
