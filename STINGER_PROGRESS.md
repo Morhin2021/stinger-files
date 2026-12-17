@@ -2298,3 +2298,185 @@ SF-029-E.
 
 **Следующий шаг.** Полная регрессия в конце SF-029 (включая `rf-archive --test-threads=1`),
 проверка архивов SF-029-E в WinRAR/7-Zip, push.
+
+## SF-029 — итоговая автоматическая приёмка A–G на `7e8cc0cf` (2026-12-17, локально)
+
+Цель: итоговая автоматическая приёмка SF-029-A…G перед решением об установке. Риск: HIGH
+(регрессия, совместимость архивов, GUI, файловые операции, отказ копирования в себя).
+Ревизия: ветка `stinger/main`, HEAD `7e8cc0cf` («GPUI fixes for dead handles, tasks, big windows
+and GPU choice»), рабочее дерево чистое. Проверяемая Release-сборка:
+`target\release\stingerfiles.exe` 59 800 576 байт, SHA-256
+`3AA4E88C3A46C5E10D992BD9079BE983D57D28E7C2DC008B521F0E9CCB4213D5` (собрана один раз на
+финальном коде в SF-029-G; при приёмке не пересобиралась). `target\release\directlook.exe` был
+устаревшим (14.12, 42 031 104 байт) и пересобран без изменений кода командой `cargo build
+--offline --locked --release -p rf-app --bin directlook -j 2` (exit 0, около 5,5 мин;
+42 111 488 байт, 2026-12-17 11:29) для той же установки; живая проверка DirectLook ниже
+запускала уже этот бинарник. `rustyfiles_dialog.dll` (501 760 байт) и
+`rustyfiles-shellguard.exe` (532 480 байт) не пересобирались и в живом диалоге не проверялись.
+Установленная копия в `%LOCALAPPDATA%\Programs\Stinger Files` (старая сборка, 60 254 720 байт)
+не запускалась, не активировалась и не закрывалась; процессы пользователя (stingerfiles.exe
+18860, directlook.exe 3168, stinger-monitor.exe 8408) проверены неизменными после каждого
+сценария. Все GUI-прогоны — на изолированных профилях
+`%TEMP%\opencode\SF029-acceptance\gui\cases\<case>` (`RUSTYFILES_CONFIG_DIR`,
+`RUSTYFILES_MULTI_INSTANCE=1`, `RUSTYFILES_INSTANCE=<case>`, `RUSTYFILES_NO_DOCK=1`,
+`RUSTYFILES_NO_INDEX=1`; язык `en`, `transfer_progress = "card"`, `fast_file_ops = true` если не
+указано иное, `copy_speed_limit = 2` для передач) и только на синтетических данных. Логи:
+`%TEMP%\opencode\SF029-acceptance\` (`regression-workspace.log`, `regression-archive-single.log`,
+`archives_check.log`, `solid7z_check3.log`, `gui\*.log`). Бенчмарки не повторялись.
+
+**1. Полная регрессия.** `cargo test --workspace --offline --locked -j 4` (лог
+`regression-workspace.log`, exit 101): gpustress 0; rf-app lib 1367 passed / 0 failed / 19
+ignored (бинарники directlook и stingerfiles — 0 тестов); rf-archive 110 / 0 / 4; rf-convert
+9 / 0 / 1; rf-core 482 / 0 / 0; rf-dialog 15 / 0 / 0; rf-elevate 6 / 0 / 0; rf-jxl 10 / 0 / 0 +
+roundtrip 11 / 0 / 1; rf-nearby 11 / 0 / 0 + loopback 8 / 0 / 0; rf-player 1 / 0 / 0 + convert 4,
+player 6, present 4, source 6; rf-shellguard 289 / 0 / 0 (main 0) + dryrun_proof 11, real_escape 5,
+real_link 2, real_procs 14, tb_static 5; rf-win lib 2614 passed / 3 failed / 44 ignored (2661
+тест; один отфильтрованный тест 1 passed / 2660 filtered out). Все 3 падения — известные
+environmental, воспроизведённые ранее на чистом HEAD `d3e47182`: `default_fm::tests::
+enable_disable_in_scratch_key` (default_fm.rs:372, `assertion failed: is_enabled(&root)`),
+`dock::island::tests::a_popup_made_from_a_framed_window_has_no_frame_left` (island.rs:299,
+DWM rounded rect (960,720,1266,966) против (640,480,844,644)) и `look::pdf::tests::
+renders_a_page` (pdf.rs:139, (560,280) против (400,200)). Новых падений нет. `cargo test -p
+rf-archive --lib --offline --locked -- --test-threads=1`: exit 0, 110 passed / 0 failed / 4
+ignored, 12.55 с (`regression-archive-single.log`). Тесты вендора GPUI уже выполнялись в
+SF-029-G (38 прошло, 1 прежнее падение `keyboard::tests::test_keyboard_mapper`).
+
+**2. Архивы в 7-Zip и WinRAR** (`archives_check.py`, `solid7z_check3.py`; эталоны: дерево
+`data\aes` `a88de683…54dc` 10 000 файлов 60 000 000 Б; `data\big.bin` `efb59d45…9097c`
+100 663 296 Б; `data\targz.txt` `4db0d0c8…e08720`; дерево `data\solid` `2be5562d…e385` 5 000
+файлов 20 000 000 Б). `aes.zip` (AES-256, пароль): `7z t` rc 0 3.3 с, `7z x` rc 0 6.9 с → дерево
+MATCH; WinRAR `t` rc 0 8.4 с, `x` rc 0 14.8 с → MATCH (10 000 файлов). `big.zip`: `7z t`/`x`
+rc 0 0.1 с → MATCH; WinRAR `t`/`x` rc 0 0.3 с → MATCH. `targz.tar.gz`: `7z t` rc 0 0.2 с, `7z x`
+rc 0 0.2 с даёт `targz.tar` (100 664 832 Б; двухшаговая распаковка 7-Zip, строка «MISMATCH
+None» в логе скрипта — лишь отсутствие конечного файла после одного шага), распаковка
+внутреннего `targz.tar` через 7z даёт `targz.txt` SHA-256 `4DB0D0C8…E08720` MATCH; WinRAR
+`t`/`x` rc 0 0.3 с → `targz.txt` MATCH сразу. Solid 7z, записанный движком SF-029-E
+(`bench\prepared.7z`, 148 985 Б, метаданные 7-Zip `Method = LZMA2:20`, `Solid = +`, `Blocks = 1`,
+5 000 файлов 20 000 000 Б; в `out-after` не сохранялся, проверялся напрямую): `7z t` rc 0 0.0 с,
+`7z x` rc 0 1.7 с → дерево MATCH; WinRAR `t` rc 0 0.2 с, WinRAR `x` rc 0 **986.3 с (≈16 мин)** →
+дерево MATCH (5 000 файлов). Первая попытка распаковки WinRAR с таймаутами 240 с и 600 с
+упиралась в TIMEOUT и была частичной (1 195 файлов, 4 776 000 Б); WinRAR открывает solid 7z и
+распаковывает его корректно, но очень медленно, 7-Zip — быстро. Деревья сверялись по SHA-256
+каждого файла.
+
+**3. GUI-приёмка** (обвязка `gui\sfacc.py`, `gui\transfer.py`, сценарии `gui\scenario_*.py`;
+каждый сценарий завершился exit 0 через WM_CLOSE, сценарий трея — через
+`PostThreadMessage(WM_QUIT)`, тестовых процессов не осталось, PID пользователя не менялись,
+строк panic/borrow/access-violation в `app.err` и логах профиля нет):
+
+- Smoke (`smoke.log`): запуск, заголовок `smoke - Stinger Files`; OCR видит apple.txt,
+  notes.txt, solid.7z, real.zip (трасса `live: listed N entries` в этом прогоне не появилась,
+  поэтому наличие элементов подтверждено OCR, а не трассой). Ctrl+T → новая вкладка
+  `Home - Stinger Files`; Ctrl+W → снова `smoke - Stinger Files`. Сортировка через палитру:
+  «sort by name, z to a» → dates, cherry, banana, apple (y 580 / 625 / 715 / 760); «a to z» →
+  apple, banana, cherry, dates (310 / 355 / 445 / 490). Fluent-меню на `one.zip` (клавиша Apps):
+  попап за 1.98 с, OCR «Open in new tab Extract Open in new window Open with Copy item path
+  Compress Tags WinRAR Text Utils Pack Ctrl+Shift+C Open with Sublime Text • Show more options»;
+  Esc закрывает попап. Классическое меню (кейс `smoke-classic`, `always_classic = true`):
+  нативное меню `#32768` с WinRAR, Notepad++, EmEditor, Open with Sublime Text, Text Utils
+  Pack, Extract here/smartly/to folder/Extract to…, Compress to ZIP/7z и др. (смешанные
+  RU/EN-подписи); Esc закрывает.
+- Буфер обмена (`clip.log`, 7 000 элементов): Ctrl+A → OCR «7000 items selected»; попап по Apps
+  за 1.242 с, Esc закрывает; отзывчивость UI в среднем 0.09 мс на 50 замерах, пропусков 0.
+  Ctrl+C трёх файлов → CF_HDROP с file1/2/3.txt за 244 мс; Ctrl+V в другую папку → 3 файла за
+  1 045 мс, все SHA-256 идентичны источникам.
+- Архивы (`archive.log`): Enter на `real.zip` → OCR alpha.txt и «2 items»; `solid.7z` → папка
+  «solid», «1 item»; `targz.tar.gz` → `targz.txt` «1 item 96.0 MB»; `big.zip` → `big.bin`
+  «1 item 96.0 MB»; `aes.zip` → запрос пароля «Password — aes.zip … This archive is password
+  protected.» (Esc не закрыл экран, заголовок остался `aes.zip - Stinger Files`, зависания нет).
+  Распаковка `solid.7z` через Fluent-меню: Extract → подменю (Extract here / Extract smartly /
+  Extract to folder: solid\ / Extract...) → «Extract...» → диалог «Extract archive»,
+  «Extraction mode», Browse, Extract, Cancel; в поле назначения введён путь
+  `…\gui\fixtures\extract_target`; Extract → 100 файлов в `extract_target\solid\solid\…`
+  (папка `solid` внутри выбранной папки назначения: Extract to… с путём создаёт назначение и
+  распаковывает корневую папку архива), побайтно совпадает с эталоном 7-Zip `_ref_solid`
+  (хеш дерева `5a03ec62…1c08` MATCH); заголовок вернулся к `smoke - Stinger Files`.
+- DirectLook (`directlook.log`, `directlook_enabled = true`): Space на `notes.txt` запускает
+  `target\release\directlook.exe --msg "\u0001dl:toggle|…\smoke\notes.txt"` (PID 21132), окно
+  `Zed::Window` «notes.txt» видимо; Esc закрывает DirectLook (процесс завершается), приложение
+  живо; штатный WM_CLOSE — exit 0, DirectLook уже завершён; directlook пользователя 3168 не
+  затронут.
+- Трей (`tray.log`, `run_in_background = true`): окно открыто; после WM_CLOSE процесс жив
+  через 3 с и 5 с, видимых окон нет; `PostThreadMessage(thread, WM_QUIT)` → код выхода 0 в
+  течение 15 с; хвостов нет.
+- Move + Undo (`move.log`): две панели, палитра «move to other» → dst 128/128 SHA-256
+  идентичны источнику, источник удалён, журналов/jobs/.rfpart нет; отзывчивость UI n=50
+  missed=0 avg 0.08 мс p95 0.15 max 0.5. Палитра «undo» → src 128/128 идентичны исходному,
+  dst удалён, журналов/jobs/.rfpart нет; отзывчивость n=50 avg 0.08 p95 0.14 max 0.27.
+- Cancel (`cancel.log`): прогон 1 не является тестом отмены (слово «cancel» распознано в
+  заголовке окна «cancel - Stinger Files» в верхней панели, клик не попал в кнопку, копия
+  успела завершиться 128/128). Прогон 2 (фильтр OCR ограничен правым нижним углом карточки
+  y > 950, x > 1400; кнопка всё равно не распознана, клик по резервным координатам
+  (1597, 1016)): в середине журнал `21320-1797482317494-0.jrn4` 8 301 Б, скопировано 32; после
+  клика приложение живо, dst 35 из 128 файлов, все 35 идентичны источнику, src 128 цел,
+  .rfpart/лишних файлов/журналов/jobs нет; отзывчивость после отмены n=49 missed=0 avg 0.08
+  p95 0.15 max 0.23. Отмена подтверждена: копия остановилась на 35 < 128.
+- Падение → Resume → Undo (`resume1.log`, `resume2.log`): копия 128 × 256 КиБ случайных файлов
+  с лимитом 2 МБ/с; в середине журнал `22908-1797482380025-0.jrn4` 8 300 Б, скопировано 32,
+  записи `{B:1, D:1, N:1, U:1, J:128, P:1, T:1, X:32, F:16}` (16 завершённых); отзывчивость UI
+  при копировании n=144 missed=0 avg 0.59 мс p95 0.92 max 3.01; во время копии открыт Status
+  Center, OCR «Status Center … Copying: source → target 64% • 3.47 MB/s • ~3 s left
+  sample-44.bin Clear completed»; после 3 с замера отзывчивости скопировано 96, журнал на
+  месте; тестовый процесс (PID 22908) убит для имитации падения: журнал сохранён 16 236 Б, в
+  dst 96 файлов, .rfpart нет. Перезапуск на том же профиле: промпт OCR «A copy was cut off
+  source → target 80 / 128 files done … Carry on where it stopped? Files already done are
+  checked against their sources again; partly copied ones are copied again. Resume … Discard
+  Later»; кнопка Resume найдена OCR в (738.5, 735.5); клик → копирование продолжилось
+  («Copying: source → target sample-72.bin 8.00 MB / 12.0 MB 3.20 MB/s • ~1 s left»),
+  отзывчивость n=146 missed=0 avg 0.23 p95 0.69 max 2.85; итог dst 128/128 идентичны
+  источнику, src 128, .rfpart/лишних файлов/журналов/jobs нет. Палитра «undo» → 1.5 с: dst
+  удалён, target пуст, src 128/128 SHA-256 равны хешам, снятым до копии, журналов/jobs/.rfpart
+  нет; отзывчивость n=73 missed=0 avg 0.2 p95 0.67 max 1.98. (Более ранняя попытка фазы 2
+  кликнула слово «resume» в заголовке окна в (1345.5, 99.5) вместо кнопки диалога и штатно
+  закрыла окно; незавершённый журнал сохранился, и при следующем запуске промпт появился
+  снова.)
+- Отказ копирования в себя (`selfcopy-*.log`, синтетика `scratch\src\file.txt` 16 Б и пустая
+  `scratch\src\sub`; две панели, палитра «copy to other» / «move to other»):
+
+| вариант | назначение | источник | движок | результат |
+|---|---|---|---|---|
+| local-copy | `C:\…\scratch\src\sub` | `C:\…\scratch\src` | fastcopy | отказ: карточка и Status Center «Error. src cannot be copied or moved into itself or into one of its own subfolders. Nothing was changed.»; ФС не изменилась |
+| local-move | то же | то же | fastcopy | отказ («Moving: src → sub Error. …»); ФС не изменилась |
+| local-copy-shell | то же | то же | Shell (`fast_file_ops = false`) | отказ; ФС не изменилась |
+| junction-copy | `…\cases\selfcopy\link` (junction → `scratch\src\sub`) | `C:\…\scratch\src` | fastcopy | отказ (разрешено через junction); ФС не изменилась |
+| subst-dest | `Q:\src\sub` (`subst Q: scratch`) | `C:\…\scratch\src` | fastcopy | отказ (разрешено через subst); ФС не изменилась |
+| subst-both | `Q:\src\sub` | `Q:\src` | fastcopy | отказ; ФС не изменилась |
+| unc-both | `\\localhost\C$\…\scratch\src\sub` | `\\localhost\C$\…\scratch\src` | fastcopy | отказ; ФС не изменилась |
+| mapped-unc | `Q:\…\scratch\src\sub` (`net use Q: \\localhost\C$`) | `\\localhost\C$\…\scratch\src` | fastcopy | отказ (mapped-диск против его UNC-шары); ФС не изменилась |
+| unc-dest | `\\localhost\C$\…\scratch\src\sub` | `C:\…\scratch\src` | fastcopy | **отказа нет**: «Copying: src → sub Completed»; созданы `src\sub\src\file.txt` (16 Б, идентичен) и `src\sub\src\sub\`; источник цел; только один уровень, рекурсии нет |
+| mapped-local | `Q:\…\scratch\src\sub` (`net use Q: \\localhost\C$`) | `C:\…\scratch\src` | fastcopy | **отказа нет**: «Copying: src → sub Completed»; та же копия одного уровня `src\sub\src\{file.txt, sub\}`; источник цел |
+
+Все варианты завершились exit 0; при отказе журнал/jobs/.rfpart не создавались; временный `Q:`
+(subst или `net use`) удалялся в каждом прогоне (вывод `subst` пуст, список `net use` пуст
+после), тестовых хвостов нет. В двух вариантах без отказа копия конечна (один уровень; план
+строится до записи) и ничего не потеряно, но это пропущенный отказ: `resolved()` в
+`rf-win/src/fileops.rs` опирается на `std::fs::canonicalize`, который локальный путь диска
+превращает в `\\?\C:\…`, а сетевую запись (`\\localhost\C$…` или mapped-диск на неё) — в
+`\\?\UNC\localhost\C$\…`, поэтому `name_inside` сравнивает разные префиксы. Смешение
+локального диска с UNC-админ-шарой / mapped-диском для той же папки — единственная из
+проверенных комбинаций без отказа. В ходе приёмки не исправлялось (это изменило бы принятую
+Release-сборку); идея продолжения: сравнивать источник с самым длинным существующим предком
+назначения по тому и файловому индексу либо нормализовать
+`\\?\UNC\<эта-машина>\<X>$\…` в `\\?\<X>:\…` в `resolved()`.
+
+**Наблюдения и ограничения.** (a) При штатном закрытии в нескольких кейсах в `app.err` на
+выключении пишутся `ERROR … Недопустимый дескриптор окна. (0x80070578)` /
+`handling active status change for window WindowId(…): window not found` / `failed to get
+window placement: …` (локализованный текст «invalid window handle»): archive, clip, smoke,
+smoke-classic, selfcopy; код выхода 0, падения и хвостов нет, на тесты не влияет;
+английская строка «Invalid window handle» от `Deactivate`, которую убирает SF-029-G, не
+появлялась — это отдельная строка лога при закрытии, не исследовалась. (b) Кнопка Cancel на
+карточке не распознаётся OCR (клик по координатам). (c) Трасса `live: listed N entries` в
+smoke не появилась (элементы подтверждены OCR). (d) Запрос пароля `aes.zip` остался открыт
+после Esc (зависания нет; приложение позже закрылось с exit 0). (e) Extract to… с введённым
+путём создаёт папку назначения и распаковывает корневую папку архива внутрь неё
+(`extract_target\solid\solid\…`). (f) Распаковка WinRAR 5 000-файлового solid 7z заняла
+986.3 с (7-Zip — 1.7 с); деревья совпали. (g) 3 падения тестов rf-win — прежние
+environmental (см. п. 1). (h) Не проверялись: Windows 10, ARM64, macOS, живые диалоги
+Open/Save `rustyfiles_dialog.dll`, поведение установленного артефакта (ничего не
+устанавливалось); две комбинации записи пути при самокопировании остаются без отказа.
+
+**Следующий шаг.** Решение пользователя: push `origin stinger/main` (и для стабильной версии —
+тег `v1.1.3-stinger.N` и GitHub Release по AGENTS.md); установка через
+`scripts\install-stinger.ps1` после проверки бэкапа/отката; при желании — SF-029-H для отказа
+при смешении локального диска с UNC / mapped-диском.

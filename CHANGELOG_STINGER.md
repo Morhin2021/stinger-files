@@ -462,3 +462,17 @@ on top.
   monitor goes first unless the program has a GPU preference in Windows' graphics settings
   (upstream 6b02490, `Win32_System_Registry` feature). Upstream e377495 (autohint, new
   skrifa/zeno dependencies) is not included.
+
+- SF-029 acceptance (local, on `7e8cc0cf`): final automated acceptance of SF-029-A…G. Full
+  workspace regression: no new failures (the same 3 known environmental failures in rf-win as
+  on clean main); `rf-archive --test-threads=1` 110 passed / 0 failed. WinRAR and 7-Zip open and
+  extract the SF-029-E archives byte-identically (AES-256 ZIP, big ZIP, TAR.GZ, solid 7z;
+  WinRAR needs about 16 min for the 5 000-file solid 7z, 7-Zip 1.7 s). GUI on isolated profiles:
+  tabs, Fluent and classic menus, sorting, clipboard (CF_HDROP, 7 000-item selection), archives
+  list and Extract to…, DirectLook, tray, Move + Undo, Cancel (stops mid-copy, no leftovers),
+  crash → Resume → Undo (128/128 identical), all exits 0. Self-copy into an own subfolder is
+  refused for local, junction, subst, UNC-vs-UNC and mapped-vs-UNC spellings; a mixed
+  local-drive vs `\\localhost\C$` / mapped-drive spelling is not refused and copies one level
+  into the subfolder (source intact, no recursion) — recorded as a limitation for a follow-up.
+  `target\release\directlook.exe` rebuilt without code changes for the same install. Not
+  installed, not pushed.
