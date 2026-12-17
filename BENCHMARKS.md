@@ -1397,3 +1397,27 @@ still rebuilds synchronously. The GUI itself was not instrumented in a running w
 Not measured: Release profile timings, GUI frame times in a live window, pattern/`ext:` filter
 queries, Windows 10, ARM64, full regression (deferred to the end of SF-029), external unpackers
 (WinRAR/7-Zip) on the SF-029-E archives (deferred to the acceptance of SF-029).
+
+## SF-029-H — WinRAR and 7-Zip on small solid 7z archives (2026-12-18)
+
+Question: is WinRAR's slow extraction of the SF-029-E solid 7z archives (986.3 s for 5 000 files, against
+1.7 s in 7-Zip) related to the SF-029-E writer? Set: 200 text files of 4 000 B each (`data\solid\` under
+`%TEMP%\opencode\SF029H\solid\`, reference tree SHA-256 `125e0b92557e1a5d…`, 200 files). "old" = the writer
+before SF-029-E (commit `1fb4f07b`, built in a separate target directory), "new" = the current working tree.
+Tools: 7-Zip 26.06 `x -y -bso0 -bsp0` and WinRAR 7.23.0 `x -ibck -inul -y`, 120 s timeout, one at a time,
+extracted trees compared file by file to the reference.
+
+| Archive | Size | Method / Solid | 7-Zip `x` | WinRAR `x` |
+|---------|------|----------------|-----------|------------|
+| `old.7z` (fork writer before SF-029-E) | 4 982 B | `LZMA2:20`, solid, 1 block | 0.08 s | 25.56 s |
+| `new.7z` (fork writer, SF-029-E tree) | 4 982 B | `LZMA2:20`, solid, 1 block | 0.08 s | 33.39 s |
+| `7z.7z` (`7z a -t7z -ms=on -mx=1`) | 4 885 B | `LZMA2:18`, solid, 1 block | 0.09 s | 24.90 s (repeat 26.57 s) |
+| non-solid 7z (`7z a -t7z -ms=off`, 7-Zip) | 133 211 B | not solid | — | 32.05 s |
+| single-file 7z (7-Zip) | — | — | — | 0.1 s |
+
+`old.7z` and `new.7z` are byte-identical (SHA-256 `57476CDDFB30D54C97CFAD27852029E47E2E126124D48D901E3B2BECE7A05637`):
+SF-029-E did not change `write_7z`/`SZ`, only extraction (and zip/targz). All runs rc 0, 200 files extracted,
+trees equal to the reference. WinRAR is slow on small-file 7z archives regardless of writer and of the solid
+flag (even a 7-Zip-made non-solid archive takes 32 s; a single-file archive 0.1 s), while 7-Zip extracts all
+of them in under 0.1 s: not related to SF-029-E. Not measured: larger archives beyond the acceptance's
+5 000-file solid 7z (986.3 s in WinRAR, 1.7 s in 7-Zip), other WinRAR versions, other machines.

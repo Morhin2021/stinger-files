@@ -640,7 +640,45 @@ impl std::fmt::Display for IntoOwnFolder {
 
 impl std::error::Error for IntoOwnFolder {}
 
-/// `p` as Windows reads it, for comparing: no `\\?\` or `\\?\UNC\` prefix, one kind of separator, no trailing separator, lower case.
+/// The names a UNC path can give this computer: loopback and its own name (SF-029-H).
+fn local_servers() -> Vec<String> {
+    let mut names = vec!["localhost".to_string(), "127.0.0.1".to_string()];
+    if let Ok(computer) = std::env::var("COMPUTERNAME") {
+        let computer = computer.to_lowercase();
+        names.push(computer.clone());
+        if let Ok(domain) = std::env::var("USERDNSDOMAIN") {
+            let domain = domain.trim().to_lowercase();
+            if !domain.is_empty() {
+                names.push(format!("{computer}.{domain}"));
+            }
+        }
+    }
+    names
+}
+
+/// `\\server\X$\rest` is this computer's own drive `X:\rest` when the server is this computer (SF-029-H): a mapped drive
+/// pointing at `\\localhost\C$` or a UNC destination reaches the same folder the disk reports as `\\?\C:\...`, and the two
+/// spellings have to compare equal. A share of another machine, or another drive letter, is left alone.
+fn local_admin_share(s: &str) -> Option<String> {
+    let rest = s.strip_prefix(r"\\")?;
+    let (server, rest) = rest.split_once('\\')?;
+    let (share, tail) = match rest.split_once('\\') {
+        Some((share, tail)) => (share, format!("\\{tail}")),
+        None => (rest, String::new()),
+    };
+    let b = share.as_bytes();
+    if b.len() != 2 || !b[0].is_ascii_alphabetic() || b[1] != b'$' {
+        return None;
+    }
+    let server = server.to_lowercase();
+    if !local_servers().iter().any(|n| *n == server) {
+        return None;
+    }
+    Some(format!("{}:{tail}", (b[0] as char).to_ascii_lowercase()))
+}
+
+/// `p` as Windows reads it, for comparing: no `\\?\` or `\\?\UNC\` prefix, a local admin share (`\\localhost\C$`, a mapped
+/// drive to it) as the drive itself, one kind of separator, no trailing separator, lower case.
 fn plain_key(p: &Path) -> String {
     let s = p.to_string_lossy().replace('/', "\\");
     let s = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
@@ -648,6 +686,7 @@ fn plain_key(p: &Path) -> String {
     } else {
         s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s)
     };
+    let s = local_admin_share(&s).unwrap_or(s);
     s.trim_end_matches('\\').to_lowercase()
 }
 
@@ -814,6 +853,91 @@ mod tests {
         assert!(name_inside(p(r"C:\a\b"), p(r"\\?\C:\a")), "a long-path prefix on the source");
         assert!(name_inside(p(r"\\?\UNC\nas\share\a\b"), p(r"\\NAS\share\a")), "a share in its long-path spelling");
         assert!(!name_inside(p(r"D:\a\b"), p(r"C:\a")), "another drive");
+    }
+
+    /// SF-029-H: the same local folder spelled through its admin share (`\\localhost\C$`, a mapped drive to it) is one
+    /// folder; another drive or another machine's share is not.
+    #[test]
+    fn a_local_folder_is_known_through_its_admin_share() {
+        let p = Path::new;
+        assert!(name_inside(p(r"\\localhost\C$\a\b"), p(r"C:\a")), "the admin share of the same drive");
+        assert!(name_inside(p(r"\\127.0.0.1\C$\a\b"), p(r"C:\a")), "loopback by address");
+        assert!(name_inside(p(r"\\?\UNC\localhost\C$\a\b"), p(r"C:\a")), "long-path spelling of the share");
+        assert!(name_inside(p(r"C:\a\b"), p(r"\\localhost\C$\a")), "local destination, shared source");
+        assert!(name_inside(p(r"c:\a\b"), p(r"\\localhost\c$\A")), "case in the share name");
+        assert!(!name_inside(p(r"\\localhost\D$\a\b"), p(r"C:\a")), "another drive");
+        assert!(!name_inside(p(r"\\localhost\C$\ab"), p(r"C:\a")), "a sibling whose name starts the same");
+        assert!(!name_inside(p(r"\\nas\C$\a\b"), p(r"C:\a")), "another machine's share");
+        assert!(!name_inside(p(r"\\localhost\share\a\b"), p(r"C:\a")), "an ordinary share name");
+        if let Ok(name) = std::env::var("COMPUTERNAME") {
+            assert!(name_inside(Path::new(&format!(r"\\{name}\C$\a\b")), p(r"C:\a")), "this computer's name");
+        }
+    }
+
+    /// SF-029-H: a destination reached through `\\localhost\C$` or a drive mapped to it is refused like the local spelling,
+    /// and the parent folder or a file is still allowed.
+    #[test]
+    fn a_folder_into_itself_is_refused_through_a_share_or_mapped_drive() {
+        let base = std::env::temp_dir().join(format!("rf-intoself-share-{}", std::process::id()));
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(base.clone());
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("a").join("sub")).unwrap();
+        std::fs::write(base.join("a").join("f.txt"), "x").unwrap();
+        let a = base.join("a");
+        let local = base.to_string_lossy().to_string();
+        let Some(letter) = local.chars().next().filter(|c| c.is_ascii_alphabetic()) else { return };
+        let unc_root = format!(r"\\localhost\{letter}$\{}", &local[3..]);
+        let unc_a = PathBuf::from(format!(r"{unc_root}\a"));
+        let unc_sub = PathBuf::from(format!(r"{unc_root}\a\sub"));
+        assert!(lands_inside(&unc_sub, &a), "local source, shared destination");
+        assert!(lands_inside(&a.join("sub"), &unc_a), "shared source, local destination");
+        assert!(!lands_inside(&PathBuf::from(&unc_root), &a), "the parent folder through the share");
+        assert!(refuse_into_own_folder(&[a.clone()], &unc_sub).unwrap_err().downcast_ref::<IntoOwnFolder>().is_some());
+        assert!(refuse_into_own_folder(&[unc_a.clone()], &a.join("sub")).is_err());
+        assert!(refuse_into_own_folder(&[a.clone()], &PathBuf::from(&unc_root)).is_ok());
+        assert!(refuse_into_own_folder(&[a.join("f.txt")], &unc_a).is_ok());
+        // a drive mapped to the same admin share (`net use Q: \\localhost\C$`): skip where mapping is not allowed
+        struct Unmap(String);
+        impl Drop for Unmap {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("net").args(["use", &self.0, "/delete", "/y"]).output();
+            }
+        }
+        let in_use = std::process::Command::new("net")
+            .arg("use")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_uppercase())
+            .unwrap_or_default();
+        for d in ["Q:", "R:", "S:", "T:", "U:", "V:", "W:", "X:", "Y:", "Z:"] {
+            // never touch a letter the user already has mapped, even to the same share
+            if in_use.contains(&format!("{d} ")) || in_use.contains(&format!("{d}\t")) {
+                continue;
+            }
+            let made = std::process::Command::new("net")
+                .args(["use", d, r"\\localhost\C$", "/persistent:no"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if !made {
+                continue;
+            }
+            let guard = Unmap(d.to_string());
+            let mapped_sub = PathBuf::from(format!("{d}{}\\a\\sub", &local[2..]));
+            let mapped_a = PathBuf::from(format!("{d}{}\\a", &local[2..]));
+            assert!(lands_inside(&mapped_sub, &a), "local source, mapped destination");
+            assert!(lands_inside(&a.join("sub"), &mapped_a), "mapped source, local destination");
+            assert!(refuse_into_own_folder(&[a.clone()], &mapped_sub).is_err());
+            assert!(refuse_into_own_folder(&[mapped_a], &a.join("sub")).is_err());
+            assert!(refuse_into_own_folder(&[a.clone()], &PathBuf::from(format!("{d}{}", &local[2..]))).is_ok());
+            drop(guard);
+            break;
+        }
     }
 
     /// SF-029-A (issue 3283): what names alone cannot see (`..`, a junction back into the source, a destination not made yet) is

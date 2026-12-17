@@ -485,6 +485,12 @@ impl WindowsWindowInner {
     }
 
     fn handle_destroy_msg(&self, handle: HWND) -> Option<isize> {
+        // rustyfiles fork (SF-029-H): the HWND is gone from here on. Drop it from the list the vsync
+        // thread and platform broadcasts walk before anything else can touch it, and mark the
+        // window closed so async callbacks spawned from earlier messages (WM_ACTIVATE, WM_SIZE)
+        // do not run against a dead window.
+        self.state.closed.set(true);
+        crate::platform::untrack_window(&self.raw_window_handles, handle);
         // rustyfiles fork: the drop target holds this window's state (and through it the GPU
         // buffers) until it is revoked, and only a live HWND can be revoked: here, not in
         // `WindowsWindow::drop`, which runs after the window is gone (closing windows leaked
@@ -1163,6 +1169,12 @@ impl WindowsWindowInner {
 
         self.executor
             .spawn(async move {
+                // rustyfiles fork: the window can be destroyed before this task runs (closing the
+                // active window sends WM_ACTIVATE and WM_DESTROY in one go); tell the app nothing
+                // about a window that is gone (SF-029-H).
+                if this.state.closed.get() {
+                    return;
+                }
                 if let Some(mut func) = this.state.callbacks.active_status_change.take() {
                     func(activated);
                     this.state.callbacks.active_status_change.set(Some(func));
@@ -1664,6 +1676,9 @@ impl WindowsWindowInner {
         let this = self.clone();
         self.executor
             .spawn(async move {
+                if this.state.closed.get() {
+                    return;
+                }
                 let visibility = this.visibility();
                 if this.state.last_visibility.get() == Some(visibility) {
                     return;

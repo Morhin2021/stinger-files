@@ -83,6 +83,9 @@ pub struct WindowsWindowState {
     pub cursor_visible: Arc<AtomicBool>,
     pub nc_button_pressed: Cell<Option<u32>>,
 
+    /// rustyfiles fork: the HWND is gone or the platform window was dropped. Async callbacks and
+    /// tasks spawned from window messages must not touch the window after this (SF-029-H).
+    pub closed: Cell<bool>,
     pub display: Cell<WindowsDisplay>,
     /// Flag to instruct the `VSyncProvider` thread to invalidate the directx devices
     /// as resizing them has failed, causing us to have lost at least the render target.
@@ -117,6 +120,7 @@ pub(crate) struct WindowsWindowInner {
     pub(crate) main_receiver: PriorityQueueReceiver<RunnableVariant>,
     pub(crate) platform_window_handle: HWND,
     pub(crate) parent_hwnd: Option<HWND>,
+    pub(crate) raw_window_handles: std::sync::Weak<crate::platform::TrackedWindowList>,
     _alive: AliveWindow,
 }
 
@@ -215,6 +219,7 @@ impl WindowsWindowState {
             current_cursor: Cell::new(current_cursor),
             cursor_visible,
             nc_button_pressed: Cell::new(nc_button_pressed),
+            closed: Cell::new(false),
             display: Cell::new(display),
             fullscreen: Cell::new(fullscreen),
             initial_placement: Cell::new(initial_placement),
@@ -332,6 +337,7 @@ impl WindowsWindowInner {
             platform_window_handle: context.platform_window_handle,
             system_settings: WindowsSystemSettings::new(),
             parent_hwnd: context.parent_hwnd,
+            raw_window_handles: context.raw_window_handles.clone(),
             _alive: AliveWindow::new(),
         }))
     }
@@ -340,6 +346,9 @@ impl WindowsWindowInner {
         let this = self.clone();
         self.executor
             .spawn(async move {
+                if this.state.closed.get() {
+                    return;
+                }
                 let StyleAndBounds {
                     style,
                     x,
@@ -467,6 +476,7 @@ struct WindowCreateContext {
     invalidate_devices: Arc<AtomicBool>,
     draw_coordinator: Rc<DrawCoordinator>,
     parent_hwnd: Option<HWND>,
+    raw_window_handles: std::sync::Weak<crate::platform::TrackedWindowList>,
 }
 
 impl WindowsWindow {
@@ -494,6 +504,7 @@ impl WindowsWindow {
             directx_devices,
             invalidate_devices,
             draw_coordinator,
+            raw_window_handles,
         } = creation_info;
         register_window_class(icon);
         let parent_hwnd = if params.kind == WindowKind::Dialog {
@@ -582,6 +593,7 @@ impl WindowsWindow {
             invalidate_devices,
             draw_coordinator,
             parent_hwnd,
+            raw_window_handles,
         };
         let creation_result = unsafe {
             CreateWindowExW(
@@ -652,6 +664,7 @@ impl rwh::HasDisplayHandle for WindowsWindow {
 
 impl Drop for WindowsWindow {
     fn drop(&mut self) {
+        self.0.state.closed.set(true);
         self.0.dialog_owner.close();
         if unsafe { IsWindow(Some(self.0.hwnd)).as_bool() } {
             unsafe { ShowWindowAsync(self.0.hwnd, SW_HIDE).ok().log_err() };
@@ -716,10 +729,14 @@ impl PlatformWindow for WindowsWindow {
         let hwnd = self.0.hwnd;
         let bounds = gpui::bounds(self.bounds().origin, size).to_device_pixels(self.scale_factor());
         let rect = calculate_window_rect(bounds, &self.state.border_offset);
+        let this = self.0.clone();
 
         self.0
             .executor
             .spawn(async move {
+                if this.state.closed.get() {
+                    return;
+                }
                 unsafe {
                     SetWindowPos(
                         hwnd,
@@ -878,6 +895,9 @@ impl PlatformWindow for WindowsWindow {
         self.0
             .executor
             .spawn(async move {
+                if this.state.closed.get() {
+                    return;
+                }
                 this.set_window_placement().log_err();
 
                 unsafe {
@@ -932,9 +952,13 @@ impl PlatformWindow for WindowsWindow {
         }
 
         let hwnd = self.0.hwnd;
+        let this = self.0.clone();
         self.0
             .executor
             .spawn(async move {
+                if this.state.closed.get() {
+                    return;
+                }
                 let info = FLASHWINFO {
                     cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
                     hwnd,

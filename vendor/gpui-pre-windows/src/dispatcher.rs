@@ -17,7 +17,7 @@ use windows::Win32::{
         TP_CALLBACK_ENVIRON_V3, TP_CALLBACK_PRIORITY, TP_CALLBACK_PRIORITY_HIGH,
         TP_CALLBACK_PRIORITY_LOW, TP_CALLBACK_PRIORITY_NORMAL, TrySubmitThreadpoolCallback,
     },
-    UI::WindowsAndMessaging::PostMessageW,
+    UI::WindowsAndMessaging::{IsWindow, PostMessageW},
 };
 
 use crate::{HWND, SafeHwnd, WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD};
@@ -124,13 +124,22 @@ impl PlatformDispatcher for WindowsDispatcher {
             Ok(_) => {
                 if !self.wake_posted.swap(true, Ordering::AcqRel) {
                     unsafe {
-                        PostMessageW(
-                            Some(self.platform_window_handle.as_raw()),
+                        let hwnd = self.platform_window_handle.as_raw();
+                        if let Err(e) = PostMessageW(
+                            Some(hwnd),
                             WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
                             WPARAM(self.validation_number),
                             LPARAM(0),
-                        )
-                        .log_err();
+                        ) {
+                            // rustyfiles fork: the platform window is destroyed at shutdown while
+                            // background tasks still finish and ask for the main thread; nothing
+                            // can run then (SF-029-H). A wake-up that failed while the window is
+                            // alive is retried by the next dispatch instead of staying unposted.
+                            self.wake_posted.store(false, Ordering::Release);
+                            if IsWindow(Some(hwnd)).as_bool() {
+                                Err::<(), _>(e).log_err();
+                            }
+                        }
                     }
                 }
             }

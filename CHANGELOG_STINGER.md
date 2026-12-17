@@ -476,3 +476,20 @@ on top.
   into the subfolder (source intact, no recursion) — recorded as a limitation for a follow-up.
   `target\release\directlook.exe` rebuilt without code changes for the same install. Not
   installed, not pushed.
+
+- SF-029-H (local): final stabilization after the SF-029 acceptance. Copying or moving a folder into its own
+  subfolder is now refused when the two sides are spelled differently — local drive vs `\\localhost\C$` (or
+  this computer's name) vs a drive mapped to that share — as it already was for local, junction, subst and
+  UNC-vs-UNC spellings (`rf-win/src/fileops.rs`, `local_servers`/`local_admin_share` in `plain_key`; parent
+  folder, file and other machine's share still allowed). Closing a window no longer logs
+  `ERROR … 0x80070578` (invalid window handle): the vendor `gpui-pre-windows` marks a window closed at
+  `WM_DESTROY`, drops it from the tracked list, skips `RedrawWindow` on a destroyed handle in the vsync
+  thread, returns from the window-message async tasks (active-status, visibility, fullscreen, resize,
+  activate, attention), makes `close_one_window` idempotent and resets the dispatcher's wake flag on a failed
+  `PostMessageW`. Password prompt closes on Esc (confirmed live; the remaining text is the archive view's own
+  "Couldn't open folder" message). `solid\solid` on Extract to… is the default "Own folder" mode (archive
+  stem folder + the archive's own root folder); "Directly" and "Smart" behave as before. WinRAR's slow
+  extraction of small solid 7z archives is independent of SF-029-E (the old and new writers produce
+  byte-identical 7z files; 7-Zip's own solid archive is just as slow in WinRAR, 7-Zip itself is fast).
+  Release rebuilt once: `stingerfiles.exe` 59 676 160 B SHA-256 `1A32A632…4DDF`, `directlook.exe` 42 102 784 B
+  SHA-256 `9F53E7A0…C342`; not installed, not pushed.

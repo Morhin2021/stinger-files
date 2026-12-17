@@ -198,3 +198,22 @@ bumping the crate (a wholesale bump would lose the fork's changes above). Mapped
 - `ab57f3e`: a hit test asked while a task holds the app is answered from `WindowsWindowState::last_control_area` (the last answer outside a task) instead of borrowing the app.
 - `6b02490`: the adapter driving the primary monitor goes first unless the program has a GPU preference in Windows' graphics settings (`Win32_System_Registry` feature added to `Cargo.toml`).
 - `e377495` (autohint + DirectWrite additions, new dependencies skrifa/zeno) is NOT included.
+
+## A destroyed window is not touched again (SF-029-H, 2026-12-18)
+
+Closing a window logged `ERROR ... invalid window handle (0x80070578)` at shutdown (rustyfiles SF-029-H):
+`WM_DESTROY` destroyed the HWND while other work still held it. `WindowsWindowState` now has a `closed`
+flag (`Cell<bool>`, set in `WM_DESTROY` and in `Drop for WindowsWindow`), and the window is dropped from the
+platform's tracked list right in `handle_destroy_msg` (`platform::untrack_window`).
+- The vsync thread checks `IsWindow` before `RedrawWindow` (and again before logging a failure), so a window
+  destroyed while the list is walked is skipped.
+- Async tasks spawned from window messages (`handle_activate_msg` active-status callback, `report_visibility`,
+  `toggle_fullscreen`, `resize`, `activate`, `request_attention`) return when `closed` is set. The active-status
+  task used to run after `WM_DESTROY` and ask the app for a window that was gone ("handling active status change
+  for window WindowId(...): window not found" -> `bounds_changed` -> `mouse_position` / `GetWindowPlacement`).
+- `close_one_window` no longer unwraps when the handle was already removed by `WM_DESTROY`.
+- `WindowsDispatcher::dispatch` logs a failed `PostMessageW` wake-up only while the HWND still exists; a
+  background task finishing during shutdown has no window to wake.
+`WindowCreationInfo` / `WindowCreateContext` carry `raw_window_handles: Weak<TrackedWindowList>` for the untrack.
+Tried on Windows 11 26200 with the debug build (plain close and Fluent menu + Esc + close): `app.err` has no
+Error lines, exit 0. Not tried: other window kinds and multi-window shutdowns.

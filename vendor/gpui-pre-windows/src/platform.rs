@@ -39,7 +39,7 @@ use windows::{
 use crate::*;
 use gpui::*;
 
-struct TrackedWindow {
+pub(crate) struct TrackedWindow {
     handle: SafeHwnd,
     frame_signal: Arc<PlatformFrameSignal>,
 }
@@ -47,6 +47,21 @@ struct TrackedWindow {
 impl TrackedWindow {
     fn as_raw(&self) -> HWND {
         self.handle.as_raw()
+    }
+}
+
+/// The windows the vsync thread invalidates and the platform posts to (rustyfiles fork: SF-029-H).
+pub(crate) type TrackedWindowList = RwLock<SmallVec<[TrackedWindow; 4]>>;
+
+/// Drops a window from the tracked list as soon as its HWND is destroyed: the vsync thread and
+/// broadcasts must not keep touching a handle that is gone (SF-029-H).
+pub(crate) fn untrack_window(all_windows: &std::sync::Weak<TrackedWindowList>, hwnd: HWND) {
+    let Some(all_windows) = all_windows.upgrade() else {
+        return;
+    };
+    let mut lock = all_windows.write();
+    if let Some(index) = lock.iter().position(|window| window.as_raw() == hwnd) {
+        lock.remove(index);
     }
 }
 
@@ -349,6 +364,7 @@ impl WindowsPlatform {
             directx_devices: self.inner.state.directx_devices.borrow().clone().unwrap(),
             invalidate_devices: self.invalidate_devices.clone(),
             draw_coordinator: self.inner.state.draw_coordinator.clone(),
+            raw_window_handles: self.inner.raw_window_handles.clone(),
         }
     }
 
@@ -549,20 +565,25 @@ impl WindowsPlatform {
                         continue;
                     }
                     for hwnd in all_windows.read().iter() {
+                        let raw = hwnd.as_raw();
                         unsafe {
                             if let Some(signal_at) = signal_at {
-                                if IsWindowVisible(hwnd.as_raw()).as_bool()
-                                    && !IsIconic(hwnd.as_raw()).as_bool()
-                                {
+                                if IsWindowVisible(raw).as_bool() && !IsIconic(raw).as_bool() {
                                     hwnd.frame_signal.record(signal_at, signal_source);
                                 } else {
                                     // Hidden windows may not consume WM_PAINT until shown again.
                                     hwnd.frame_signal.take();
                                 }
                             }
-                            RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
-                                .ok()
-                                .log_err();
+                            // rustyfiles fork: the UI thread can destroy a window while this thread walks the
+                            // list; a window already gone has nothing to redraw (SF-029-H).
+                            if IsWindow(Some(raw)).as_bool() {
+                                let result =
+                                    RedrawWindow(Some(raw), None, None, RDW_INVALIDATE).ok();
+                                if result.is_err() && IsWindow(Some(raw)).as_bool() {
+                                    result.log_err();
+                                }
+                            }
                         }
                     }
                 }
@@ -1402,11 +1423,14 @@ impl WindowsPlatformInner {
             return false;
         };
         let mut lock = all_windows.write();
-        let index = lock
+        // rustyfiles fork: the handle is dropped from the list in `WM_DESTROY` already; the close
+        // message can arrive after that (SF-029-H).
+        if let Some(index) = lock
             .iter()
             .position(|handle| handle.as_raw() == target_window)
-            .unwrap();
-        lock.remove(index);
+        {
+            lock.remove(index);
+        }
 
         lock.is_empty()
     }
@@ -1595,6 +1619,8 @@ pub(crate) struct WindowCreationInfo {
     pub(crate) invalidate_devices: Arc<AtomicBool>,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
+    /// The platform's tracked windows, to drop this one when its HWND is destroyed (SF-029-H).
+    pub(crate) raw_window_handles: std::sync::Weak<TrackedWindowList>,
 }
 
 struct PlatformWindowCreateContext {
