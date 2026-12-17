@@ -492,4 +492,14 @@ on top.
   extraction of small solid 7z archives is independent of SF-029-E (the old and new writers produce
   byte-identical 7z files; 7-Zip's own solid archive is just as slow in WinRAR, 7-Zip itself is fast).
   Release rebuilt once: `stingerfiles.exe` 59 676 160 B SHA-256 `1A32A632…4DDF`, `directlook.exe` 42 102 784 B
-  SHA-256 `9F53E7A0…C342`; not installed, not pushed.
+  SHA-256 `9F53E7A0…C342`. Installed locally on 2026-12-18 (below); not pushed.
+
+- SF-029-H (local, install): installed the SF-029-H Release locally on 2026-12-18 with
+  `scripts\install-stinger.ps1 -NoBuild` (previous copy kept in
+  `backups\20261218-050150-8081175`, rollback verified in a sandbox, external backup in
+  `C:\Users\aefre\Stinger Files Backups\SF029-H-install-backup-20261218-050010`).
+  The installed `stingerfiles.exe`, `directlook.exe`, `rustyfiles_dialog.dll` and
+  `rustyfiles-shellguard.exe` match `target\release` by SHA-256; settings, registry,
+  associations and the Start Menu shortcut were unchanged; the installed build starts,
+  shows the folder, starts DirectLook and closes cleanly without the old `0x80070578`
+  lines. Not pushed.

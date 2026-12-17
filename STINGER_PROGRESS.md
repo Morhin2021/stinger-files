@@ -2510,3 +2510,63 @@ Release GUI (изолированные профили, синтетически
 **Не проверялось.** Полная регрессия не повторялась (только целевые тесты `fileops::`, `cargo check -p gpui-pre-windows`, debug- и Release-GUI-сценарии выше); Windows 10; ARM64; macOS; установленный артефакт (ничего не устанавливалось); живые `rustyfiles_dialog.dll`/`rustyfiles-shellguard.exe`; другие виды окон и многоконное закрытие для флага `closed` вендора; замеры WinRAR — один небольшой сравнительный набор на этой машине.
 
 **Следующий шаг.** Решение пользователя: push `origin stinger/main` (и для стабильной версии — тег `v1.1.3-stinger.N` и GitHub Release по AGENTS.md); установка через `scripts\install-stinger.ps1` после проверки бэкапа/отката.
+
+
+
+### SF-029-H — установка, 2026-12-18
+
+Перед установкой пользовательский Stinger Files (PID 22812) закрыт штатно через
+search-pipe (`\x01quit`), DirectLook (PID 23776) завершился сам;
+`stinger-monitor.exe` (PID 8408) не затронут. Активных операций не было: журналов
+`.jrn*`/`.rfpart` в профилях нет, `jobs` пуст. Внешний бэкап в постоянном хранилище:
+`C:\Users\aefre\Stinger Files Backups\SF029-H-install-backup-20261218-050010`
+(`Install`, `Local-/Roaming-stingerfiles`, `Local-/Roaming-rustyfiles`, `StartMenu`,
+`SHA256.json`, `PRE_STATE.json`): 253 файла, 9 147 739 567 байт, SHA-256 сверены,
+`bad 0`. Установка `scripts\install-stinger.ps1 -NoBuild` (лог
+`%TEMP%\opencode\SF029H\install.log`): первая попытка вышла с кодом 1 «Close
+directlook before continuing.» — пользователь успел перезапустить приложение
+(PID 21412/19688), оно снова закрыто штатно; вторая попытка — exit 0, версия 1.1.3,
+предыдущая копия в `backups\20261218-050150-8081175`. Установленные
+`stingerfiles.exe` (`1A32A632…4DDF`, 59 676 160 Б), `directlook.exe`
+(`9F53E7A0…C342`, 42 102 784 Б), `rustyfiles_dialog.dll` (`6A9FCC04…BE64`,
+501 760 Б) и `rustyfiles-shellguard.exe` (`CF90852E…DD08`, 532 480 Б, не менялся с
+14.12) совпадают с `target\release` по SHA-256, размеру и времени. `rustyfiles_dialog.dll`
+в `target\release` имеет mtime 2026-12-18 04:31:14 (пересобран прежней полной
+release-сборкой; исходники `crates/rf-dialog` не менялись с SF-026 `95ca77c4`);
+от прежнего установленного `839A63A6…` отличается на 68 байт при том же размере и
+версии 1.1.3 — наблюдаемый факт, причина (метаданные/компоновка) не устанавливалась.
+`install-stinger.json` обновлён (`installed 2026-12-18T05:01:53.3700855+07:00`),
+`pending-*` нет; в каталоге остался прежний `rustyfiles.exe` (`E0167FF4…`, не менялся).
+Слот отката `20261218-050150-8081175`: все 8 хэшей сходятся, манифест
+`backups\install-stinger.20261218-050150-8081175.json` (Stinger Files 1.1.3,
+установка 2026-12-17T00:15:18.3432763+07:00), в слоте старые `stingerfiles.exe`
+`4B798F36…`, `directlook.exe` `CDB92841…`, `rustyfiles_dialog.dll` `839A63A6…`.
+Пробный откат в песочнице (`install-stinger.ps1 -Sandbox <guid> -Rollback` на копии
+установки): rc 0, «Rolled back to 20261218-050150-8081175.», все 6 файлов и манифест
+совпали, `ROLLBACK_OK True`, песочница удалена; реальная установка не тронута.
+Профили по сравнению с бэкапом: изменились только пользовательские сессионные
+данные (`settings.toml`: `starts` 105, `session_tabs` → `…\Desktop\aws`;
+`folder_history.json`; лог), установка профили не меняла. Реестр (ARP
+`Stinger.Files` 1.1.3, `StingerFiles.Archive`, `Folder\shell\open`/`explore`,
+`Directory\shell\open` отсутствует, `Run`, Winlogon, оба проверенных CLSID
+`InprocServer32`), ассоциации и ярлык в меню «Пуск» (`Stinger Files.lnk`,
+`7F721277…`, цель — установленный `stingerfiles.exe`) до запуска не изменились;
+ярлыка на рабочем столе нет (установка без `-Desktop`).
+
+Запуск установленной сборки (2026-12-18 05:03:05, `stingerfiles.exe
+"C:\Users\aefre\Desktop\aws"`): окно `aws - Stinger Files` (Zed::Window) видно и
+отвечает, OCR показывает список папки и диски; DirectLook запущен
+(`directlook.exe --background`) из установленного каталога; `starts` 105→106.
+Первый запуск записал `WARN rf_app] file dialogs: registration updated` и создал
+кэш диалога `dialog\1.1.3-7a800-6b2454a2\stingerfiles_dialog.dll` (`6A9FCC04…`);
+оба проверенных CLSID `InprocServer32` теперь указывают на него. Штатное закрытие
+через search-pipe: процесс завершился за 1.3 с, DirectLook вышел сам, монитор
+(PID 8408) не затронут, новых строк лога 0 (прежние `0x80070578`/`window not found`
+при закрытии не появились). Повторный запуск в 05:04:51: окно `aws - Stinger Files`
+отвечает, `starts` 106→107, в логе только INFO-строки запуска, `ERROR` 0;
+журналов/jobs нет. Приложение оставлено запущенным (PID 24160, DirectLook 17184).
+
+Не проверялось: живой диалог Open/Save (DLL) и `rustyfiles-shellguard.exe` не
+упражнялись; полная регрессия не повторялась (использована готовая Release-сборка
+без пересборки); push, тег и публикация не выполнялись. Откат при необходимости:
+`scripts\install-stinger.ps1 -Rollback` (слот `20261218-050150-8081175`).
