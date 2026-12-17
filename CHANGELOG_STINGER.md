@@ -422,3 +422,17 @@ on top.
   share) is no longer rewritten when nothing changed (upstream bfefea42). The whole-save interval
   stays at 10 minutes (the fork's value; upstream raises it to 30) and `.rfidx` files stay
   compatible in both directions.
+
+- SF-029-E (local): encrypted ZIPs, solid 7z extraction, TAR.GZ and big ZIP files now use the
+  cores. The pool of threads that already compresses ordinary ZIPs now also seals each small
+  file of a WinZip AES-256 ZIP (its own salt, AES key derivation and Deflate in parallel, merged
+  in order), extraction of a solid 7z writes its small members through the existing writer pool,
+  and TAR.GZ and a large streamed ZIP file are Deflated in parallel blocks (upstream d29e62f5,
+  d966f519, 9e08b08e). Measured on identical sets: encrypted 10 000-file ZIP 6.9 s → 0.9 s,
+  TAR.GZ 96 MiB 0.9 s → 0.08–0.12 s, streamed ZIP 96 MiB 1.8–2.1 s → 0.13–0.15 s, solid 7z
+  5 000 files 3.0–3.8 s → 1.2 s; every extracted tree SHA-256-identical. Listing opens an archive
+  once instead of twice or three times, and a ZIP whose names begin with `./` (Windows
+  `tar -a -c -f x.zip .`) lists its files instead of a lone `.` folder (upstream f1ee136b,
+  1e1a1f22). Check-password opens an archive once too; the parallel Deflate output can differ by
+  a few bytes between runs (valid alternative encodings; the unpacked content and CRC are the
+  same).

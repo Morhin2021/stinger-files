@@ -9,7 +9,8 @@
 //!   patched afterwards (the output is a file, so it can seek back).
 //! * Format: UTF-8 names (flag bit 11), DOS time + the Unix "UT" extra field, Deflate or
 //!   stored (whatever is smaller), ZIP64 where sizes, offsets or the entry count need it.
-//! * No encryption here: a password goes through the `zip` crate (WinZip AES).
+//! * A password goes through the `zip` crate (WinZip AES), see [`write_aes`]: the same pool
+//!   has it seal each small file alone, so the key derivation every file needs runs in parallel.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
@@ -99,20 +100,42 @@ struct Dispatch {
     reserved: u64,
 }
 
-struct Pool<'a> {
+struct Pool<'a, T> {
     items: &'a [Item],
-    level: u32,
+    work: &'a (dyn Fn(&Item) -> Result<T> + Sync),
     dispatch: Mutex<Dispatch>,
     room: Condvar,
-    done: Mutex<BTreeMap<usize, Result<Packed>>>,
+    done: Mutex<BTreeMap<usize, Result<T>>>,
     ready: Condvar,
     stop: AtomicBool,
 }
 
-impl Pool<'_> {
+impl<'a, T> Pool<'a, T> {
+    fn new(items: &'a [Item], work: &'a (dyn Fn(&Item) -> Result<T> + Sync)) -> Self {
+        Pool {
+            items,
+            work,
+            dispatch: Mutex::new(Dispatch { next: 0, reserved: 0 }),
+            room: Condvar::new(),
+            done: Mutex::new(BTreeMap::new()),
+            ready: Condvar::new(),
+            stop: AtomicBool::new(false),
+        }
+    }
+
     fn in_memory(&self, i: usize) -> bool {
         let it = &self.items[i];
         !it.is_dir && it.size <= IN_MEMORY
+    }
+
+    /// Memory reserved while item `i`'s result waits to be written: twice its size (a sealed
+    /// one-entry archive's vector can grow to twice its length), a little for Deflate's slight
+    /// growth, and a fixed allowance for headers, salt, MAC and the map node. Without the fixed
+    /// part a million empty files would reserve two bytes each and pile up in `done` past
+    /// [`BUDGET`] (review fix).
+    fn need(&self, i: usize) -> u64 {
+        let size = self.items[i].size;
+        size.max(1) * 2 + size / 512 + 4096
     }
 
     fn worker(&self) {
@@ -130,7 +153,7 @@ impl Pool<'_> {
                     if d.next >= self.items.len() {
                         return;
                     }
-                    let need = self.items[d.next].size.max(1) * 2;
+                    let need = self.need(d.next);
                     if d.reserved == 0 || d.reserved + need <= BUDGET {
                         d.reserved += need;
                         d.next += 1;
@@ -139,7 +162,7 @@ impl Pool<'_> {
                     d = self.room.wait(d).unwrap();
                 }
             };
-            let r = pack(&self.items[i], self.level);
+            let r = (self.work)(&self.items[i]);
             self.done.lock().unwrap().insert(i, r);
             self.ready.notify_all();
         }
@@ -153,7 +176,7 @@ impl Pool<'_> {
     }
 
     fn release(&self, i: usize) {
-        let need = self.items[i].size.max(1) * 2;
+        let need = self.need(i);
         let mut d = self.dispatch.lock().unwrap();
         d.reserved = d.reserved.saturating_sub(need);
         drop(d);
@@ -161,7 +184,7 @@ impl Pool<'_> {
     }
 
     /// Waits for item `i`'s result, polling `cancelled` meanwhile.
-    fn take(&self, i: usize, cancelled: &dyn Fn() -> bool) -> Option<Result<Packed>> {
+    fn take(&self, i: usize, cancelled: &dyn Fn() -> bool) -> Option<Result<T>> {
         let mut done = self.done.lock().unwrap();
         loop {
             if let Some(r) = done.remove(&i) {
@@ -302,15 +325,8 @@ fn central_entry(w: &Written, force64: bool) -> Vec<u8> {
 /// Writes `items` as a ZIP to `part`. `force64` (tests) writes every ZIP64 record.
 pub(crate) fn write(items: &[Item], file: File, part: &Path, level: u32, ctx: &mut CompressCtx, force64: bool) -> Result<()> {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 32);
-    let pool = Pool {
-        items,
-        level,
-        dispatch: Mutex::new(Dispatch { next: 0, reserved: 0 }),
-        room: Condvar::new(),
-        done: Mutex::new(BTreeMap::new()),
-        ready: Condvar::new(),
-        stop: AtomicBool::new(false),
-    };
+    let pack_one = |item: &Item| pack(item, level);
+    let pool = Pool::new(items, &pack_one);
     let mut out = Out { w: BufWriter::with_capacity(1 << 20, file), pos: 0 };
     let mut written: Vec<Written> = Vec::with_capacity(items.len());
     let res = std::thread::scope(|s| -> Result<()> {
@@ -420,7 +436,7 @@ fn stream_big<W: Write + Seek>(out: &mut Out<W>, w: &mut Written, item: &Item, l
     if level == 0 {
         feed(&mut out.w)?;
     } else {
-        let mut enc = DeflateEncoder::new(&mut out.w, Compression::new(level.min(9)));
+        let mut enc = crate::pardeflate::ParDeflate::new(&mut out.w, level);
         feed(&mut enc)?;
         enc.finish()?;
     }
@@ -435,6 +451,62 @@ fn stream_big<W: Write + Seek>(out: &mut Out<W>, w: &mut Written, item: &Item, l
     out.w.write_all(&patched)?;
     out.w.seek(SeekFrom::Start(end))?;
     Ok(())
+}
+
+/// A ZIP with WinZip AES-256: the pool seals small files alone, this thread merges them in order.
+pub(crate) fn write_aes(items: &[Item], file: File, part: &Path, level: u32, password: &str, ctx: &mut CompressCtx) -> Result<()> {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 32);
+    let seal_one = |item: &Item| seal(item, level, password);
+    let pool = Pool::new(items, &seal_one);
+    let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(crate::CHUNK, file));
+    std::thread::scope(|s| -> Result<()> {
+        for _ in 0..threads {
+            s.spawn(|| pool.worker());
+        }
+        let r = (|| -> Result<()> {
+            for (i, item) in items.iter().enumerate() {
+                ctx.current = item.name.clone();
+                if !pool.in_memory(i) {
+                    // a big file reports its own bytes while it streams; a folder is just emitted once
+                    crate::zip_put(&mut zw, item, level, Some(password), ctx)?;
+                    ctx.emit(false);
+                    continue;
+                }
+                if (ctx.cancelled)() {
+                    ctx.was_cancelled = true;
+                    bail!("iptal");
+                }
+                let Some(sealed) = pool.take(i, ctx.cancelled) else {
+                    ctx.was_cancelled = true;
+                    bail!("iptal");
+                };
+                let (one, size) = sealed?;
+                // its local header and data are copied as they are
+                zw.merge_archive(zip::ZipArchive::new(io::Cursor::new(one))?)?;
+                pool.release(i);
+                ctx.done += size;
+                ctx.emit(false);
+            }
+            Ok(())
+        })();
+        // workers stop at their next file (after an error / cancel), or ran out of work
+        pool.shutdown();
+        r
+    })?;
+    zw.finish()?.flush().with_context(|| format!("Yazılamadı: {}", part.display()))?;
+    Ok(())
+}
+
+/// One file as a one-entry archive in memory, with a salt of its own; and the bytes read.
+fn seal(item: &Item, level: u32, password: &str) -> Result<(Vec<u8>, u64)> {
+    let src = File::open(&item.path).with_context(|| format!("Dosya açılamadı: {}", item.path.display()))?;
+    let mut zw = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    zw.start_file(item.name.clone(), crate::zip_options(item, level).with_aes_encryption(zip::AesMode::Aes256, password))?;
+    // no bigger than the walk saw: a file growing now must not bypass the pool's memory reservation
+    let mut reader = io::BufReader::with_capacity(crate::CHUNK, src.take(item.size + 1));
+    let n = io::copy(&mut reader, &mut zw).with_context(|| format!("Eklenemedi: {}", item.path.display()))?;
+    super::check_source(item, n)?;
+    Ok((zw.finish()?.into_inner(), n))
 }
 
 // ------------------------------------------------- SF-025: independent archives under a limit
@@ -668,15 +740,8 @@ pub(crate) fn write_split(
 ) -> Result<Vec<CompressStats>> {
     let max = limits.max_bytes.unwrap_or(u64::MAX);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 32);
-    let pool = Pool {
-        items,
-        level,
-        dispatch: Mutex::new(Dispatch { next: 0, reserved: 0 }),
-        room: Condvar::new(),
-        done: Mutex::new(BTreeMap::new()),
-        ready: Condvar::new(),
-        stop: AtomicBool::new(false),
-    };
+    let pack_one = |item: &Item| pack(item, level);
+    let pool = Pool::new(items, &pack_one);
     let mut parts: Vec<CompressStats> = Vec::new();
     let mut part = Part::open(0, part_name, max)?;
     let res = std::thread::scope(|s| -> Result<()> {
@@ -948,6 +1013,190 @@ mod tests {
         let mut cx = ctx(&mut p, &c);
         assert!(write(&items(&root), File::create_new(&arch).unwrap(), &arch, 6, &mut cx, false).is_err());
         assert!(cx.was_cancelled);
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    const PW: &str = "gizli şifre ✓";
+
+    /// [`write_aes`] into `arch` itself.
+    fn write_aes_at(items: &[Item], arch: &Path, level: u32, cx: &mut CompressCtx) -> Result<()> {
+        write_aes(items, File::create_new(arch).unwrap(), arch, level, PW, cx)
+    }
+
+    /// The zip crate writing every entry itself, one after the other.
+    fn write_aes_alone(items: &[Item], arch: &Path, level: u32) {
+        let (mut p, c) = (|_| {}, || false);
+        let mut cx = ctx(&mut p, &c);
+        let mut zw = zip::ZipWriter::new(BufWriter::new(fs::File::create(arch).unwrap()));
+        for item in items {
+            crate::zip_put(&mut zw, item, level, Some(PW), &mut cx).unwrap();
+        }
+        zw.finish().unwrap().flush().unwrap();
+    }
+
+    /// The archive is the zip crate's own, byte for byte, but for each entry's salted data.
+    #[test]
+    fn aes_is_what_the_zip_crate_writes_alone() {
+        let b = base("aes-same");
+        let root = b.join("kaynak");
+        tree(&root);
+        // incompressible and under the test threshold: sealed on the pool
+        let rnd: Vec<u8> = (0..100_000u32).map(|i| (i.wrapping_mul(2246822519).rotate_left(13) >> 7) as u8).collect();
+        fs::write(root.join("rastgele küçük.bin"), &rnd[..40_000]).unwrap();
+        // over it, streamed between sealed files
+        fs::write(root.join("zz büyük.bin"), &rnd).unwrap();
+        let items = items(&root);
+        let z = items.iter().position(|i| i.name.ends_with("zz büyük.bin")).unwrap();
+        assert!(!items[z - 1].is_dir && !items[z + 1].is_dir);
+        for level in [0, 5, 9] {
+            let (ours, alone) = (b.join(format!("p{level}.zip")), b.join(format!("s{level}.zip")));
+            let (mut p, c) = (|_| {}, || false);
+            write_aes_at(&items, &ours, level, &mut ctx(&mut p, &c)).unwrap();
+            write_aes_alone(&items, &alone, level);
+            let (x, y) = (fs::read(&ours).unwrap(), fs::read(&alone).unwrap());
+            assert_eq!(x.len(), y.len(), "level {level}");
+            let mut zx = zip::ZipArchive::new(io::Cursor::new(&x)).unwrap();
+            let mut zy = zip::ZipArchive::new(io::Cursor::new(&y)).unwrap();
+            assert_eq!(zx.len(), items.len());
+            let (mut mx, mut my) = (x.clone(), y.clone());
+            let mut salts = std::collections::HashSet::new();
+            for i in 0..zx.len() {
+                let (fx, fy) = (zx.by_index_raw(i).unwrap(), zy.by_index_raw(i).unwrap());
+                let at = |f: &zip::read::ZipFile<_>| (f.name_raw().to_vec(), f.header_start(), f.data_start(), f.compressed_size());
+                assert_eq!(at(&fx), at(&fy), "level {level}, #{i}");
+                let (s, n) = (fx.data_start().unwrap() as usize, fx.compressed_size() as usize);
+                if fx.encrypted() {
+                    assert!(salts.insert(x[s..s + 16].to_vec()), "level {level}: salt used twice");
+                    assert_ne!(x[s..s + 16], y[s..s + 16]);
+                }
+                mx[s..s + n].fill(0);
+                my[s..s + n].fill(0);
+            }
+            assert_eq!(salts.len(), 205, "level {level}");
+            let first = mx.iter().zip(&my).position(|(a, b)| a != b);
+            assert_eq!(first, None, "level {level}: headers differ");
+        }
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    /// Both readers open every file with the password and none with a wrong one.
+    #[test]
+    fn aes_reads_back_with_both_readers() {
+        use zip::HasZipMetadata;
+        let b = base("aes-read");
+        let root = b.join("kaynak");
+        tree(&root);
+        let items = items(&root);
+        let (arch, plain) = (b.join("p.zip"), b.join("a.zip"));
+        let (mut p, c) = (|_| {}, || false);
+        write_aes_at(&items, &arch, 5, &mut ctx(&mut p, &c)).unwrap();
+        write(&items, File::create_new(&plain).unwrap(), &plain, 5, &mut ctx(&mut p, &c), false).unwrap();
+        let names = |a: &Path| {
+            let mut z = zip::ZipArchive::new(fs::File::open(a).unwrap()).unwrap();
+            (0..z.len()).map(|i| z.by_index_raw(i).unwrap().name().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&arch), names(&plain));
+
+        let mut za = zip::ZipArchive::new(fs::File::open(&arch).unwrap()).unwrap();
+        let mut files = 0;
+        for i in 0..za.len() {
+            let mut f = za.by_index_decrypt(i, PW.as_bytes()).unwrap();
+            let name = f.name().unwrap().to_string();
+            let on_disk = root.parent().unwrap().join(name.trim_end_matches('/'));
+            if f.is_dir() {
+                assert!(on_disk.is_dir(), "{name}");
+                continue;
+            }
+            assert_eq!(f.get_metadata().aes_settings().map(|a| a.0), Some(zip::AesMode::Aes256), "{name}");
+            let mut got = Vec::new();
+            f.read_to_end(&mut got).unwrap();
+            assert_eq!(got, fs::read(&on_disk).unwrap(), "{name}");
+            files += 1;
+        }
+        assert_eq!(files, 203);
+        for i in 0..za.len() {
+            // the 2-byte check value can pass a wrong password by chance; the MAC then fails
+            if let Ok(mut f) = za.by_index_decrypt(i, "gizli şifre".as_bytes()) {
+                assert!(f.is_dir() || f.read_to_end(&mut Vec::new()).is_err(), "#{i}");
+            }
+        }
+
+        let opts = |p: &str| crate::Options { password: Some(p.into()), ..Default::default() };
+        let e = crate::check_password(&arch, &opts("gizli şifre")).unwrap_err();
+        assert_eq!(e.downcast_ref::<crate::PasswordError>(), Some(&crate::PasswordError::Wrong));
+        let out = b.join("out");
+        assert!(crate::extract_with(&arch, &out, &opts("gizli şifre"), &mut |_| {}, &|| false).is_err());
+        crate::check_password(&arch, &opts(PW)).unwrap();
+        let listed = crate::list_with(&arch, &opts(PW)).unwrap();
+        assert_eq!(listed.len(), items.len());
+        assert!(listed.iter().all(|e| e.encrypted != e.is_dir), "{listed:?}");
+        let st = crate::extract_with(&arch, &out, &opts(PW), &mut |_| {}, &|| false).unwrap();
+        assert_eq!(st.files, 203);
+        for item in items.iter().filter(|i| !i.is_dir) {
+            assert_eq!(fs::read(out.join(&item.name)).unwrap(), fs::read(&item.path).unwrap(), "{}", item.name);
+        }
+        assert!(out.join("kaynak/alt klasör/boş").is_dir());
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn aes_cancel_stops_cleanly() {
+        let b = base("aes-cancel");
+        let root = b.join("kaynak");
+        tree(&root);
+        let arch = b.join("c.zip");
+        let n = std::cell::Cell::new(0);
+        let (mut p, c) = (|_| {}, || {
+            n.set(n.get() + 1);
+            n.get() > 20
+        });
+        let mut cx = ctx(&mut p, &c);
+        assert!(write_aes_at(&items(&root), &arch, 6, &mut cx).is_err());
+        assert!(cx.was_cancelled);
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    /// A file over 4 GiB (ZIP64) with small ones after it, past 4 GiB in the archive.
+    #[test]
+    #[ignore = "writes a 4 GiB archive"]
+    fn aes_zip64_past_4_gib() {
+        let b = base("aes-z64");
+        let root = b.join("kaynak");
+        fs::create_dir_all(root.join("sonra")).unwrap();
+        // zeros without writing them: NTFS reads past a file's written data as zeros
+        let big = (4u64 << 30) + 12_345;
+        fs::File::create(root.join("büyük.bin")).unwrap().set_len(big).unwrap();
+        for i in 0..20 {
+            fs::write(root.join(format!("sonra/f{i:02}.txt")), format!("satır {i}\n").repeat(i + 1)).unwrap();
+        }
+        let items = items(&root);
+        let arch = b.join("z64.zip");
+        let (mut p, c) = (|_| {}, || false);
+        write_aes_at(&items, &arch, 0, &mut ctx(&mut p, &c)).unwrap();
+        assert!(fs::metadata(&arch).unwrap().len() > 4 << 30);
+
+        let mut za = zip::ZipArchive::new(fs::File::open(&arch).unwrap()).unwrap();
+        assert_eq!(za.len(), items.len());
+        for item in items.iter().filter(|i| !i.is_dir) {
+            let mut f = za.by_name_decrypt(&item.name, PW.as_bytes()).unwrap();
+            if item.size == big {
+                assert_eq!(f.size(), big);
+                // to the end, where the CRC and the MAC are checked
+                assert_eq!(io::copy(&mut f, &mut io::sink()).unwrap(), big);
+            } else {
+                assert!(f.header_start() > 4 << 30, "{}", item.name);
+                let mut got = Vec::new();
+                f.read_to_end(&mut got).unwrap();
+                assert_eq!(got, fs::read(&item.path).unwrap(), "{}", item.name);
+            }
+        }
+        let opts = crate::Options { password: Some(PW.into()), only: vec!["kaynak/sonra".into()], ..Default::default() };
+        let out = b.join("out");
+        let st = crate::extract_with(&arch, &out, &opts, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(st.files, 20);
+        for item in items.iter().filter(|i| !i.is_dir && i.size != big) {
+            assert_eq!(fs::read(out.join(&item.name)).unwrap(), fs::read(&item.path).unwrap(), "{}", item.name);
+        }
         let _ = fs::remove_dir_all(&b);
     }
 }

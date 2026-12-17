@@ -50,6 +50,7 @@ mod timeconv;
 mod edit;
 mod iso;
 mod own;
+mod pardeflate;
 mod parwrite;
 mod rar;
 mod volume;
@@ -633,11 +634,44 @@ pub fn list(path: &Path) -> Result<Vec<ArchiveEntry>> {
 /// [`list`] with options (password). Zip names are never encrypted, so a zip lists without a
 /// password; a 7z with encrypted headers fails with [`PasswordError`] when none / a wrong one is given.
 pub fn list_with(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
+    list_stored(path, opts).map(without_dot_root)
+}
+
+/// Drops the leading "./" of member names, and the bare "./" root entry. Windows' `tar -a -cf x.zip .` writes a zip whose every
+/// name begins with "./", as tar does: the tar listing dropped it, the zip and 7z listings did not, so such a zip opened as a
+/// lone folder named "." (upstream 1e1a1f22; extraction and editing already skip "." in a name).
+fn without_dot_root(entries: Vec<ArchiveEntry>) -> Vec<ArchiveEntry> {
+    entries
+        .into_iter()
+        .filter_map(|mut e| {
+            let mut name = e.path.as_str();
+            while let Some(rest) = name.strip_prefix("./").or_else(|| name.strip_prefix(".\\")) {
+                name = rest;
+            }
+            if name.is_empty() || name == "." {
+                return None;
+            }
+            if name.len() != e.path.len() {
+                e.path = name.to_string();
+            }
+            Some(e)
+        })
+        .collect()
+}
+
+/// [`list_with`] with the names as the archive stores them.
+fn list_stored(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
     let kind = kind_of(path).with_context(|| format!("Desteklenmeyen arşiv türü: {}", path.display()))?;
+    // opened once: each open reads the archive's whole directory (upstream f1ee136b)
+    let opened = match kind {
+        Kind::Zip => rarchive::Archive::open(path).ok(),
+        Kind::SevenZ => own_archive(path, opts)?,
+        _ => None,
+    };
     match kind {
-        Kind::Zip if rarchive::Archive::open(path).is_ok() => {
+        Kind::Zip if opened.is_some() => {
             // our own reader lists anything with a readable directory (split sets too)
-            let a = rarchive::Archive::open(path).map_err(own::map_err)?;
+            let a = opened.unwrap();
             Ok(a.entries()
                 .iter()
                 .map(|e| ArchiveEntry {
@@ -666,7 +700,7 @@ pub fn list_with(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
             }
             Ok(out)
         }
-        Kind::SevenZ if own_archive(path, opts)?.is_some() => Ok(own_entries(&own_archive(path, opts)?.unwrap())),
+        Kind::SevenZ if opened.is_some() => Ok(own_entries(opened.as_ref().unwrap())),
         Kind::SevenZ => {
             let ar = open_7z_archive(path, opts)?;
             Ok(ar
@@ -744,8 +778,10 @@ pub fn list_with(path: &Path, opts: &Options) -> Result<Vec<ArchiveEntry>> {
 /// (central directory only); 7z: encrypted header or an AES coder. Other formats: `false`.
 pub fn needs_password(path: &Path) -> Result<bool> {
     let kind = kind_of(path).with_context(|| format!("Desteklenmeyen arşiv türü: {}", path.display()))?;
+    // (upstream f1ee136b: the 7z probe opened the archive up to three times; each open reads the whole header)
+    let opened = if kind == Kind::Zip { own_zip(path, &Options::default()) } else { None };
     match kind {
-        Kind::Zip if own_zip(path, &Options::default()).is_some() => Ok(own_zip(path, &Options::default()).unwrap().needs_password()),
+        Kind::Zip if opened.is_some() => Ok(opened.unwrap().needs_password()),
         Kind::Zip => {
             let mut za = zip::ZipArchive::new(BufReader::new(open_source(path)?)).context("Zip dosyası okunamadı")?;
             for i in 0..za.len() {
@@ -755,14 +791,14 @@ pub fn needs_password(path: &Path) -> Result<bool> {
             }
             Ok(false)
         }
-        Kind::SevenZ if matches!(rarchive::Archive::open(path), Err(rarchive::Error::NeedPassword)) => Ok(true),
-        Kind::SevenZ if own_archive(path, &Options::default()).ok().flatten().is_some() => {
-            Ok(own_archive(path, &Options::default())?.unwrap().needs_password())
-        }
-        Kind::SevenZ => match open_7z_archive(path, &Options::default()) {
-            Ok(ar) => Ok(sz_is_encrypted(&ar)),
-            Err(e) if e.downcast_ref::<PasswordError>().is_some() => Ok(true),
-            Err(e) => Err(e),
+        Kind::SevenZ => match rarchive::Archive::open(path) {
+            Err(rarchive::Error::NeedPassword) => Ok(true),
+            Ok(a) if a.can_extract() => Ok(a.needs_password()),
+            _ => match open_7z_archive(path, &Options::default()) {
+                Ok(ar) => Ok(sz_is_encrypted(&ar)),
+                Err(e) if e.downcast_ref::<PasswordError>().is_some() => Ok(true),
+                Err(e) => Err(e),
+            },
         },
         Kind::Rar => rar::needs_password(path),
         _ => Ok(false),
@@ -776,10 +812,11 @@ pub fn needs_password(path: &Path) -> Result<bool> {
 pub fn check_password(path: &Path, opts: &Options) -> Result<()> {
     let kind = kind_of(path).with_context(|| format!("Desteklenmeyen arşiv türü: {}", path.display()))?;
     match kind {
-        Kind::Zip if own_zip(path, opts).is_some() => {
-            own_zip(path, opts).unwrap().verify_password().map_err(own::map_err)
-        }
+        // each open reads the archive's whole directory: once here too (review fix on top of f1ee136b)
         Kind::Zip => {
+            if let Some(a) = own_zip(path, opts) {
+                return a.verify_password().map_err(own::map_err);
+            }
             let Some(pw) = opts.password.as_deref() else { return Err(PasswordError::Required.into()) };
             let mut za = zip::ZipArchive::new(BufReader::new(open_source(path)?)).context("Zip dosyası okunamadı")?;
             for i in 0..za.len() {
@@ -800,7 +837,12 @@ pub fn check_password(path: &Path, opts: &Options) -> Result<()> {
             Ok(())
         }
         Kind::Rar => rar::check_password(path, opts),
-        Kind::SevenZ if own_archive(path, opts)?.is_some() => own_archive(path, opts)?.unwrap().verify_password().map_err(own::map_err),
+        Kind::SevenZ => {
+            if let Some(a) = own_archive(path, opts)? {
+                return a.verify_password().map_err(own::map_err);
+            }
+            list_with(path, opts).map(|_| ())
+        }
         _ => list_with(path, opts).map(|_| ()),
     }
 }
@@ -2042,18 +2084,9 @@ fn feed<'a, 'b>(item: &Item, ctx: &'a mut CompressCtx<'b>) -> Result<Feed<'a, 'b
     Ok(Feed { file, ctx })
 }
 
-fn zip_put<W: Write + Seek>(
-    zw: &mut zip::ZipWriter<W>,
-    item: &Item,
-    level: u32,
-    password: Option<&str>,
-    ctx: &mut CompressCtx,
-) -> Result<()> {
+/// The options the `zip` crate writes `item` with, before any encryption.
+fn zip_options(item: &Item, level: u32) -> zip::write::SimpleFileOptions {
     use zip::write::SimpleFileOptions;
-    if (ctx.cancelled)() {
-        ctx.was_cancelled = true;
-        bail!("iptal");
-    }
     let method = if level == 0 { zip::CompressionMethod::Stored } else { zip::CompressionMethod::Deflated };
     let mut opts = SimpleFileOptions::default().compression_method(method);
     if level > 0 {
@@ -2064,10 +2097,27 @@ fn zip_put<W: Write + Seek>(
     }) {
         opts = opts.last_modified_time(dt);
     }
+    if !item.is_dir {
+        opts = opts.large_file(item.size >= 0xFFFF_0000);
+    }
+    opts
+}
+
+fn zip_put<W: Write + Seek>(
+    zw: &mut zip::ZipWriter<W>,
+    item: &Item,
+    level: u32,
+    password: Option<&str>,
+    ctx: &mut CompressCtx,
+) -> Result<()> {
+    if (ctx.cancelled)() {
+        ctx.was_cancelled = true;
+        bail!("iptal");
+    }
+    let opts = zip_options(item, level);
     if item.is_dir {
         zw.add_directory(item.name.clone(), opts)?;
     } else {
-        opts = opts.large_file(item.size >= 0xFFFF_0000);
         if let Some(pw) = password {
             let opts = opts.with_aes_encryption(zip::AesMode::Aes256, pw);
             zw.start_file(item.name.clone(), opts)?;
@@ -2083,15 +2133,10 @@ fn zip_put<W: Write + Seek>(
 
 fn write_zip(items: &[Item], file: File, part: &Path, level: u32, password: Option<&str>, ctx: &mut CompressCtx) -> Result<()> {
     // our parallel writer; a password needs WinZip AES from the zip crate
-    if password.is_none() {
-        return zipwrite::write(items, file, part, level, ctx, false);
+    match password {
+        None => zipwrite::write(items, file, part, level, ctx, false),
+        Some(pw) => zipwrite::write_aes(items, file, part, level, pw, ctx),
     }
-    let mut zw = zip::ZipWriter::new(BufWriter::with_capacity(CHUNK, file));
-    for item in items {
-        zip_put(&mut zw, item, level, password, ctx)?;
-    }
-    zw.finish()?.flush()?;
-    Ok(())
 }
 
 fn sz_content_methods(level: u32, password: Option<&str>) -> Vec<sevenz_rust2::EncoderConfiguration> {
@@ -2283,7 +2328,7 @@ fn write_tar(items: &[Item], file: File, ctx: &mut CompressCtx) -> Result<()> {
 }
 
 fn write_tar_gz(items: &[Item], file: File, level: u32, ctx: &mut CompressCtx) -> Result<()> {
-    let enc = flate2::write::GzEncoder::new(BufWriter::with_capacity(CHUNK, file), flate2::Compression::new(level.min(9)));
+    let enc = pardeflate::ParGz::new(BufWriter::with_capacity(CHUNK, file), level.min(9))?;
     let mut tb = tar::Builder::new(enc);
     for item in items {
         tar_put(&mut tb, item, ctx)?;
@@ -2653,6 +2698,11 @@ mod tests {
             assert_eq!(fs::read_dir(&other).unwrap().count(), 0, "linked folder changed: {arch:?}");
             assert!(result.is_err(), "{arch:?}");
         }
+        // so do a solid 7z's small members (written by the pool)
+        let sz = solid_7z(&out, &[("nested/sub/s.txt".into(), b"7z1".to_vec()), ("nested/sub/t.txt".into(), b"7z2".to_vec())]);
+        let result = extract(&sz, &dest, &mut |_| {}, &|| false);
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 0, "linked folder changed (7z)");
+        assert!(result.is_err(), "7z wrote through the link");
         #[cfg(windows)]
         fs::remove_dir(&link).unwrap();
         #[cfg(unix)]
@@ -4260,6 +4310,117 @@ mod tests {
         assert!(!l.iter().any(|p| p.ends_with("kendi.zip")), "{l:?}");
         assert!(l.iter().any(|p| p == "proje/sub/b.txt"), "{l:?}");
         let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// Packs `files` into one solid 7z (its small members are written by the pool).
+    fn solid_7z(out: &Path, files: &[(String, Vec<u8>)]) -> PathBuf {
+        let src = out.join("src");
+        for (name, data) in files {
+            let p = src.join(name);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, data).unwrap();
+            File::options().write(true).open(&p).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)).unwrap();
+        }
+        let top: Vec<PathBuf> = fs::read_dir(&src).unwrap().map(|e| e.unwrap().path()).collect();
+        let arch = out.join("solid.7z");
+        compress(&top, &arch, Format::SevenZ, 1, &mut |_| {}, &|| false).unwrap();
+        assert!(rarchive::Archive::open(&arch).unwrap().is_solid());
+        arch
+    }
+
+    #[test]
+    fn a_solid_7z_gives_every_file_its_content_date_and_a_free_name() {
+        let out = tmp("solid-all");
+        let mut files: Vec<(String, Vec<u8>)> = (0..300).map(|i| (format!("d{}/f{i}.txt", i % 7), format!("file {i} ").repeat(i).into_bytes())).collect();
+        files.push(("d1/big.bin".into(), (0..5_000_000u32).map(|i| (i % 253) as u8).collect()));
+        let arch = solid_7z(&out, &files);
+        let dest = out.join("dest");
+        for old in ["d3/f10.txt", "d1/big.bin"] {
+            fs::create_dir_all(dest.join(old).parent().unwrap()).unwrap();
+            fs::write(dest.join(old), b"was here").unwrap();
+        }
+        let st = extract(&arch, &dest, &mut |_| {}, &|| false).unwrap();
+        assert_eq!((st.files, st.bytes, st.renamed), (301, files.iter().map(|f| f.1.len() as u64).sum(), 2));
+        for (name, data) in &files {
+            let got = match name.as_str() {
+                "d3/f10.txt" => dest.join("d3/f10 (2).txt"),
+                "d1/big.bin" => dest.join("d1/big (2).bin"),
+                n => dest.join(n),
+            };
+            assert!(fs::read(&got).unwrap() == *data, "{name}");
+            assert_eq!(fs::metadata(&got).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(), 1_700_000_000, "{name}");
+        }
+        assert_eq!(fs::read(dest.join("d3/f10.txt")).unwrap(), b"was here");
+        assert_eq!(fs::read(dest.join("d1/big.bin")).unwrap(), b"was here");
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn a_limit_a_failed_write_and_a_cancel_stop_a_solid_7z() {
+        let out = tmp("solid-stop");
+        let arch = solid_7z(&out, &[("a/one.bin".into(), vec![0; 3 << 20]), ("b/two.bin".into(), vec![1; 3 << 20])]);
+        let opts = Options { max_bytes: Some(4 << 20), ..Default::default() };
+        let err = extract_with(&arch, &out.join("capped"), &opts, &mut |_| {}, &|| false).unwrap_err();
+        assert!(format!("{err:#}").contains("büyük"), "{err:#}");
+        // a folder can't be made where a file is: the path check in begin fails on the second member
+        // (b/two.bin) before the pool sees it
+        let blocked = out.join("blocked");
+        fs::create_dir_all(&blocked).unwrap();
+        fs::write(blocked.join("b"), b"a file").unwrap();
+        let opts = Options { only: vec!["a/one.bin".into(), "b/two.bin".into()], ..Default::default() };
+        let err = extract_with(&arch, &blocked, &opts, &mut |_| {}, &|| false).unwrap_err();
+        assert!(format!("{err:#}").contains("Klasör açılamadı"), "{err:#}");
+        let dest = out.join("cancelled");
+        let err = extract(&arch, &dest, &mut |_| {}, &|| true).unwrap_err();
+        assert!(err.downcast_ref::<Cancelled>().is_some(), "{err:#}");
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn a_zip_whose_names_begin_with_dot_slash_lists_its_items_not_a_dot_folder() {
+        // what Windows' `tar -a -c -f x.zip .` writes
+        let out = tmp("dotroot");
+        let arch = out.join("nokta.zip");
+        {
+            let mut zw = zip::ZipWriter::new(File::create(&arch).unwrap());
+            let o = zip::write::SimpleFileOptions::default();
+            zw.add_directory("./", o).unwrap();
+            zw.start_file("./a.txt", o).unwrap();
+            zw.write_all(b"a").unwrap();
+            zw.add_directory("./sub/", o).unwrap();
+            zw.start_file("./sub/b.txt", o).unwrap();
+            zw.write_all(b"b").unwrap();
+            zw.finish().unwrap();
+        }
+        let names: Vec<String> = list(&arch).unwrap().into_iter().map(|e| e.path.trim_end_matches('/').to_string()).collect();
+        assert_eq!(names, ["a.txt", "sub", "sub/b.txt"]);
+        // a listed name is what extraction takes
+        let dest = out.join("hedef");
+        let o = Options { only: vec!["sub/b.txt".into()], ..Default::default() };
+        extract_with(&arch, &dest, &o, &mut |_| {}, &|| false).unwrap();
+        assert_eq!(fs::read(dest.join("sub").join("b.txt")).unwrap(), b"b");
+        assert!(!dest.join("a.txt").exists());
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    /// A 7z with only its content encrypted (7-Zip without "Encrypt file names"): the names list
+    /// without a password, marked encrypted, and the probe asks for one.
+    #[test]
+    fn sevenz_content_only_encrypted() {
+        let out = tmp("7zcontent");
+        let arch = out.join("c.7z");
+        let mut sw = sevenz_rust2::ArchiveWriter::create(&arch).unwrap();
+        sw.set_content_methods(sz_content_methods(5, Some("gizli")));
+        sw.set_encrypt_header(false);
+        sw.push_archive_entry(sevenz_rust2::ArchiveEntry::new_file("a.txt"), Some(&b"merhaba"[..])).unwrap();
+        sw.finish().unwrap();
+        assert!(needs_password(&arch).unwrap());
+        let l = list(&arch).unwrap();
+        assert!(l.iter().any(|e| e.path == "a.txt" && e.encrypted), "{l:?}");
+        assert!(check_password(&arch, &Options::default()).is_err());
+        assert!(check_password(&arch, &Options { password: Some("gizli".into()), ..Default::default() }).is_ok());
+        let _ = fs::remove_dir_all(&out);
     }
 
     #[test]

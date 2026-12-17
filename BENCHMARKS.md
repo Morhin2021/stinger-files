@@ -1275,3 +1275,59 @@ started on that profile (index + `.rfpos`): loaded 50 200 entries, caught up 0 f
 Not measured: other filesystems (the non-journal no-rewrite path is covered by the unit test
 `an_unchanged_index_with_no_journal_is_not_written_again` only), a failed whole save, the content-hash
 cost at millions of entries, Windows 10, ARM64, full regression (deferred to the end of SF-029).
+
+## SF-029-E — parallel AES ZIP, solid 7z writes, parallel Deflate (2026-12-17)
+
+Conditions: Windows 11 build 26200, Ryzen 9 9900X3D (12 cores / 24 threads), 173.8 GB free, no
+other heavy work from this session; the user's running instance (PID 18860) untouched and not
+counted. Temporary example `crates/rf-archive/examples/bench_e.rs` (not committed), data and output
+in `%TEMP%\opencode\SF029E\bench`. "Before" = the same example built from `git archive 1fb4f07b`
+(SF-029-D) in a separate target directory; "after" = the final working tree. One process at a time.
+
+Input sets (identical for both sides): an AES-256 ZIP of 10 000 text files (6 000 B each,
+60 000 000 B, 20 folders, level 5, password `bench sifre`), compressed and extracted; a solid 7z of
+5 000 text files (4 000 B each, 20 000 000 B, 10 folders, level 1, prepared once and reused),
+extracted; one 96 MiB text file to TAR.GZ (level 5); one 96 MiB xorshift-random file to a streamed
+ZIP (level 5; above the 64 MiB in-memory threshold). Extraction of every output was checked against
+the source bytes.
+
+| Case (one run; before = range of 2, after = run 4; full ranges in the text) | Before | After |
+|---|---|---|
+| AES ZIP 10 000 files, compress | 6.90–6.93 s | 0.92 s (0.91–0.92 in the three runs with an idle machine) |
+| AES ZIP extract | 1.88–2.22 s | 2.14 s (1.46–2.14; one busy-machine run 3.49 s) |
+| TAR.GZ 96 MiB text, compress | 0.86–1.00 s | 0.080 s (0.080–0.122 in four runs) |
+| Streamed ZIP 96 MiB random, compress | 1.68–2.08 s | 0.134 s (0.130–0.145) |
+| Solid 7z 5 000 files, extract | 2.98–3.82 s | 1.24 s (1.16–1.24; one busy-machine run 2.65 s) |
+| Whole run (wall clock) | 18.06 / 19.32 s | 9.46 s (clean runs 8.09–9.46; two busy-machine runs 14.13 / 16.13) |
+| CPU (user + system, process) | 24.50–24.72 s | 27.77 s (clean runs 26.00–27.77) |
+| Peak working set | 200.0–200.1 MB | 218.5 MB (pre-review build 221.5–222 MB) |
+| AES archive | 18 113 954 B | 18 113 954 B |
+| TAR.GZ archive | 26 906 897 B | 26 889 930–26 889 941 B |
+| Streamed ZIP archive | 100 694 171 B | 100 695 059 B |
+
+Four after runs; the extra CPU with much less wall time is the parallel threads. Runs 1 and 3 ran
+while other work used the machine (their verify-only phases, pure read/hash, were 3–4× slower than
+run 2's), so their phase times are excluded from the ranges but counted in the whole-run range; the
+before runs were both clean. Peak working set was sampled every 100 ms during run 4. The after figure
+is ~18 MB above before: `ParDeflate` holds `ahead = 2 × threads` blocks plus the blocks being
+compressed and the sealed AES entries waiting to be merged; it is bounded by the thread count, not by
+the size of the input.
+
+Content checks (`%TEMP%\opencode\SF029E\verify.py`, tree hash over every file's relative path, size
+and SHA-256): AES source, before and after `a88de683eb8d27c5a0941d654ace0332f89fbb93a8090a10901c022cfd2a54dc`
+(10 000 files, 60 000 000 B) — MATCH; solid source, before and after
+`2be5562d621cdc6f972f8f561ca66dc10db10d2814319fafffd7900acf2ae385` (5 000 files, 20 000 000 B) —
+MATCH; TAR.GZ content `4db0d0c88ae4bb1f16230c39691dc4700af44481fb7b50425b4ffff3c5e08720`
+(100 663 296 B) — MATCH; streamed ZIP content
+`efb59d4582f706a73ff953883fc6d45089165b550b3a794f00dcfb5429f9097c` (100 663 296 B) — MATCH.
+The archive files themselves differ between before and after, and between after runs: AES salts are
+random, and `ParDeflate`'s reuse of a zlib-rs `Compress` (`reset` + `set_dictionary`) gives an
+alternative valid encoding for some blocks depending on what that worker compressed before (probe:
+fresh vs reused encoder differ in blocks 28, 70 and 91 of 96; each mode is deterministic, the
+decompressed bytes and CRC-32 are identical). Three TAR.GZ runs gave 26 889 930 B, one 26 889 941 B;
+the pre-review build gave 26 889 936/937 B. `big.zip` was 100 695 059 B in every after run.
+
+Not measured: Windows 10, ARM64, other filesystems, a solid 7z with members above 4 MiB (the old
+direct path), encrypted split archives (`write_zip_encrypted_split` stays sequential), `ParDeflate`
+at 32 threads, external unpackers (WinRAR/7-Zip) on the parallel streams, full regression (deferred
+to the end of SF-029).

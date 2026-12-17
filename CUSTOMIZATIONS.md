@@ -1871,3 +1871,150 @@ the content-hash cost at millions of entries (only the 50 000-file fixture was m
 regression (deferred to the end of SF-029).
 
 **Next step.** SF-029-E not started; full regression and push at the end of SF-029.
+
+## SF-029-E — parallel AES ZIP, solid 7z writes, parallel Deflate, one archive open; a `./` listing (local)
+
+Upstream `f1ee136b`, `1e1a1f22`, `d29e62f5`, `d966f519`, `9e08b08e`, adapted to the fork (base
+v1.1.3, HEAD `1fb4f07b` before this change; follows SF-029-D). Keeps the SF-024-C junction checks,
+the SF-025 split/limit writers, the SF-028 export path and the fork's updater rules (SF-003/SF-004).
+No new dependency (`flate2` was already used), no `Cargo.lock` change, no `cargo fmt`, no workflows.
+
+**Cause.** Five unrelated single-thread costs in the archive code: (1) listing an archive opened it
+more than once (every open reads the whole directory; a 7z header three times in `needs_password`);
+(2) a ZIP made by Windows' `tar -a -c -f x.zip .` names every member `./…` and listed as a lone
+folder named `.`; (3) an encrypted ZIP ran WinZip AES key derivation and Deflate one file at a time
+in the `zip` crate; (4) a solid 7z decodes on one thread, but extraction then created, wrote,
+stamped and closed every small member one by one on that same thread; (5) TAR.GZ and a big ZIP file
+were Deflated on one thread while the other cores idled.
+
+**Fix (fork adaptations).**
+- `crates/rf-archive/src/lib.rs`: `list_with` = `list_stored(...).map(without_dot_root)`;
+  `without_dot_root` drops repeated leading `./` and `.\` and a bare `.`/empty name (upstream
+  `1e1a1f22`), for ZIP and 7z as well as tar (tar's listing already trimmed `./`). `list_stored`
+  opens a ZIP via `rarchive::Archive::open(path).ok()` once and a 7z via `own_archive(path, opts)?`
+  once; `needs_password` opens a ZIP once and a 7z once (`rarchive::Error::NeedPassword` = true,
+  `Ok(a) if a.can_extract()` = `a.needs_password()`, otherwise the old `open_7z_archive` fallback)
+  (upstream `f1ee136b`). A review fix completes the same rule for `check_password`: it now opens a
+  ZIP / 7z once too (upstream left it opening twice).
+- `crates/rf-archive/src/zipwrite.rs`: `zip_options(item, level)` is the old body of `zip_put`, so
+  the parallel sealer and the sequential writer make identical headers; `write_zip` takes the
+  existing `zipwrite::write` when there is no password and the new `zipwrite::write_aes` otherwise
+  (`d29e62f5`). `Pool<'a, T>` is now generic over `work: &dyn Fn(&Item) -> Result<T> + Sync`, so
+  `write`/`write_split` hand it `pack` and `write_aes` hands it `seal`. `seal` writes one small
+  file as a one-entry AES-256 ZIP in memory (a salt of its own per file), reading at most
+  `item.size + 1` bytes and calling `check_source` (a file growing after the walk cannot bypass
+  the pool's reservation); the writer thread merges each sealed archive in item order through
+  `merge_archive(zip::ZipArchive::new(Cursor::new(one)))`, releases the reservation, adds to
+  `ctx.done` and emits progress. Directories and files above `IN_MEMORY` keep the sequential
+  `zip_put` (directories are not encrypted); `pool.shutdown()` runs on success, error and cancel;
+  `zw.finish()?.flush()` ends the file. The fork's `write_zip_encrypted_split` and
+  `edit.rs::rewrite_zip` keep the sequential `zip_put` (upstream `d29e62f5` changed only
+  `write_zip`), which now uses `zip_options`. Review fixes: `write_aes` sets `ctx.current` for
+  every item and emits once for directories / non-pooled items as `write` does, and the pool's
+  reservation includes a fixed allowance per waiting entry (`size × 2 + size/512 + 4096`) so a
+  million empty files cannot fill `done` past `BUDGET`.
+- `crates/rf-archive/src/own.rs`: `DiskSink` gained `pool: Option<&parwrite::ParWriter>` and
+  `small: Option<SmallFile>` (`wanted`, `mtime`, declared `size`, `data`). In `begin`, after the
+  SF-024-C `extraction_target` check (junctions and existing non-folders still refused) and after
+  the directory branch, a non-link member no bigger than `parwrite::SMALL` (4 MiB) is queued
+  instead of written: `current` is recorded, the buffer pre-sized, and `data` collects it while
+  counting progress and `max_bytes`; a review guard stops with `too_big` if a decoder ever reports
+  more than the header's size. `end` submits the buffer to the pool. `extract` validates every
+  name first, counts small non-link wanted members (review fix: links are skipped in `begin` and
+  no longer start a pool), and creates `ParWriter::new(parwrite::threads().min(small))` only for
+  `a.is_solid() && small > 1`; the decoder runs on `a.extract_parallel(rarchive::threads(), …)`,
+  `pool.abandon()` runs when the decoder failed, and `pool.finish()` adds its stats or records
+  its error and turns the result into an error (upstream `d966f519`). The `Drop` for a directly
+  written member still removes a partial file.
+- `crates/rf-archive/src/pardeflate.rs` (new, upstream `9e08b08e`): `ParDeflate` cuts the input
+  into 64 KiB blocks in tests and 1 MiB otherwise, primes each with the previous 32 KiB, ends it
+  with a sync flush (the last with `Finish`), compresses blocks on a thread pool
+  (`BLOCK = if cfg!(test) { 64 KiB } else { 1 MiB }`, `ahead = 2 × threads`), writes them back in
+  order, and joins the workers in `Drop`; `ParGz` writes the same gzip header as `flate2` and a
+  CRC-32/ISIZE trailer. `write_tar_gz` uses `ParGz::new(BufWriter::with_capacity(CHUNK, file),
+  level.min(9))?`, and `stream_big` (a ZIP file above `IN_MEMORY`, no password) writes through
+  `ParDeflate` when level > 0. Comment added on the one accepted quirk: zlib-rs reusing a
+  `Compress` with `reset()` can encode some blocks a little differently depending on what that
+  worker compressed before, so the output bytes and an archive's size vary by a few bytes between
+  runs; the unpacked bytes and CRC are the same (measured, see `BENCHMARKS.md`).
+
+**Files (4).** `crates/rf-archive/src/lib.rs`, `crates/rf-archive/src/own.rs`,
+`crates/rf-archive/src/zipwrite.rs`, `crates/rf-archive/src/pardeflate.rs` (new). Temporary
+measurement example `crates/rf-archive/examples/bench_e.rs` was deleted before the commit.
+
+**Tests (2026-12-17, offline, locked).** `cargo check -p rf-archive --lib --tests` exit 0 (only the
+pre-existing `natord` unused-dependency warning). `cargo test -p rf-archive --lib --offline
+--locked -- --test-threads=1`: 110 passed, 0 failed, 4 ignored. New: `zipwrite::tests::
+aes_is_what_the_zip_crate_writes_alone` (the same items and password written by `write_aes` and by
+the sequential `zip_put` at levels 0/5/9 — 205 encrypted entries including a big streamed file
+between small ones — compare byte for byte once the encrypted data areas are zeroed; salts are
+unique; the sequential path is not reused), `aes_reads_back_with_both_readers`,
+`aes_cancel_stops_cleanly`, `aes_zip64_past_4_gib` (ignored; run in release: ok in 11.52 s, and
+again on the final code in 12.39 s);
+`tests::a_solid_7z_gives_every_file_its_content_date_and_a_free_name` (301 files, the 5 MB member
+written directly, 300 small ones through the pool: content, sizes, dates, two free names, existing
+files untouched), `a_limit_a_failed_write_and_a_cancel_stop_a_solid_7z` (limit, a folder blocked
+by a file at the second member's path check, cancel before the first member: no files), the
+solid-7z block appended to `extraction_rejects_existing_linked_directories` (a junction inside
+the destination still stops it, the other folder is untouched), `a_zip_whose_names_begin_with_dot_slash_lists_its_items_not_a_dot_folder`
+(listing and extraction through `Options::only`), `sevenz_content_only_encrypted` (plus review
+assertions: `check_password` refuses no password and accepts the right one); `pardeflate` unit
+tests: one inflater reads the parallel blocks as one stream, the blocks lose almost nothing against
+one encoder, a gzip file reads back with its checksum, dropping a writer half way stops its
+threads. The AES tests were adapted to the fork's `write_aes(items, File, …)` signature. Full
+regression is deferred to the end of SF-029.
+
+**Measurements (2026-12-17, Windows 11 build 26200, Ryzen 9 9900X3D 12C/24T, temporary example
+`bench_e` (not committed), identical input and output directories in `%TEMP%\opencode\SF029E\bench`;
+"before" = example built from `git archive 1fb4f07b` in a separate target directory, "after" =
+example from the final working tree; details and table in `BENCHMARKS.md`).** Sets: an AES-256 ZIP
+of 10 000 text files (6 000 B each, 60 000 000 B, level 5, password `bench sifre`) compressed and
+extracted; a solid 7z of 5 000 files (4 000 B each, 20 000 000 B, level 1) extracted; one 96 MiB
+text file as TAR.GZ (level 5); one 96 MiB random file as a streaming ZIP (level 5).
+- Encrypted ZIP compression 6.90–6.93 s before → 0.91–0.92 s after (7.4×); its extraction
+  1.88–2.22 s → 1.46–2.14 s (one run on a busy machine 3.49 s). TAR.GZ 0.86–1.00 s → 0.080–0.122 s (two of four runs 0.080–0.081 s,
+  10×); the big streamed ZIP 1.68–2.08 s → 0.13–0.15 s (13–15×); solid 7z extraction 2.98–3.82 s
+  → 1.16–1.24 s (2.5–3×; one of four runs 2.65 s while the machine was busy). Whole
+  measured run 18.06 / 19.32 s before → 8.09 / 9.46 s after; CPU 24.50–24.72 s → 26.00–27.77 s
+  (more CPU in much less wall time); peak working set 200.0–200.1 MB → 218.5 MB (measured run 4;
+  221.5–222 MB on the pre-review build).
+- Every extracted tree was checked by SHA-256 against the source and against the before run:
+  AES 10 000 files / 60 000 000 B `a88de683…a54dc`, solid 5 000 / 20 000 000 B `2be5562d…e385`,
+  TAR.GZ content `4db0d0c8…08720`, big ZIP content `efb59d45…f9097c` — all MATCH. Archive hashes
+  differ between runs (AES salts are random; the Deflate bytes of TAR.GZ vary by a few bytes and
+  `big.zip` by 888 bytes against the old single-threaded writer) while the content and CRCs match.
+  TAR.GZ size 26 906 897 before → 26 889 930–26 889 941 after (three final runs 26 889 930, one
+  26 889 941; the pre-review build 26 889 936/937); `big.zip` 100 694 171 → 100 695 059.
+
+**Release.** `cargo build --offline --locked --release -p rf-app --bin stingerfiles -j 2` (exit 0,
+only pre-existing warnings; built once after the review fixes), `target\release\stingerfiles.exe`
+59 759 104 bytes, SHA-256 `FB04845379EBBC1A9C577DBBA43D200C349EACF3A5AF376BEF33DE4C3AA092A2`. Not installed; no push.
+
+**Review.** One round of independent read-only static review (non-empty report; it had no shell, so
+it did not run tests or read the upstream patches; its file:line findings were checked here).
+Findings and resolutions: (1) major, hypothesis — `SmallFile.data` could grow past its declared
+size in a crafted solid 7z; checked `rarchive` 0.1.0: `begin_file` fixes `file_end = start + size`,
+`finish_file` drops excess and the stored path reads exactly `size`, so it is not reachable; a
+defensive bound in `data()` now fails instead of trusting that; (2) minor — `ParDeflate` output is
+not byte-stable across runs; accepted (zlib-rs reset/reuse gives alternative valid encodings;
+probe: fresh vs reused `Compress` differ in blocks 28, 70 and 91 of 96, each mode deterministic,
+unpacked bytes and CRC identical) and documented in the code, not changed; (3) `write_aes` skipped
+`ctx.current`/`emit` for directories; fixed; (4) `check_password` still opened an archive twice;
+fixed; (5) links counted as pool candidates; fixed; (6) `list_stored` opens a ZIP without the
+password/`can_extract` filter; kept on purpose (split sets and the fork's own reader; the comment
+says so) and names are normalised the same way; (7) pool reservation ignored per-entry overhead;
+fixed with the fixed allowance; (8) a wrong test comment (now: the path check fails on the second
+member, before the pool); (9) test gaps: `check_password` assertions added, the ignored 4 GiB AES
+ZIP64 test was run (also again on the final code, 12.39 s), a 7z `./` test was not added (upstream's test covers ZIP only), and no determinism test is added because the variation is legitimate;
+(10) documentation (this entry); (11) encrypted split archives and encrypted big files stay
+sequential — parity with upstream `d29e62f5`, which also changed only `write_zip`.
+
+**Not verified.** Windows 10 (this machine is Windows 11); ARM64 build; external unpackers
+(WinRAR/7-Zip) on a multi-block `ParDeflate` stream (only `flate2` and the project's own tar/ZIP
+readers were used to read the produced archives); a solid 7z with
+members above 4 MiB (they keep the old direct path); memory of `ParDeflate` at 32 threads (it is
+bounded by `ahead = 2 × threads`, not by the input size, but only this 24-thread machine was
+measured); encrypted split archives through `write_zip_encrypted_split` (unchanged, sequential);
+full regression (deferred to the end of SF-029).
+
+**Next step.** SF-029-F not started; full regression and push at the end of SF-029.
