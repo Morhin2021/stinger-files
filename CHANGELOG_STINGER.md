@@ -520,3 +520,15 @@ on top.
   `20261218-140142-6914397`); installed files match the Release by SHA-256, profiles and shortcut
   unchanged before launch, launch check `starts` 107→108 with 0 `ERROR` lines and the new dialog DLL
   registered in a new cache folder. Not pushed.
+
+- SF-031-A.1 (local): the Recycle Bin's own deletion no longer opens the Windows shell's "Deleting" progress
+  window (about 50 of them appeared while emptying ~40 579 items, stealing focus): `delete_pidls` now uses
+  `FOF_SILENT` (with `FOF_NOCONFIRMATION`, `FOF_NOERRORUI`, and `FOFX_SHOWELEVATIONPROMPT` so a needed
+  elevation prompt still shows); our confirmation, progress line and Cancel stay. A shell progress sink
+  (`BinSink`) reports each deleted item and ticks inside a running 256-item batch (throttled to 100 ms) so the
+  progress line moves during a long first batch (plus a pulsing icon in the page header), resets the wait's
+  inactivity limit, and aborts the running batch on Cancel/timeout instead of waiting for the batch to end.
+  Progress never goes backwards; an aborted batch is a cancel, not an error and not retried item by item.
+  Probe: old flags showed the shell's `OperationStatusWindow` for 3.8 s on synthetic folders, new flags 0
+  visible windows with the same deletion result; real bin untouched. Docs: `CUSTOMIZATIONS.md` SF-031-A.1,
+  `BENCHMARKS.md` SF-031-A.1.

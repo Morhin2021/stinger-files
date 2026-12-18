@@ -2,22 +2,26 @@
 //! Blocking + COM: call off the UI thread.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{E_UNEXPECTED, HWND, PROPERTYKEY, S_OK};
+use windows::Win32::Foundation::{E_ABORT, E_UNEXPECTED, HWND, PROPERTYKEY, S_OK};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::Common::{ITEMIDLIST, STRRET};
 use windows::Win32::System::SystemServices::{SFGAO_FOLDER, SFGAO_STREAM};
 use windows::Win32::System::Variant::{PSTF_UTC, VARIANT, VariantToFileTime, VariantToStringAlloc, VariantToUInt64};
 use windows::Win32::UI::Shell::{
-    CMF_NORMAL, CMINVOKECOMMANDINFO, FOLDERID_RecycleBinFolder, IContextMenu, IEnumIDList, IShellFolder2,
-    KF_FLAG_DEFAULT, SHBindToObject, SHCONTF_FOLDERS, SHCONTF_INCLUDEHIDDEN, SHCONTF_NONFOLDERS,
-    SHEmptyRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHGDN_FORPARSING, SHGDN_NORMAL,
-    FOF_NOCONFIRMATION, FOF_NOERRORUI, SHCreateShellItemArray, SHGetKnownFolderIDList, SHQUERYRBINFO, SHQueryRecycleBinW, StrRetToBufW,
+    CMF_NORMAL, CMINVOKECOMMANDINFO, FOLDERID_RecycleBinFolder, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+    FOFX_SHOWELEVATIONPROMPT, IContextMenu, IEnumIDList, IFileOperationProgressSink, IFileOperationProgressSink_Impl,
+    IShellFolder2, IShellItem, KF_FLAG_DEFAULT, SHBindToObject, SHCONTF_FOLDERS, SHCONTF_INCLUDEHIDDEN,
+    SHCONTF_NONFOLDERS, SHEmptyRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND,
+    SHGDN_FORPARSING, SHGDN_NORMAL, SHCreateShellItemArray, SHGetKnownFolderIDList, SHQUERYRBINFO, SHQueryRecycleBinW,
+    SIGDN_DESKTOPABSOLUTEPARSING, StrRetToBufW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, SW_SHOWNORMAL};
 use windows::core::{GUID, PCSTR, PCWSTR, s};
+use windows_core::{HRESULT, Ref, implement};
 
 use crate::shell::ensure_com;
 
@@ -51,6 +55,15 @@ impl Drop for Pidl {
             unsafe { CoTaskMemFree(Some(self.0 as *const _)) }
         }
     }
+}
+
+/// The lowercased absolute parsing name of a shell item, for matching the batch's own items in the shell's progress
+/// sink (SF-031-A.1).
+fn item_parsing_name(item: &IShellItem) -> Option<String> {
+    let raw = unsafe { item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING) }.ok()?;
+    let s = unsafe { raw.to_string().ok() };
+    unsafe { CoTaskMemFree(Some(raw.0 as *const _)) };
+    s.map(|s| s.to_lowercase())
 }
 
 fn bin_folder() -> anyhow::Result<IShellFolder2> {
@@ -391,21 +404,287 @@ fn find_by_keys(folder: &IShellFolder2, wanted: &[String]) -> anyhow::Result<(Ve
 /// keep each call short and let a bad item fail only its own set (which is then retried one by one).
 const DELETE_BATCH: usize = 256;
 
+/// Flags for deleting bin items through the shell file engine (SF-031-A.1). `FOF_SILENT` keeps the shell's own progress
+/// dialog away: without it every `PerformOperations` call - each 256-item batch and each one-by-one retry - showed
+/// Windows' "Deleting..." window (about 50 of them during one emptying of 40 579 items), which took the focus and
+/// interfered with the desktop and screenshots. The confirmation is ours (the page asked), errors come back from the
+/// call and are checked against the bin (`FOF_NOERRORUI`), and `FOFX_SHOWELEVATIONPROMPT` keeps the elevation prompt
+/// on even with `FOF_NOERRORUI`: an item that really needs administrator rights still asks the user (a security prompt
+/// is not a progress window).
+fn delete_flags() -> u32 {
+    (FOF_SILENT.0 | FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0 | FOFX_SHOWELEVATIONPROMPT.0) as u32
+}
+
+/// The shell call stopped because the caller's stop flag was raised (the user cancelled): not a deletion failure, so
+/// the batch loop stops without noting an error and without retrying the items one by one (SF-031-A.1).
+#[derive(Debug)]
+struct BatchAborted;
+
+impl std::fmt::Display for BatchAborted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the deletion was cancelled")
+    }
+}
+
+impl std::error::Error for BatchAborted {}
+
+/// The live connection from a running deletion to the waiting caller (SF-031-A.1): item progress and liveness go
+/// through `send`, and `stop` (raised by the caller's cancel) makes the shell engine's progress sink abort the running
+/// batch.
+#[derive(Clone)]
+struct Live {
+    send: Arc<dyn Fn(usize, usize) + Send + Sync>,
+    stop: Arc<AtomicBool>,
+    total: usize,
+    shown: Arc<AtomicUsize>,
+    last_tick: Arc<std::sync::Mutex<Instant>>,
+}
+
+impl Live {
+    fn new(send: Arc<dyn Fn(usize, usize) + Send + Sync>, stop: Arc<AtomicBool>, total: usize) -> Self {
+        let live = Self {
+            send,
+            stop,
+            total,
+            shown: Arc::new(AtomicUsize::new(0)),
+            last_tick: Arc::new(std::sync::Mutex::new(Instant::now())),
+        };
+        live.emit(0);
+        live
+    }
+
+    fn emit(&self, done: usize) {
+        (self.send)(done.min(self.total), self.total);
+    }
+
+    /// Reports items dealt with so far. The count never goes backwards: a refused batch's one-by-one retry may report
+    /// a lower count than the sink already did before the batch was listed again.
+    fn report(&self, done: usize) {
+        let done = done.min(self.total);
+        let mut prev = self.shown.load(Ordering::Relaxed);
+        while done > prev {
+            match self.shown.compare_exchange_weak(prev, done, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => {
+                    self.emit(done);
+                    return;
+                }
+                Err(p) => prev = p,
+            }
+        }
+    }
+
+    /// The engine is working (one large folder can take long without a finished item): resets the caller's
+    /// inactivity limit and keeps the progress line alive without moving the count. At most one tick per 100 ms: the
+    /// engine calls `UpdateProgress` tens of thousands of times while it deletes one folder's children (SF-031-A.1).
+    fn tick(&self) {
+        let now = Instant::now();
+        let mut last = self.last_tick.lock().unwrap_or_else(|e| e.into_inner());
+        if now.saturating_duration_since(*last) < Duration::from_millis(100) {
+            return;
+        }
+        *last = now;
+        drop(last);
+        self.emit(self.shown.load(Ordering::Relaxed));
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    fn batch(&self, base: usize, end: usize) -> BatchCall {
+        BatchCall { live: self.clone(), base, end }
+    }
+}
+
+/// What one batch hands to the shell engine: its progress sink reports items of this batch done and its ticks, and
+/// checks the caller's stop flag to abort the batch mid-way (SF-031-A.1).
+#[derive(Clone)]
+struct BatchCall {
+    live: Live,
+    base: usize,
+    end: usize,
+}
+
+impl BatchCall {
+    fn report(&self, in_batch: usize) {
+        self.live.report((self.base + in_batch).min(self.end));
+    }
+
+    fn tick(&self) {
+        self.live.tick();
+    }
+
+    fn stopped(&self) -> bool {
+        self.live.stopped()
+    }
+}
+
+/// The shell engine's progress sink for one batch: counts deleted items (a successful `PostDeleteItem`), reports the
+/// count and liveness, and aborts the batch when the caller's stop flag is raised. Without it the first batch of a
+/// huge emptying could run long with no progress at all, cancel only acted between batches, and the wait's
+/// inactivity limit saw nothing (SF-031-A.1).
+#[implement(IFileOperationProgressSink)]
+struct BinSink {
+    call: BatchCall,
+    done: AtomicUsize,
+    /// Absolute parsing names of the batch's own items: deleting a folder makes the shell report its children too, and
+    /// only the batch's items move the progress line (SF-031-A.1).
+    targets: Arc<HashSet<String>>,
+}
+
+impl BinSink {
+    fn check(&self) -> windows_core::Result<()> {
+        if self.call.stopped() { Err(E_ABORT.into()) } else { Ok(()) }
+    }
+
+    /// Counts one of the batch's own items as deleted.
+    fn record_deleted(&self) {
+        let k = self.done.fetch_add(1, Ordering::Relaxed) + 1;
+        self.call.report(k);
+    }
+
+    /// Whether the shell's item is one of this batch's own items (not a child of a deleted folder).
+    fn is_batch_item(&self, item: &Ref<IShellItem>) -> bool {
+        item.as_ref().and_then(item_parsing_name).is_some_and(|name| self.targets.contains(&name))
+    }
+}
+
+#[allow(non_snake_case)]
+impl IFileOperationProgressSink_Impl for BinSink_Impl {
+    fn StartOperations(&self) -> windows_core::Result<()> {
+        self.check()?;
+        self.call.tick();
+        Ok(())
+    }
+    fn FinishOperations(&self, _hr: HRESULT) -> windows_core::Result<()> {
+        Ok(())
+    }
+    fn PreRenameItem(&self, _f: u32, _i: Ref<IShellItem>, _n: &PCWSTR) -> windows_core::Result<()> {
+        self.check()
+    }
+    fn PostRenameItem(&self, _f: u32, _i: Ref<IShellItem>, _n: &PCWSTR, _hr: HRESULT, _c: Ref<IShellItem>) -> windows_core::Result<()> {
+        self.check()
+    }
+    fn PreMoveItem(&self, _f: u32, _i: Ref<IShellItem>, _d: Ref<IShellItem>, _n: &PCWSTR) -> windows_core::Result<()> {
+        self.check()
+    }
+    fn PostMoveItem(
+        &self,
+        _f: u32,
+        _i: Ref<IShellItem>,
+        _d: Ref<IShellItem>,
+        _n: &PCWSTR,
+        _hr: HRESULT,
+        _c: Ref<IShellItem>,
+    ) -> windows_core::Result<()> {
+        self.check()
+    }
+    fn PreCopyItem(&self, _f: u32, _i: Ref<IShellItem>, _d: Ref<IShellItem>, _n: &PCWSTR) -> windows_core::Result<()> {
+        self.check()
+    }
+    fn PostCopyItem(
+        &self,
+        _f: u32,
+        _i: Ref<IShellItem>,
+        _d: Ref<IShellItem>,
+        _n: &PCWSTR,
+        _hr: HRESULT,
+        _c: Ref<IShellItem>,
+    ) -> windows_core::Result<()> {
+        self.check()
+    }
+    fn PreDeleteItem(&self, _f: u32, _i: Ref<IShellItem>) -> windows_core::Result<()> {
+        self.check()?;
+        self.call.tick();
+        Ok(())
+    }
+    fn PostDeleteItem(&self, _f: u32, i: Ref<IShellItem>, hr: HRESULT, _c: Ref<IShellItem>) -> windows_core::Result<()> {
+        if self.call.stopped() {
+            return Err(E_ABORT.into());
+        }
+        if hr.is_ok() {
+            if self.is_batch_item(&i) {
+                self.record_deleted();
+            }
+        } else {
+            self.call.tick();
+        }
+        self.check()
+    }
+    fn PreNewItem(&self, _f: u32, _d: Ref<IShellItem>, _n: &PCWSTR) -> windows_core::Result<()> {
+        self.check()
+    }
+    fn PostNewItem(
+        &self,
+        _f: u32,
+        _d: Ref<IShellItem>,
+        _n: &PCWSTR,
+        _t: &PCWSTR,
+        _a: u32,
+        _hr: HRESULT,
+        _c: Ref<IShellItem>,
+    ) -> windows_core::Result<()> {
+        self.check()
+    }
+    fn UpdateProgress(&self, _total: u32, _done: u32) -> windows_core::Result<()> {
+        self.check()?;
+        self.call.tick();
+        Ok(())
+    }
+    fn ResetTimer(&self) -> windows_core::Result<()> {
+        Ok(())
+    }
+    fn PauseTimer(&self) -> windows_core::Result<()> {
+        Ok(())
+    }
+    fn ResumeTimer(&self) -> windows_core::Result<()> {
+        Ok(())
+    }
+}
+
 /// Deletes one set of bin items through the shell's file engine (built from the bin's ID list and theirs), so the item's `$R`
-/// data and `$I` record go together.
-fn delete_pidls(root: &Pidl, pidls: &[&Pidl]) -> anyhow::Result<()> {
+/// data and `$I` record go together. `call` is the batch's live progress/cancel link (SF-031-A.1); without it the set is
+/// deleted with the same flags and no progress sink.
+fn delete_pidls(root: &Pidl, pidls: &[&Pidl], call: Option<&BatchCall>) -> anyhow::Result<()> {
     unsafe {
         let children: Vec<*const ITEMIDLIST> = pidls.iter().map(|p| p.0 as *const _).collect();
         let items = SHCreateShellItemArray(Some(root.0), None, Some(&children))?;
         // The bin's "delete" verb asked again in a window of its own whatever the flags said (seen 2026-12-03: SEE_MASK_FLAG_NO_UI
         // did not keep it away), with no owner, so it could open behind rustyfiles and look like an empty, frozen dialog (issue 870).
-        // The engine's progress belongs to our window.
-        let op = crate::fileops::new_op(FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0)?;
-        op.DeleteItems(&items)?;
-        op.PerformOperations()?;
-        anyhow::ensure!(!op.GetAnyOperationsAborted()?.as_bool(), "the deletion was cancelled");
+        // The engine's own progress window is off now (`delete_flags`, SF-031-A.1): our page shows the progress and cancel.
+        let op = crate::fileops::new_op(delete_flags())?;
+        let sink: Option<IFileOperationProgressSink> = call.map(|c| {
+            let targets: HashSet<String> = (0..items.GetCount().unwrap_or(0))
+                .filter_map(|i| items.GetItemAt(i).ok())
+                .filter_map(|item| item_parsing_name(&item))
+                .collect();
+            BinSink { call: c.clone(), done: AtomicUsize::new(0), targets: Arc::new(targets) }.into()
+        });
+        let cookie = match &sink {
+            Some(s) => match op.Advise(s) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    log::warn!("recycle: the shell progress sink could not be attached ({e}); deleting without it");
+                    None
+                }
+            },
+            None => None,
+        };
+        let r = (|| -> anyhow::Result<()> {
+            op.DeleteItems(&items)?;
+            let performed = op.PerformOperations();
+            if call.is_some_and(|c| c.stopped()) {
+                return Err(anyhow::Error::new(BatchAborted));
+            }
+            performed?;
+            anyhow::ensure!(!op.GetAnyOperationsAborted()?.as_bool(), "the deletion was cancelled");
+            Ok(())
+        })();
+        if let Some(cookie) = cookie {
+            let _ = op.Unadvise(cookie);
+        }
+        r
     }
-    Ok(())
 }
 
 /// The error of a batched deletion: the first failure, and how many more there were.
@@ -426,19 +705,33 @@ pub fn delete_by_keys(keys: &[String]) -> anyhow::Result<()> {
     anyhow::ensure!(!keys.is_empty(), "no items to delete");
     refuse_without_shell(crate::engine_guard::Op::DeleteFromBin)?;
     let keys = keys.to_vec();
-    crate::sta::call_recycle(SHELL_LIMIT, move || delete_by_keys_here(&keys, &mut |_, _| {}, &|| false))
+    crate::sta::call_recycle(SHELL_LIMIT, move || delete_by_keys_here(&keys, &mut |_, _| {}, &|| false, None))
         .unwrap_or_else(|| Err(anyhow::Error::new(rf_core::recycle_bin::TimedOut)))
 }
 
-/// The body of [`delete_by_keys`], run on the Recycle Bin's STA thread.
-fn delete_by_keys_here(keys: &[String], progress: &mut dyn FnMut(usize, usize), cancel: &dyn Fn() -> bool) -> anyhow::Result<()> {
+/// The job's side of [`Live`]: where item progress goes and the stop flag the waiting caller raises on cancel/timeout.
+struct LiveHook {
+    send: Arc<dyn Fn(usize, usize) + Send + Sync>,
+    stop: Arc<AtomicBool>,
+}
+
+/// The body of [`delete_by_keys`], run on the Recycle Bin's STA thread. With `hook` the shell engine's progress sink
+/// reports each item and aborts a running batch on the stop flag; without it (the caller waits in place) progress is
+/// reported at batch boundaries and cancel is checked between batches (SF-031-A.1).
+fn delete_by_keys_here(
+    keys: &[String],
+    progress: &mut dyn FnMut(usize, usize),
+    cancel: &dyn Fn() -> bool,
+    hook: Option<LiveHook>,
+) -> anyhow::Result<()> {
     let folder = bin_folder()?;
     let (found, _) = find_by_keys(&folder, keys)?;
     anyhow::ensure!(!found.is_empty(), "Öğeler Geri Dönüşüm Kutusu'nda bulunamadı");
     let root = Pidl(unsafe { SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT.0 as u32, None)? });
-    let mut delete = |batch: &[Found]| {
+    let live = hook.map(|h| Live::new(h.send, h.stop, found.len()));
+    let mut delete = |batch: &[Found], call: Option<&BatchCall>| {
         let pidls: Vec<&Pidl> = batch.iter().map(|f| &f.pidl).collect();
-        delete_pidls(&root, &pidls)
+        delete_pidls(&root, &pidls, call)
     };
     // (a refused set may have lost part of its items before the engine failed: list the bin again for the keys of that set and
     // retry only the ones still there, so items already deleted are not reported as errors — SF-031-A; the ID lists of the
@@ -461,7 +754,7 @@ fn delete_by_keys_here(keys: &[String], progress: &mut dyn FnMut(usize, usize), 
             }
         }
     };
-    delete_in_batches(&found, progress, cancel, &mut remaining, &mut delete)
+    delete_in_batches(&found, progress, cancel, live.as_ref(), &mut remaining, &mut delete)
 }
 
 /// How many refused sets in a row may have their one-by-one retry delete less than half of what was retried before the engine is
@@ -473,16 +766,24 @@ const DRY_RETRY_SETS: usize = 2;
 /// deleted before it failed are not asked again (nor reported as errors). When [`DRY_RETRY_SETS`] refused sets in a row have
 /// their one-by-one retry delete less than half of what was retried, the engine is failing as a whole and later refused sets are
 /// not retried item by item any more. The errors of what could not go are returned together (the first, and how many more there
-/// were). Stops between sets (and between the single retries of a refused set) once `cancel` says so.
+/// were). Stops between sets (and between the single retries of a refused set) once `cancel` says so; with `live` the shell
+/// engine's sink also reports each item inside a set and aborts the running set when the stop flag is raised (SF-031-A.1).
 fn delete_in_batches<T>(
     found: &[T],
     progress: &mut dyn FnMut(usize, usize),
     cancel: &dyn Fn() -> bool,
+    live: Option<&Live>,
     mut remaining: impl FnMut(&[T]) -> Vec<usize>,
-    mut delete: impl FnMut(&[T]) -> anyhow::Result<()>,
+    mut delete: impl FnMut(&[T], Option<&BatchCall>) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let total = found.len();
-    progress(0, total);
+    // (with `live` every report goes through it: the sink may already have counted items of a set that then failed, and the
+    // count must never go backwards)
+    let mut report = |done: usize| match live {
+        Some(l) => l.report(done),
+        None => progress(done, total),
+    };
+    report(0);
     let (mut first_err, mut err_count) = (None::<String>, 0usize);
     let note = |e: anyhow::Error, first: &mut Option<String>, count: &mut usize| {
         if first.is_none() {
@@ -500,27 +801,34 @@ fn delete_in_batches<T>(
         }
         let end = (processed + DELETE_BATCH).min(total);
         let batch = &found[processed..end];
-        match delete(batch) {
+        let call = live.map(|l| l.batch(processed, end));
+        match delete(batch, call.as_ref()) {
             Ok(()) => {
                 processed = end;
-                progress(processed, total);
+                report(processed);
             }
+            Err(e) if e.downcast_ref::<BatchAborted>().is_some() => break 'outer,
             Err(e) if batch.len() > 1 && dry_sets < DRY_RETRY_SETS => {
                 log::warn!("recycle: deleting a set of {} failed ({e:#}); retrying the ones still in the bin one by one", batch.len());
                 let still = remaining(batch);
+                // (items of the refused set that are already gone keep their place: the sink may have counted them, and
+                // the line must not stand still while the rest is retried one by one — SF-031-A.1)
+                let gone = batch.len() - still.len();
                 let (mut went, mut retried) = (0usize, 0usize);
                 for &i in &still {
                     if cancel() {
                         break 'outer;
                     }
                     retried += 1;
-                    if let Err(e) = delete(std::slice::from_ref(&batch[i])) {
-                        note(e, &mut first_err, &mut err_count);
-                    } else {
-                        went += 1;
+                    let at = (processed + gone).min(end - 1);
+                    let call = live.map(|l| l.batch(at, (at + 1).min(end)));
+                    match delete(std::slice::from_ref(&batch[i]), call.as_ref()) {
+                        Ok(()) => went += 1,
+                        Err(e) if e.downcast_ref::<BatchAborted>().is_some() => break 'outer,
+                        Err(e) => note(e, &mut first_err, &mut err_count),
                     }
                     processed += 1;
-                    progress(processed, total);
+                    report(if live.is_some() { (processed + gone).min(end) } else { processed });
                 }
                 // (the items of the set that were already gone count as done)
                 processed += batch.len() - retried;
@@ -529,23 +837,23 @@ fn delete_in_batches<T>(
                 } else {
                     dry_sets += 1;
                 }
-                progress(processed, total);
+                report(processed);
             }
             Err(e) if batch.len() > 1 => {
                 // (the engine refuses set after set and its single calls deleted nothing: do not try each item of this one)
                 log::warn!("recycle: deleting a set of {} failed ({e:#}); not retrying it one by one (the engine keeps failing)", batch.len());
                 note(e, &mut first_err, &mut err_count);
                 processed = end;
-                progress(processed, total);
+                report(processed);
             }
             Err(e) => {
                 note(e, &mut first_err, &mut err_count);
                 processed = end;
-                progress(processed, total);
+                report(processed);
             }
         }
     }
-    progress(processed, total);
+    report(processed);
     delete_error(first_err, err_count)
 }
 
@@ -569,7 +877,8 @@ impl rf_core::recycle_bin::BinBackend for ShellBin {
         delete_by_keys(keys)
     }
     /// Runs the batched deletion on the Recycle Bin's STA thread and forwards its progress to the caller's thread while it waits;
-    /// the cancel flag is passed on to the job (checked between batches).
+    /// the cancel flag is passed on to the job: checked between batches, and with the shell engine's progress sink it also
+    /// aborts the batch that is running (SF-031-A.1).
     fn delete_keys_tracked(
         &self,
         keys: &[String],
@@ -580,7 +889,7 @@ impl rf_core::recycle_bin::BinBackend for ShellBin {
         refuse_without_shell(crate::engine_guard::Op::DeleteFromBin)?;
         // (called from a recycle job already: run here, not on the same thread's queue where waiting would wait for itself)
         if crate::sta::on_recycle_thread() {
-            return delete_by_keys_here(keys, progress, cancel);
+            return delete_by_keys_here(keys, progress, cancel, None);
         }
         let keys = keys.to_vec();
         let stop = std::sync::Arc::new(AtomicBool::new(false));
@@ -593,7 +902,16 @@ impl rf_core::recycle_bin::BinBackend for ShellBin {
                 let _ = job_tx.send(DeleteMsg::Progress(d, t));
             };
             let c = || job_stop.load(Ordering::Relaxed);
-            let r = delete_by_keys_here(&keys, &mut p, &c).map_err(|e| format!("{e:#}"));
+            // (the engine's sink reports items and ticks inside a running batch through the same channel, and aborts the
+            // batch on the stop flag `wait_for_delete` raises)
+            let progress_tx = job_tx.clone();
+            let hook = LiveHook {
+                send: Arc::new(move |d: usize, t: usize| {
+                    let _ = progress_tx.send(DeleteMsg::Progress(d, t));
+                }),
+                stop: job_stop.clone(),
+            };
+            let r = delete_by_keys_here(&keys, &mut p, &c, Some(hook)).map_err(|e| format!("{e:#}"));
             let _ = job_tx.send(DeleteMsg::Done(r));
         });
         wait_for_delete(&rx, &stop, progress, cancel, SHELL_LIMIT, Duration::from_millis(100))
@@ -621,7 +939,7 @@ fn wait_for_delete(
         }
         let left = (last + limit).saturating_duration_since(Instant::now());
         if left.is_zero() {
-            // (the caller stopped waiting: tell the job to stop between batches, if it still runs)
+            // (the caller stopped waiting: tell the job to stop — between batches, or inside the running batch through its sink)
             stop.store(true, Ordering::Relaxed);
             return Err(anyhow::Error::new(rf_core::recycle_bin::TimedOut));
         }
@@ -835,7 +1153,7 @@ mod tests {
         let found: Vec<usize> = (0..600).collect();
         let sizes = std::cell::RefCell::new(Vec::new());
         let mut seen = Vec::new();
-        let r = delete_in_batches(&found, &mut |d, t| seen.push((d, t)), &|| false, |b: &[usize]| (0..b.len()).collect(), |b: &[usize]| {
+        let r = delete_in_batches(&found, &mut |d, t| seen.push((d, t)), &|| false, None, |b: &[usize]| (0..b.len()).collect(), |b: &[usize], _: Option<&BatchCall>| {
             sizes.borrow_mut().push(b.len());
             Ok(())
         });
@@ -856,8 +1174,9 @@ mod tests {
             &found,
             &mut |d, t| seen.push((d, t)),
             &|| false,
+            None,
             |b: &[&str]| (0..b.len()).collect(),
-            |b: &[&str]| {
+            |b: &[&str], _: Option<&BatchCall>| {
                 if let Some(bad) = b.iter().find(|x| x.starts_with("bad") || x.starts_with("worse")) {
                     anyhow::bail!("locked {bad}");
                 }
@@ -882,9 +1201,10 @@ mod tests {
             &found,
             &mut |_, _| {},
             &|| false,
+            None,
             // (the engine deleted "a" and "b" before it failed: only "bad" and "d" are still there)
             |b: &[&str]| b.iter().enumerate().filter(|(_, x)| **x != "a" && **x != "b").map(|(i, _)| i).collect(),
-            |b: &[&str]| {
+            |b: &[&str], _: Option<&BatchCall>| {
                 tried.borrow_mut().push(b.join(","));
                 if b.len() > 1 {
                     anyhow::bail!("the set was refused");
@@ -901,6 +1221,45 @@ mod tests {
         assert_eq!(*tried.borrow(), vec!["a,b,bad,d", "bad", "d"], "the items already gone are not asked again");
     }
 
+    /// SF-031-A.1: when a refused set already lost part of its items, the retries' live windows keep their place, so
+    /// the progress line moves while the remaining items are retried one by one.
+    #[test]
+    fn a_partially_deleted_refused_batch_keeps_its_place_in_live_progress() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<(usize, usize)>::new()));
+        let s = seen.clone();
+        let live = Live::new(Arc::new(move |d, t| s.lock().unwrap().push((d, t))), Arc::new(AtomicBool::new(false)), 4);
+        let found = ["a", "b", "bad", "d"];
+        let windows = std::cell::RefCell::new(Vec::new());
+        let r = delete_in_batches(
+            &found,
+            &mut |_, _| {},
+            &|| false,
+            Some(&live),
+            // (the engine deleted "a" and "b" before it failed: only "bad" and "d" are still there)
+            |b: &[&str]| b.iter().enumerate().filter(|(_, x)| **x != "a" && **x != "b").map(|(i, _)| i).collect(),
+            |b: &[&str], call: Option<&BatchCall>| {
+                if let Some(c) = call {
+                    windows.borrow_mut().push((c.base, c.end));
+                }
+                if b.len() > 1 {
+                    if let Some(c) = call {
+                        c.report(1);
+                        c.report(2);
+                    }
+                    anyhow::bail!("the set was refused");
+                }
+                if b[0] == "bad" {
+                    anyhow::bail!("locked bad");
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(format!("{:#}", r.unwrap_err()), "locked bad");
+        assert_eq!(*windows.borrow(), vec![(0, 4), (2, 3), (3, 4)], "the retries keep the place of the items already gone");
+        let seen = seen.lock().unwrap();
+        assert_eq!(*seen, vec![(0, 4), (1, 4), (2, 4), (3, 4), (4, 4)], "the line moves through the retries: {seen:?}");
+    }
+
     /// When set after set the engine's single retries delete nothing, later refused sets are not tried item by item any more.
     #[test]
     fn after_two_dry_retries_the_engine_is_not_asked_item_by_item_any_more() {
@@ -910,8 +1269,9 @@ mod tests {
             &found,
             &mut |_, _| {},
             &|| false,
+            None,
             |b: &[usize]| (0..b.len()).collect(),
-            |b: &[usize]| {
+            |b: &[usize], _: Option<&BatchCall>| {
                 if b.len() == 1 {
                     singles.set(singles.get() + 1);
                 } else {
@@ -934,8 +1294,9 @@ mod tests {
             &found,
             &mut |_, _| {},
             &|| false,
+            None,
             |b: &[usize]| (0..b.len()).collect(),
-            |b: &[usize]| {
+            |b: &[usize], _: Option<&BatchCall>| {
                 if b.len() == 1 {
                     singles.set(singles.get() + 1);
                     if singles.get() % DELETE_BATCH == 1 {
@@ -963,8 +1324,9 @@ mod tests {
             &found,
             &mut |d, t| seen.push((d, t)),
             &|| stop.get(),
+            None,
             |b: &[usize]| (0..b.len()).collect(),
-            |b: &[usize]| {
+            |b: &[usize], _: Option<&BatchCall>| {
                 asked.borrow_mut().push(b.len());
                 stop.set(true);
                 Ok(())
@@ -985,8 +1347,9 @@ mod tests {
             &found,
             &mut |_, _| {},
             &|| stop.get(),
+            None,
             |b: &[&str]| (0..b.len()).collect(),
-            |b: &[&str]| {
+            |b: &[&str], _: Option<&BatchCall>| {
                 tried.borrow_mut().push(b.join(","));
                 if b.len() == 1 && b[0] == "bad" {
                     stop.set(true);
@@ -1047,6 +1410,175 @@ mod tests {
         let e = wait_for_delete(&rx, &stop, &mut |_, _| {}, &|| false, Duration::from_secs(600), Duration::from_millis(100)).expect_err("no answer");
         assert!(format!("{e:#}").contains("did not answer"), "{e:#}");
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    /// SF-031-A.1: the shell's own progress window stays away (`FOF_SILENT`), no confirmation or error UI of the shell,
+    /// but a real elevation prompt still shows.
+    #[test]
+    fn bin_delete_flags_silence_the_shell_progress_window_but_keep_the_elevation_prompt() {
+        let f = delete_flags();
+        assert_eq!(f, (FOF_SILENT.0 | FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0 | FOFX_SHOWELEVATIONPROMPT.0) as u32);
+        assert_ne!(f & FOF_SILENT.0, 0, "without FOF_SILENT the shell shows its own progress window");
+        assert_ne!(f & FOF_NOCONFIRMATION.0, 0);
+        assert_ne!(f & FOF_NOERRORUI.0, 0);
+        assert_ne!(f & FOFX_SHOWELEVATIONPROMPT.0, 0, "a needed elevation prompt is a security prompt, not a progress window");
+    }
+
+    /// SF-031-A.1: the live count never goes backwards (a refused batch retried item by item may report lower numbers) and
+    /// a tick reports the same count again. The exact number of tick messages depends on how fast the machine runs, so
+    /// only the monotonic sequence, the count and the presence of tick repeats are checked.
+    #[test]
+    fn live_progress_never_goes_backwards_and_a_tick_keeps_the_count() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<(usize, usize)>::new()));
+        let s = seen.clone();
+        let live = Live::new(Arc::new(move |d, t| s.lock().unwrap().push((d, t))), Arc::new(AtomicBool::new(false)), 10);
+        live.report(4);
+        live.report(2);
+        live.report(4);
+        live.tick();
+        std::thread::sleep(Duration::from_millis(110));
+        live.tick();
+        live.tick();
+        live.report(11);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.first(), Some(&(0, 10)), "{seen:?}");
+        assert_eq!(seen.last(), Some(&(10, 10)), "the count is held at the total: {seen:?}");
+        assert!(seen.windows(2).all(|w| w[0].0 <= w[1].0), "never goes backwards: {seen:?}");
+        assert!(seen.iter().all(|&(d, t)| d <= 10 && t == 10), "{seen:?}");
+        assert!(seen.iter().filter(|&&x| x == (4, 10)).count() >= 2, "a tick reports the count again after 100 ms: {seen:?}");
+    }
+
+    /// SF-031-A.1: the shell's progress sink counts only successful deletes of the batch's own items, reports through
+    /// the batch's live link, and aborts as soon as the stop flag is raised.
+    #[test]
+    fn the_shell_sink_reports_deleted_items_and_aborts_on_the_stop_flag() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<(usize, usize)>::new()));
+        let s = seen.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let live = Live::new(Arc::new(move |d, t| s.lock().unwrap().push((d, t))), stop.clone(), 4);
+        let sink_obj = BinSink {
+            call: live.batch(2, 4),
+            done: AtomicUsize::new(0),
+            targets: Arc::new(HashSet::new()),
+        };
+        sink_obj.record_deleted();
+        sink_obj.record_deleted();
+        sink_obj.record_deleted();
+        let sink: IFileOperationProgressSink = sink_obj.into();
+        unsafe {
+            sink.StartOperations().expect("start");
+            // (no item, or an item that is not one of the batch's own: not counted)
+            sink.PostDeleteItem(0, None::<&IShellItem>, S_OK, None::<&IShellItem>).expect("an item not in the batch is ignored");
+            sink.PostDeleteItem(0, None::<&IShellItem>, windows::Win32::Foundation::E_FAIL, None::<&IShellItem>).expect("a failed item is not counted");
+            sink.UpdateProgress(0, 0).expect("a tick");
+        }
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.last(), Some(&(4, 4)), "{seen:?}");
+            assert!(seen.windows(2).all(|w| w[0].0 <= w[1].0), "never goes backwards: {seen:?}");
+        }
+        let before = seen.lock().unwrap().len();
+        stop.store(true, Ordering::Relaxed);
+        unsafe {
+            assert_eq!(sink.PreDeleteItem(0, None::<&IShellItem>).unwrap_err().code(), E_ABORT);
+            assert_eq!(sink.UpdateProgress(0, 0).unwrap_err().code(), E_ABORT);
+            assert_eq!(sink.PostDeleteItem(0, None::<&IShellItem>, S_OK, None::<&IShellItem>).unwrap_err().code(), E_ABORT);
+        }
+        assert_eq!(seen.lock().unwrap().len(), before, "nothing more is counted after the stop");
+    }
+
+    /// SF-031-A.1: deleting a folder makes the shell report its children too; only the batch's own items count.
+    #[test]
+    fn the_shell_sink_counts_only_the_batch_items_not_a_folders_children() {
+        ensure_com();
+        let root = std::env::temp_dir().join(format!(
+            "rf-sink-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let folder = root.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let child = folder.join("child.txt");
+        let other = root.join("other.txt");
+        std::fs::write(&child, b"child").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        let wide_other = crate::wide::wide(other.as_os_str());
+        let wide_child = crate::wide::wide(child.as_os_str());
+        let child_item: IShellItem =
+            unsafe { windows::Win32::UI::Shell::SHCreateItemFromParsingName(PCWSTR(wide_child.as_ptr()), None) }.expect("child item");
+        let other_item: IShellItem =
+            unsafe { windows::Win32::UI::Shell::SHCreateItemFromParsingName(PCWSTR(wide_other.as_ptr()), None) }.expect("batch item");
+        let mut targets = HashSet::new();
+        targets.insert(item_parsing_name(&other_item).expect("parsing name of the batch item"));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<(usize, usize)>::new()));
+        let s = seen.clone();
+        let live = Live::new(Arc::new(move |d, t| s.lock().unwrap().push((d, t))), Arc::new(AtomicBool::new(false)), 2);
+        let sink: IFileOperationProgressSink =
+            BinSink { call: live.batch(0, 2), done: AtomicUsize::new(0), targets: Arc::new(targets) }.into();
+        unsafe {
+            sink.PostDeleteItem(0, &child_item, S_OK, None::<&IShellItem>).expect("a child of a deleted folder is ignored");
+            assert_eq!(*seen.lock().unwrap(), vec![(0, 2)], "the child did not move the count");
+            sink.PostDeleteItem(0, &other_item, S_OK, None::<&IShellItem>).expect("a batch item is counted");
+        }
+        assert_eq!(*seen.lock().unwrap(), vec![(0, 2), (1, 2)]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// SF-031-A.1: a batch the sink aborted is a cancel, not a failure: no error, no one-by-one retry, no later batches.
+    #[test]
+    fn an_aborted_batch_stops_without_error_or_single_retry() {
+        let found: Vec<usize> = (0..600).collect();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<(usize, usize)>::new()));
+        let s = seen.clone();
+        let live = Live::new(Arc::new(move |d, t| s.lock().unwrap().push((d, t))), Arc::new(AtomicBool::new(false)), 600);
+        let calls = std::cell::Cell::new(0usize);
+        let r = delete_in_batches(
+            &found,
+            &mut |_, _| panic!("with a live link every report must go through it"),
+            &|| false,
+            Some(&live),
+            |b: &[usize]| (0..b.len()).collect(),
+            |_b: &[usize], call: Option<&BatchCall>| {
+                calls.set(calls.get() + 1);
+                call.expect("the batch gets its live call").report(100);
+                Err(anyhow::Error::new(BatchAborted))
+            },
+        );
+        assert!(r.is_ok(), "a cancel is not an error: {r:?}");
+        assert_eq!(calls.get(), 1, "no single-item retry and no further batch");
+        assert_eq!(*seen.lock().unwrap(), vec![(0, 600), (100, 600)]);
+    }
+
+    /// SF-031-A.1: progress ticks from the shell engine (one large folder takes long without a finished item) keep the wait
+    /// alive past its inactivity limit.
+    #[test]
+    fn a_live_tick_resets_the_inactivity_limit_while_no_item_finishes() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let job_stop = stop.clone();
+        let producer = std::thread::spawn(move || {
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(40));
+                if job_stop.load(Ordering::Relaxed) || tx.send(DeleteMsg::Progress(0, 10)).is_err() {
+                    return;
+                }
+            }
+            let _ = tx.send(DeleteMsg::Done(Ok(())));
+        });
+        let mut seen = Vec::new();
+        let start = Instant::now();
+        let r = wait_for_delete(
+            &rx,
+            &stop,
+            &mut |d, t| seen.push((d, t)),
+            &|| false,
+            Duration::from_millis(500),
+            Duration::from_millis(50),
+        );
+        assert!(r.is_ok(), "ticks kept the job alive: {r:?}");
+        assert!(start.elapsed() >= Duration::from_millis(700), "waited for the whole tick stream: {:?}", start.elapsed());
+        assert_eq!(seen.len(), 20);
+        producer.join().unwrap();
     }
 
     #[path = "../../sf031_probe.rs"]

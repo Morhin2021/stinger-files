@@ -1477,3 +1477,32 @@ the list (46 211 pixel difference); 0 log hits (`recycle:`, panic, borrow, `ERRO
 the single-instance hand-over (second process acknowledged and exited in 0.018 s; two tabs `folder` and
 `recycle_bin`). Not measured: deleting/emptying (the real bin is never modified), a cold disk cache, Windows 10,
 ARM64.
+
+## SF-031-A.1 — Recycle Bin: shell progress window off, per-item progress and cancel in the running batch (2026-12-19)
+
+Isolated synthetic probe (`crates/rf-win/src/sf031_probe.rs`, ignored test; fixture under
+`%TEMP%\opencode\sf031-probe-<pid>-<nanos>`: temporary folders of empty files only; logs
+`%TEMP%\opencode\sf031a1-*.log`). Deletion through the same shell engine call as the bin's
+(`SHCreateShellItemArrayFromIDLists` + `IFileOperation::DeleteItems` + `PerformOperations`, no `FOF_ALLOWUNDO`).
+A sampler (`EnumWindows` every 10 ms) recorded visible windows of the probe process and `#32770` dialogs during
+the deletion. The real Recycle Bin was only queried read-only (`SHQueryRecycleBinW`): unchanged before and after
+every run (1034 items / 18 829 623 731 bytes in the first runs; later runs saw 1045 and 1048 items /
+36 591 235 378 and 52 798 076 991 bytes — the bin changed between sessions from outside, never by the probe).
+
+| Measurement | Flags / sink | Fixture | Result |
+|---|---|---|---|
+| Shell `DeleteItems`, one call | old `FOF_NOCONFIRMATION \| FOF_NOERRORUI` | 64 folders × 400 empty files (25 600 files) | 3 826 ms; visible `OperationStatusWindow` of the probe process (titles `Выполнено 26%` … `99%`, 9 distinct titles, 9–25 samples each) |
+| Same, `delete_flags()` (`+FOF_SILENT`, `FOFX_SHOWELEVATIONPROMPT`) | new, no sink | 64 folders × 400 files | 2 987 ms; 0 visible windows of the process, 0 dialogs; 0 errors, 0 left |
+| Same + `BinSink`/`Live` (`SF031_SINK=1`) | new, sink | 64 folders × 400 files | 3 563 ms; 98 progress samples `0→64`, monotonic; 0 visible windows; 0 errors, 0 left |
+| Same + sink, stop after 800 ms (`SF031_STOP_MS=800`) | new, sink | 64 folders × 400 files | aborted in 707 ms; 11 folders deleted, 53 left; error `the deletion was cancelled`; progress monotonic, last `(12, 64)`; 0 visible windows |
+| Batched, 256 per batch | old | 1 000 empty files, 4 batches | 675 ms; no window seen (finished below the shell's dialog delay) |
+| Batched, 256 per batch | new | 2 000 empty files, 8 batches | 1 157 ms; 0 visible windows; 0 errors, 0 left |
+
+Notes: the shell's `OperationStatusWindow` only appeared when a call ran long enough (about 3 s here; the
+fast 256-file batches finished in ~170 ms and showed none). `BinSink::UpdateProgress` is called tens of
+thousands of times while one folder's children are deleted: before the 100 ms tick throttle the 64-folder run
+sent 102 722 progress samples (still monotonic); with the throttle it sent 98. Deleting a folder also makes the
+shell call `PostDeleteItem` for the folder's children: when the sink counted every successful call, the
+stop-after-800 ms run showed `(64, 64)` with 51 folders still left; it now counts only the batch's own items
+(matched by absolute parsing name) and showed `(12, 64)` with 53 folders left. Not measured: the user's real
+bin (never modified), a live GUI deletion/emptying, Windows 10, ARM64.

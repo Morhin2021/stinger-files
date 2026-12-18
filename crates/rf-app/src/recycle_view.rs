@@ -68,9 +68,9 @@ pub struct RecycleView {
     /// Restores, deletions and emptyings still running (a count, not a flag: a list read or an operation that finishes meanwhile
     /// must not re-enable the page or drop another operation's progress and cancel handle — SF-031-A).
     work_running: usize,
-    /// `(done, total)` items of the deletion running now (SF-031-A).
+    /// `(done, total)` items of the deletion running now (SF-031-A), moved per item by the shell engine's sink (SF-031-A.1).
     progress: Option<(usize, usize)>,
-    /// Raised by the Cancel button; the deletion stops between batches.
+    /// Raised by the Cancel button; the deletion stops between batches and aborts the running batch (SF-031-A.1).
     cancel: Option<Arc<AtomicBool>>,
     /// The last list could not be read: the page must not say the bin is empty then.
     load_failed: bool,
@@ -670,11 +670,20 @@ impl Render for RecycleView {
                     .children(self.status.as_ref().map(|(s, problem)| {
                         div().text_xs().text_color(if *problem { p.danger } else { p.text_secondary }).child(s.clone())
                     }))
-                    // (SF-031-A: a deletion running in batches says how far it is and can be stopped between batches)
+                    // (SF-031-A: a deletion running in batches says how far it is and can be stopped; SF-031-A.1: the count
+                    // moves per item inside a batch, the icon keeps breathing while the shell engine works)
                     .children(self.progress.map(|(done, n)| {
                         h_flex()
                             .gap_2()
                             .items_center()
+                            .child(
+                                Icon::new(L::LoaderCircle)
+                                    .size(px(12.))
+                                    .text_color(p.text_secondary)
+                                    .with_animation("rb-wait", Animation::new(std::time::Duration::from_millis(1200)).repeat(), |icon, t| {
+                                        icon.opacity(0.35 + 0.65 * (1. - (2. * t - 1.).abs()))
+                                    }),
+                            )
                             .child(div().text_xs().text_color(p.text_secondary).child(recycle_text::delete_progress(done, n)))
                             .child(
                                 div()
