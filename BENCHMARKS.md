@@ -1450,3 +1450,30 @@ log and the bin's folder semantics, not by a reproduced single-call error on syn
 (256) keeps each engine call short, lets a refused set be retried one item at a time, and costs about 8 % more
 wall time on this fixture. Not measured: a real bin of this size (it was never modified), millions of items,
 the bin folder's own enumeration time on the user's machine, Windows 10, ARM64.
+
+### GUI, real bin read-only (Release `24BA1E57…6BCE`, isolated profiles, 2026-12-18)
+
+The bin held 50 052 items / 91 886 901 168 bytes before and after every run (it is only listed and sized;
+nothing writes to it). Readings: OCR of the window, the read-only state pipe (`--state`), window-message
+latency (`SendMessageTimeoutW`), process CPU/RSS (`psutil`). Release, one run each; not a benchmark of the
+user's disk.
+
+| Measurement | Start on the bin page | Hand-over into a running window |
+|---|---|---|
+| Window appears after launch | 0.377 s | 0.20 s (folder window, first launch) |
+| Bin tab active (window title) | started on the page | 0.083 s after the second launch |
+| First settled frame | 1.24 s after launch | — (rows measured directly) |
+| Rows listed | 4.827 s after launch | 4.434 s after the second launch |
+| UI latency, idle (n≈150–200) | avg 0.07 ms, p95 0.17, max 0.37, 0 missed | avg 0.06 ms, p95 0.15, max 0.26, 0 missed |
+| Idle CPU (4 s window) | 0.78 % | 1.56 % |
+| Working set (peak) | 198 963 200 B (190 MiB) | 198 422 528 B (189 MiB) |
+| RSS at the end | 195 559 424 B (187 MiB) | 193 810 432 B (185 MiB) |
+| Private bytes | ≈ 188 MB | ≈ 188 MB |
+| Close (`WM_CLOSE`) | exit 0 in 0.2 s | exit 0 |
+
+Read-only interactions in the first run: the search filter `zzzz-nomatch-31a` showed `No matching items` and
+clearing it brought the 50 052 items back; sorting by Size then Name changed the order; a wheel scroll moved
+the list (46 211 pixel difference); 0 log hits (`recycle:`, panic, borrow, `ERROR`). The second run confirms
+the single-instance hand-over (second process acknowledged and exited in 0.018 s; two tabs `folder` and
+`recycle_bin`). Not measured: deleting/emptying (the real bin is never modified), a cold disk cache, Windows 10,
+ARM64.

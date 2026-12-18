@@ -512,4 +512,11 @@ on top.
   the size walk for sending a folder to the bin can be cancelled and no longer wraps, and the bin page shows a
   failed listing instead of an empty bin. Docs: `CUSTOMIZATIONS.md` SF-031-A, `BENCHMARKS.md` SF-031-A.
   Release built once: `stingerfiles.exe` 59 799 552 B SHA-256 `24BA1E57:6BCE`, `directlook.exe` 42 024 448 B
-  SHA-256 `C1BCFA1C:DA4F`. Not installed, not pushed.
+  SHA-256 `C1BCFA1C:DA4F`. Acceptance on 2026-12-18 (Release, isolated profiles, the real bin read-only):
+  the bin page opens in 4.8 s (rows after launch; 4.4 s when handed over into a running window), header
+  `50052 items · 85.6 GB`, idle UI latency 0.07 ms avg, idle CPU 0.8 %, peak working set 190 MiB, filter,
+  sort and scroll work, no log hits, bin unchanged. Installed with `scripts\install-stinger.ps1 -NoBuild`
+  (backup `SF031-A-install-backup-20261218-140006`, 264 files / 9.45 GB verified, rollback slot
+  `20261218-140142-6914397`); installed files match the Release by SHA-256, profiles and shortcut
+  unchanged before launch, launch check `starts` 107→108 with 0 `ERROR` lines and the new dialog DLL
+  registered in a new cache folder. Not pushed.
