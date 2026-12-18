@@ -503,3 +503,13 @@ on top.
   associations and the Start Menu shortcut were unchanged; the installed build starts,
   shows the folder, starts DirectLook and closes cleanly without the old `0x80070578`
   lines. Not pushed.
+
+- SF-031-A (local): the Recycle Bin is stable on a huge bin (the user's bin had 49 572 items): "delete permanently"
+  and "empty" go in batches of 256 with a progress line and Cancel instead of one `DeleteItems` call for all items
+  (and `SHEmptyRecycleBinW` for empty), a refused batch is retried one item at a time, errors are counted from the
+  bin's listing before and after (with "unknown" on a timeout and no "deleted" claim), key lookup is a `HashSet`
+  (10 008 → 44 ms on a 49 572-key fixture), bin work runs on its own STA thread instead of the shared shell thread,
+  the size walk for sending a folder to the bin can be cancelled and no longer wraps, and the bin page shows a
+  failed listing instead of an empty bin. Docs: `CUSTOMIZATIONS.md` SF-031-A, `BENCHMARKS.md` SF-031-A.
+  Release built once: `stingerfiles.exe` 59 799 552 B SHA-256 `24BA1E57:6BCE`, `directlook.exe` 42 024 448 B
+  SHA-256 `C1BCFA1C:DA4F`. Not installed, not pushed.

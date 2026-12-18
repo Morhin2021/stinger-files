@@ -2570,3 +2570,76 @@ release-сборкой; исходники `crates/rf-dialog` не меняли�
 упражнялись; полная регрессия не повторялась (использована готовая Release-сборка
 без пересборки); push, тег и публикация не выполнялись. Откат при необходимости:
 `scripts\install-stinger.ps1 -Rollback` (слот `20261218-050150-8081175`).
+
+## SF-031-A — стабильность Корзины на большом бине (2026-12-18, локально)
+
+Задача: пользовательская корзина ~49 572 элемента (126 ГБ): удаление падало
+(`recycle delete: requested 49572, deleted 0, left 49572, collateral 0, error Some("… 0x80070570")`),
+частичные удаления с `E_UNEXPECTED` (0x8000FFFF) оставляли 27/174/0/1 элементов из
+46/259/35/19, приложение закрылось во время оценки размера (~100 ГБ). База: `3e28ca69`;
+без новых зависимостей, `Cargo.lock`, `cargo fmt`, workflows и `locales/*.json`;
+пользовательская правка `AGENTS.md` в коммит не входит.
+
+Причины (по коду и логу, на синтетике не воспроизведены): один вызов
+`SHCreateShellItemArrayFromIDLists` + `IFileOperation::DeleteItems` на все ключи без
+батчей/прогресса/отмены; `find_by_keys` с `Vec::contains` (O(n²): 10 008 мс против 44 мс
+на 49 572 ключах); работа с корзиной на общем shell-STA; `SHEmptyRecycleBinW` для
+«очистить»; `fastrecycle::size_of` без отмены и с переполнением сумм; `recycle()` возвращал
+пути без переименования; `recycle_view::reload` превращал ошибку листинга в пустой список
+и складывал размеры при каждой отрисовке. Причина закрытия приложения при оценке размера
+не доказана (`panic = "abort"` скрывает паники; строки `RefCell already borrowed` в логе —
+давние/отдельные).
+
+Исправления: `DELETE_BATCH = 256` и `delete_in_batches` (прогресс, отмена между наборами и
+одиночными повторами, отклонённый набор повторяется по одному после перечитывания корзины
+для его ключей, `DRY_RETRY_SETS = 2` при успехе менее половины, ошибки «первая (+N)»);
+`ShellBin::delete_keys_tracked` (канал Progress/Done, флаг остановки, неактивность 600 с,
+`drop(tx)`, работа на месте на recycle-потоке); собственный STA корзины (`run_recycle_for`,
+`run_recycle`, `call_recycle`, `recycle_thread`, `RECYCLE_JOB_LIMIT` 600 с); в rf-core
+`BinBackend::delete_keys_tracked`, `delete_through_with`, `empty_through_with` (ключи
+берутся при старте очистки), `delete_listed`, `DeleteReport.cancelled`; `fastrecycle::size_of(p,
+cancel) -> Option<u64>`, `bin_total` с насыщением, `recycle()` при отмене ничего не
+переименовывает; страница корзины: кэш `total`, показ ошибки чтения, строка прогресса и
+«Cancel» (`rb-cancel`), своё подтверждение очистки, счётчик `work_running` и защита `busy`
+от повторного запуска, нейтральный статус для уже пустой корзины, перезагрузка других
+страниц корзины; новые EN-ключи «left in the Recycle Bin», «The Recycle Bin is already
+empty». Пробник `sf031_probe` (ignored; режимы `single`/`batched`/`lookup`, `SF031_STOP_AFTER`).
+
+Проверка: `cargo check --offline --locked -p rf-core -p rf-win -p rf-app --tests -j 4` — 0;
+целевые тесты: rf-core `recycle_bin` 32, rf-win 31 (включая `a_fallback_that_saves_one_item_per_set_is_still_dry`),
+rf-app 11 (`recycle_text`, `recycle_view`, `i18n::tests`) — все прошли. Пробник на синтетике
+(`%TEMP%\opencode`, реальная корзина только read-only `SHQueryRecycleBinW`: 50 047 / 135 522 140 560
+до и после в прогоне 11:24–11:28, не изменилась): lookup 49 572 — 10 008 → 44 мс; одиночное
+удаление 49 572 файлов 41 343 мс, 194 батча 44 825 мс (+8,4 %), 0 ошибок, 0 осталось;
+остановка после 3 батчей из 2 000 — 768 удалено, 1 232 осталось, 825 мс. Таблица —
+`BENCHMARKS.md` SF-031-A; логи — `%TEMP%\opencode\sf031-*.log`.
+
+Обзор (`stinger-reviewer`, только статика): раунд 1 — нужны правки (10 замечаний), все закрыты;
+раунд 2 — нужны правки (2 minor + 2), все закрыты (`find_by_keys` возвращает ошибку перечисления,
+`restore_selected`/`run`/`run_deletion` не стартуют при `busy`, `work_running` — счётчик,
+`empty_status`, порог `dry_sets`); раунд 3 — одобрено. Примечание обзора (не регрессия):
+`list_keys_here` через `for_each_item` по-прежнему кладёт пустой ключ при нечитаемом имени в
+пост-листинге — возможная отдельная правка `list_keys_only` на `(keys, all_named)`.
+
+Независимое тестирование (`stinger-tester`, изолированная синтетика): `cargo check` — 0,
+пример `recycle_bench` собирается; 74 теста прошли, 0 упало (rf-core 32, rf-win 31, rf-app 11);
+пробник n=700: `batched` 3 батча / left=0 / errors=0, `single` 1 / left=0 / errors=0,
+`batched` + `SF031_STOP_AFTER=1` 1 / left=444 / errors=0, `lookup` n=5000 114 → 2 мс; каждый
+прогон `bin untouched: yes` (50 049 / 135 522 186 489 до и после; между прогонами 11:28 и
+12:09 в реальной корзине появились 2 элемента извне — ни пробник, ни тесты в неё не пишут,
+тест отменённого обхода проверяет, что папка не тронута); остатков `sf031-probe-*` нет.
+Совместимость: в `rf-mac`/`macos` изменённые типы не используются; внешние вызовы
+`fastrecycle::recycle` (`status_center.rs`, `recycle_bench.rs`) и `recycle::empty(true)`
+(`actions.rs`) компилируются. Логи — `%TEMP%\opencode\sf031-indep-*.log`.
+
+Ограничения: реальный сбой shell на большом бине не воспроизведён (на синтетике 49 572
+обычных файла удалились одним вызовом); причина закрытия при оценке размера не доказана;
+семантика отмены GPUI `Task` при drop не проверена по исходникам; живой GUI-прогон страницы
+корзины не выполнялся; полная регрессия workspace не запускалась (в rf-win lib есть тесты,
+меняющие реальную корзину); Windows 10, ARM64, миллионы элементов не измерялись.
+
+Release: `cargo build --offline --locked --release -p rf-app --bin stingerfiles --bin directlook -j 2` —
+exit 0, 668 с (единственная сборка на итоговом коде; предупреждения только давние, в
+затронутых файлах 0): `stingerfiles.exe` 59 799 552 Б SHA-256 `24BA1E57…96BCE`,
+`directlook.exe` 42 024 448 Б SHA-256 `C1BCFA1C…DA4F`. Не устанавливалось, не пушилось;
+установленная копия не тронута.

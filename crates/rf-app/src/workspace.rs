@@ -426,12 +426,18 @@ pub fn release_drive(letter: char, cx: &mut App) {
 
 /// Something was recycled: every pane showing the Recycle Bin (any tab, any window) reads it again (issue 609).
 pub(crate) fn reload_bins(cx: &mut App) {
+    reload_bins_except(None, cx);
+}
+
+/// [`reload_bins`], leaving out one bin page: the page that has just deleted items and reads the bin again itself must not be
+/// listed twice (SF-031-A).
+pub(crate) fn reload_bins_except(skip: Option<EntityId>, cx: &mut App) {
     let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
     for (_, ws) in list {
         let Some(ws) = ws.upgrade() else { continue };
         let views: Vec<Entity<FolderView>> = ws.read(cx).tabs.iter().flat_map(|t| std::iter::once(t.left.clone()).chain(t.right.clone())).collect();
         for v in views {
-            v.update(cx, |v, cx| v.reload_bin(cx));
+            v.update(cx, |v, cx| v.reload_bin_except(skip, cx));
         }
     }
 }

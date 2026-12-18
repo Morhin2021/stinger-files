@@ -59,26 +59,39 @@ fn six_of(mut n: u64) -> String {
 }
 
 /// Bytes in a file or a folder and everything under it (links and junctions are not followed: their targets are not moved).
-fn size_of(p: &Path) -> u64 {
-    let Ok(m) = std::fs::symlink_metadata(p) else { return 0 };
+/// `None` when `cancel` stopped the walk (SF-031-A: a huge folder sent to the bin was measured with no way to stop).
+fn size_of(p: &Path, cancel: &dyn Fn() -> bool) -> Option<u64> {
+    let Ok(m) = std::fs::symlink_metadata(p) else { return Some(0) };
     if !m.is_dir() {
-        return m.len();
+        return Some(m.len());
     }
-    let mut total = 0;
+    let mut total = 0u64;
     let mut stack = vec![p.to_path_buf()];
     while let Some(dir) = stack.pop() {
+        if cancel() {
+            return None;
+        }
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         for e in rd.flatten() {
+            if cancel() {
+                return None;
+            }
             // (on Windows the entry's metadata comes from the directory listing itself: no extra call per file)
             let Ok(m) = e.metadata() else { continue };
             if m.is_dir() && !m.file_type().is_symlink() {
                 stack.push(e.path());
             } else {
-                total += m.len();
+                total = total.saturating_add(m.len());
             }
         }
     }
-    total
+    Some(total)
+}
+
+/// The size the bin must have room for: what it holds now and what is about to go in, without wrapping (a wrapped sum could pass
+/// the bin's size check with a number that fits and let an item too big for the bin bypass it).
+fn bin_total(already: u64, sizes: &[u64]) -> u64 {
+    sizes.iter().fold(already, |acc, &s| acc.saturating_add(s))
 }
 
 /// `X:\` of a plain drive-letter path, `None` for anything else (a share, a device path).
@@ -125,7 +138,9 @@ fn owned_by_user_or_system(owner: Option<&str>, user: &str) -> bool {
 
 /// Sends what it can of `paths` to the Recycle Bin by renaming (see the module notes) and returns the rest, for the shell's engine.
 /// Each item done is added to `tracker.results` as (original, its `$R` path), as the engine does. Nothing at all is done (all of
-/// `paths` come back) when the drive or the bin is not one this way is sure for.
+/// `paths` come back) when the drive or the bin is not one this way is sure for, and also when `tracker.cancel` is raised before
+/// or during the size walk: then every path comes back and the caller checks the flag instead of handing them to the shell
+/// (SF-031-A: measuring a huge folder to send to the bin could not be stopped).
 pub fn recycle(paths: &[PathBuf], tracker: &Arc<Tracker>) -> Vec<PathBuf> {
     let all = || paths.to_vec();
     let Some(root) = paths.first().and_then(|p| drive_root(p)) else { return all() };
@@ -150,10 +165,17 @@ pub fn recycle(paths: &[PathBuf], tracker: &Arc<Tracker>) -> Vec<PathBuf> {
     if paths.iter().any(|p| p.to_string_lossy().to_lowercase().starts_with(&bin_lower) || p.parent().is_none()) {
         return all();
     }
-    let sizes: Vec<u64> = paths.iter().map(|p| size_of(p)).collect();
+    let cancel = || tracker.cancel.load(Ordering::Relaxed);
+    let mut sizes = Vec::with_capacity(paths.len());
+    for p in paths {
+        match size_of(p, &cancel) {
+            Some(s) => sizes.push(s),
+            None => return all(),
+        }
+    }
     let settings = crate::organize::bin_settings(Path::new(&root));
     let Some(already) = bin_size(&root) else { return all() };
-    if !crate::organize::bin_accepts(settings, already + sizes.iter().sum::<u64>()) {
+    if !crate::organize::bin_accepts(settings, bin_total(already, &sizes)) {
         return all();
     }
 
@@ -337,6 +359,38 @@ mod tests {
         assert_eq!(drive_root(Path::new(r"c:\a")), Some(r"C:\".into()));
         assert_eq!(drive_root(Path::new(r"\\?\D:\a")), Some(r"D:\".into()));
         assert_eq!(drive_root(Path::new(r"\\server\share\a")), None);
+    }
+
+    /// SF-031-A: the room the bin needs is added up without wrapping.
+    #[test]
+    fn the_size_the_bin_needs_does_not_wrap() {
+        assert_eq!(bin_total(100, &[1, 2, 3]), 106);
+        assert_eq!(bin_total(u64::MAX - 1, &[5]), u64::MAX);
+        assert_eq!(bin_total(0, &[u64::MAX, u64::MAX]), u64::MAX);
+    }
+
+    /// SF-031-A review finding: a cancelled size walk gives no size, and a cancelled recycle renames nothing and returns every path.
+    #[test]
+    fn a_cancelled_walk_gives_no_size_and_nothing_is_recycled() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("rf-fastrecycle-cancel-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(root.join("inner")).unwrap();
+        std::fs::write(root.join("inner").join("a.txt"), b"hello").unwrap();
+        assert_eq!(size_of(&root, &|| false), Some(5));
+        let checks = std::cell::Cell::new(0u32);
+        let cancel_after_two = || {
+            let n = checks.get();
+            checks.set(n + 1);
+            n >= 2
+        };
+        assert_eq!(size_of(&root, &cancel_after_two), None, "a cancelled walk gives no size");
+        let tracker = Arc::new(Tracker::new(Box::new(|_, _, _| {}), Default::default()));
+        tracker.cancel.store(true, Ordering::Relaxed);
+        let rest = recycle(std::slice::from_ref(&root), &tracker);
+        assert_eq!(rest, vec![root.clone()]);
+        assert!(root.join("inner").join("a.txt").is_file(), "the item is untouched");
+        assert!(tracker.results.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// A folder of files goes to the real bin and comes back with Windows' own restore. Changes the user's Recycle Bin (one

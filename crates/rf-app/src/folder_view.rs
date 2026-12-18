@@ -1868,7 +1868,15 @@ impl FolderView {
     /// The Recycle Bin page reads the bin again; nothing anywhere else (issue 609: a tab showing the bin did not see what another
     /// tab had just recycled; the bin sends no change notice we watch).
     pub(crate) fn reload_bin(&mut self, cx: &mut Context<Self>) {
+        self.reload_bin_except(None, cx);
+    }
+
+    /// [`Self::reload_bin`], leaving out one bin page (it reads the bin itself — SF-031-A).
+    pub(crate) fn reload_bin_except(&mut self, skip: Option<EntityId>, cx: &mut Context<Self>) {
         if let (Location::RecycleBin, Some(rv)) = (self.location(), self.recycle.clone()) {
+            if Some(rv.entity_id()) == skip {
+                return;
+            }
             rv.update(cx, |r, cx| r.reload(cx));
         }
     }

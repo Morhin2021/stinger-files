@@ -1421,3 +1421,32 @@ trees equal to the reference. WinRAR is slow on small-file 7z archives regardles
 flag (even a 7-Zip-made non-solid archive takes 32 s; a single-file archive 0.1 s), while 7-Zip extracts all
 of them in under 0.1 s: not related to SF-029-E. Not measured: larger archives beyond the acceptance's
 5 000-file solid 7z (986.3 s in WinRAR, 1.7 s in 7-Zip), other WinRAR versions, other machines.
+
+## SF-031-A — huge Recycle Bin: key lookup, batched shell deletion, cancel (2026-12-18)
+
+Isolated synthetic probe (`crates/rf-win/src/sf031_probe.rs`, ignored test; fixture under
+`%TEMP%\opencode\sf031-probe-<pid>-<nanos>`, empty files only; logs `%TEMP%\opencode\sf031-probe-*.log`).
+The real Recycle Bin was only queried read-only (`SHQueryRecycleBinW`: 50 047 items / 135 522 140 560 bytes
+before and after every run; unchanged). The shell deletion used the same engine call as the bin's
+(`SHCreateShellItemArrayFromIDLists` + `IFileOperation::DeleteItems` + `PerformOperations`,
+`FOF_NOCONFIRMATION | FOF_NOERRORUI`, no `FOF_ALLOWUNDO`, so the temporary files were deleted for good and never
+entered the bin).
+
+| Measurement | n | Result |
+|---|---|---|
+| Old `find_by_keys` style lookup (`Vec::contains` per key) | 49 572 keys | 10 008 ms |
+| Current `HashSet` lookup | 49 572 keys | 44 ms |
+| Same lookup, 20 000 keys | 20 000 keys | 1 012 ms vs 9 ms |
+| `SHParseDisplayName` of the fixture files (probe setup only) | 49 572 files | 114 617 ms (single run) / 114 723 ms (batched run) |
+| Fixture creation (empty files, probe setup only) | 49 572 files | 7 754 ms / 6 007 ms |
+| Shell `DeleteItems` in ONE call | 49 572 files | 41 343 ms, 0 errors, 0 left |
+| Shell `DeleteItems` in batches of 256 (194 calls) | 49 572 files | 44 825 ms (+8.4 %), 0 errors, 0 left |
+| Batched deletion stopped after 3 batches (`SF031_STOP_AFTER=3`) | 2 000 files | 825 ms, 768 deleted (3 × 256), 1 232 left, 0 errors |
+
+Note: the user's Recycle Bin failure (`E_UNEXPECTED` / `0x80070570`, 49 572 bin items in one call, 0 deleted)
+was **not** reproduced on plain temporary files: the shell deleted 49 572 ordinary files in one call here.
+The bin's items are the special `$R`/`$I` pairs of the bin folder, so the batching is justified by the user's
+log and the bin's folder semantics, not by a reproduced single-call error on synthetic files. The batch size
+(256) keeps each engine call short, lets a refused set be retried one item at a time, and costs about 8 % more
+wall time on this fixture. Not measured: a real bin of this size (it was never modified), millions of items,
+the bin folder's own enumeration time on the user's machine, Windows 10, ARM64.

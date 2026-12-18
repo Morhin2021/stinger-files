@@ -102,6 +102,8 @@ struct ShellPool {
 thread_local! {
     /// Set on the shell thread itself, so a [`call`] made from a job running there runs in place instead of waiting for itself.
     static ON_SHELL_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set on the Recycle Bin's own STA thread, so [`call_recycle`] made from a job running there runs in place (SF-031-A).
+    static ON_RECYCLE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The shell pool. It is replaceable on purpose (SF-013): a job that never returns takes its thread with it, and
@@ -119,6 +121,11 @@ static CLIPBOARD_THREAD: OnceLock<ShellThread> = OnceLock::new();
 /// The threads of [`run_menu`]: context menus' own STA, where their sessions live. The last one is the one in use; the ones before
 /// it got stuck in a job and were left behind (they still finish their own queue if their job ever returns).
 static MENU_THREADS: Mutex<Vec<&'static ShellThread>> = Mutex::new(Vec::new());
+/// The threads of [`call_recycle`]: the Recycle Bin's own STA. A long listing or deletion of a huge bin (SF-031-A) must not hold
+/// the shared shell thread that menus, icons and property sheets wait on.
+static RECYCLE_THREADS: Mutex<Vec<&'static ShellThread>> = Mutex::new(Vec::new());
+/// How long a Recycle Bin job (listing, deleting) may keep its thread before the next one starts a fresh thread.
+const RECYCLE_JOB_LIMIT: Duration = Duration::from_secs(600);
 /// A menu thread busy with one job for longer than this is taken as stuck: the next menu job gets a new thread.
 /// (SF-028: a job given its own longer limit through [`run_menu_for`] is judged by that limit instead.)
 const MENU_STUCK_AFTER: Duration = Duration::from_secs(3);
@@ -178,6 +185,11 @@ fn drain(hwnd: HWND) {
     let menu = MENU_THREADS.lock().iter().copied().find(|t| t.hwnd == target);
     if let Some(t) = menu {
         drain_one(t, hwnd);
+        return;
+    }
+    let recycle = RECYCLE_THREADS.lock().iter().copied().find(|t| t.hwnd == target);
+    if let Some(t) = recycle {
+        drain_one(t, hwnd);
     }
 }
 
@@ -195,12 +207,13 @@ fn drain_one(t: &ShellThread, hwnd: HWND) {
     }
 }
 
-fn start(name: &str, shell_thread: bool) -> ShellThread {
+fn start(name: &str, shell_thread: bool, recycle_thread: bool) -> ShellThread {
     let (tx, rx) = std::sync::mpsc::channel::<(isize, ThreadId)>();
     std::thread::Builder::new()
         .name(name.into())
         .spawn(move || unsafe {
             ON_SHELL_THREAD.with(|c| c.set(shell_thread));
+            ON_RECYCLE_THREAD.with(|c| c.set(recycle_thread));
             let _ = OleInitialize(None);
             let id = std::thread::current().id();
             let hinst = GetModuleHandleW(None).unwrap_or_default();
@@ -331,7 +344,7 @@ fn run_with_limit(job: JobFn, limit: Duration) {
     }
 
     if p.current.is_none() {
-        let fresh = Arc::new(start("rf-shell-sta", true));
+        let fresh = Arc::new(start("rf-shell-sta", true, false));
         p.current = Some(fresh.clone());
         post(&fresh, job);
         return;
@@ -341,7 +354,7 @@ fn run_with_limit(job: JobFn, limit: Duration) {
         // the current thread is stuck: leave it as a retired one, carry what it has not reached yet to the new one
         let old = p.current.take().expect("current checked above");
         log::warn!("shell thread has run a job for over {limit:?}: starting a new one (SF-013)");
-        let fresh = Arc::new(start("rf-shell-sta", true));
+        let fresh = Arc::new(start("rf-shell-sta", true, false));
         fresh.queue.lock().extend(std::mem::take(&mut *old.queue.lock()));
         p.retired.push(old);
         p.current = Some(fresh.clone());
@@ -389,7 +402,7 @@ pub fn run_session(session: u64, f: impl FnOnce(HWND) + Send + 'static) {
 /// (a Discord report, 2026-11-24: "I cannot drag an item out of the app to another app. It only gets highlighted"). A drag is a
 /// gesture the hand is in the middle of: it must begin at once, whatever else the shell is asked.
 pub fn run_drag(f: impl FnOnce(HWND) + Send + 'static) {
-    post(DRAG_THREAD.get_or_init(|| start("rf-drag-sta", false)), Job { f: Box::new(f), limit: SHELL_JOB_LIMIT });
+    post(DRAG_THREAD.get_or_init(|| start("rf-drag-sta", false, false)), Job { f: Box::new(f), limit: SHELL_JOB_LIMIT });
 }
 
 /// Runs `f` on the preview STA thread: a dedicated OLE STA thread with its own message pump for
@@ -401,7 +414,7 @@ pub fn run_drag(f: impl FnOnce(HWND) + Send + 'static) {
 /// from the UI window to its owned popup — and conversely a slow preview handler blocked unrelated
 /// shell work.
 pub fn run_preview(f: impl FnOnce(HWND) + Send + 'static) {
-    post(PREVIEW_THREAD.get_or_init(|| start("rf-preview-sta", false)), Job { f: Box::new(f), limit: SHELL_JOB_LIMIT });
+    post(PREVIEW_THREAD.get_or_init(|| start("rf-preview-sta", false, false)), Job { f: Box::new(f), limit: SHELL_JOB_LIMIT });
 }
 
 /// Runs `f` on the clipboard thread: a thread like the shell thread (OLE, a message pump, a hidden owner window that `f` receives,
@@ -411,7 +424,7 @@ pub fn run_preview(f: impl FnOnce(HWND) + Send + 'static) {
 /// returned there (a slow property handler, a hung server) left Ctrl+C, Ctrl+X and Ctrl+V doing nothing for the rest of the
 /// session, with nothing in the log. Drags, previews and menus have their own threads for the same reason.
 pub fn run_clipboard(f: impl FnOnce(HWND) + Send + 'static) {
-    post(CLIPBOARD_THREAD.get_or_init(|| start("rf-clipboard-sta", false)), Job { f: Box::new(f), limit: SHELL_JOB_LIMIT });
+    post(CLIPBOARD_THREAD.get_or_init(|| start("rf-clipboard-sta", false, false)), Job { f: Box::new(f), limit: SHELL_JOB_LIMIT });
 }
 
 /// Runs `f` on a menu thread: a thread like the shell thread that builds and runs the context menus' shell parts (their sessions,
@@ -461,9 +474,71 @@ fn menu_thread() -> &'static ShellThread {
             return t;
         }
     }
-    let fresh: &'static ShellThread = Box::leak(Box::new(start("rf-menu-sta", true)));
+    let fresh: &'static ShellThread = Box::leak(Box::new(start("rf-menu-sta", true, false)));
     threads.push(fresh);
     fresh
+}
+
+/// The Recycle Bin thread the next job goes to: the last one, unless it has been busy past its job's limit; then one left behind
+/// earlier that recovered, or a fresh one, up to [`MAX_SHELL_THREADS`]. A bin listing or deletion of tens of thousands of items can
+/// take minutes (SF-031-A): it runs here so the shared shell thread (menus, icons, property sheets) stays free.
+fn recycle_thread() -> &'static ShellThread {
+    let mut threads = RECYCLE_THREADS.lock();
+    let now = Instant::now();
+    if let Some(&t) = threads.last() {
+        let (started, running_limit) = t.busy();
+        if !is_stuck(started, now, running_limit.max(SHELL_JOB_LIMIT)) {
+            return t;
+        }
+        log::warn!("recycle: the bin thread has been busy with one job; a new one takes over (SF-031-A)");
+        if let Some(&free) = threads.iter().find(|t| {
+            let (started, running_limit) = t.busy();
+            !is_stuck(started, now, running_limit.max(SHELL_JOB_LIMIT))
+        }) {
+            return free;
+        }
+        if threads.len() >= MAX_SHELL_THREADS {
+            log::warn!("all {MAX_SHELL_THREADS} recycle threads are busy (SF-031-A): reusing the newest");
+            return t;
+        }
+    }
+    let fresh: &'static ShellThread = Box::leak(Box::new(start("rf-recycle-sta", false, true)));
+    threads.push(fresh);
+    fresh
+}
+
+/// Runs `f` on the Recycle Bin's STA thread (its own hidden owner window and message pump), with `limit` as the time the job may
+/// take before the next recycle job starts a fresh thread instead of queueing behind it.
+pub fn run_recycle_for(limit: Duration, f: impl FnOnce(HWND) + Send + 'static) {
+    post(recycle_thread(), Job { f: Box::new(f), limit });
+}
+
+/// Like [`run_recycle_for`] with the bin work's own long limit.
+pub fn run_recycle(f: impl FnOnce(HWND) + Send + 'static) {
+    run_recycle_for(RECYCLE_JOB_LIMIT, f);
+}
+
+/// Whether the calling thread is a Recycle Bin job thread (a job running there must run nested bin work in place instead of
+/// posting it to the same thread and waiting for itself — SF-031-A).
+pub fn on_recycle_thread() -> bool {
+    ON_RECYCLE_THREAD.with(|c| c.get())
+}
+
+/// Runs `f` on the Recycle Bin's STA thread and waits for its answer, at most `limit`. `None` when the thread did not get to it or
+/// did not finish in that time (the job still runs to its end there; its answer is dropped). A call made from inside a recycle job
+/// runs in place.
+pub fn call_recycle<R: Send + 'static>(limit: Duration, f: impl FnOnce() -> R + Send + 'static) -> Option<R> {
+    if ON_RECYCLE_THREAD.with(|c| c.get()) {
+        return Some(f());
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    run_recycle_for(
+        limit,
+        move |_| {
+            let _ = tx.send(f());
+        },
+    );
+    rx.recv_timeout(limit).ok()
 }
 
 /// Whether a thread that began its current job at `since` (`None`: idle) is stuck by `now`.
@@ -615,6 +690,27 @@ mod tests {
         });
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().as_deref(), Some("rf-drag-sta"));
         assert_eq!(super::call(Duration::from_secs(10), || std::thread::current().name().map(str::to_string)), Some(Some("rf-shell-sta".to_string())));
+    }
+
+    /// SF-031-A: bin work runs on its own STA, so a long listing or deletion of a huge Recycle Bin does not hold the shared
+    /// shell thread that menus and icons wait on; a nested call runs in place.
+    #[test]
+    fn recycle_jobs_have_their_own_sta_thread_apart_from_the_shell_thread() {
+        let _one = ONE_AT_A_TIME.lock();
+        // the shared shell thread is busy for a long while
+        super::run(|_| std::thread::sleep(Duration::from_millis(1200)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::run_recycle(move |owner| {
+            let name = std::thread::current().name().map(str::to_string);
+            let nested = super::call_recycle(Duration::from_secs(5), || 42);
+            let _ = tx.send((!owner.0.is_null(), name, nested));
+        });
+        let (has_owner, name, nested) =
+            rx.recv_timeout(Duration::from_millis(800)).expect("the recycle job ran while the shell thread was busy");
+        assert!(has_owner, "it has an owner window of its own");
+        assert_eq!(name.as_deref(), Some("rf-recycle-sta"));
+        assert_eq!(nested, Some(42), "a call from inside a recycle job runs in place");
+        assert_eq!(super::call_recycle(Duration::from_secs(5), || 7), Some(7));
     }
 
     #[test]

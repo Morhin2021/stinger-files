@@ -180,6 +180,19 @@ pub trait BinBackend {
     fn list_keys(&self) -> anyhow::Result<Vec<String>>;
     /// Deletes exactly these items for good. May delete fewer (an item in use); an error says why nothing, or not everything, went.
     fn delete_keys(&self, keys: &[String]) -> anyhow::Result<()>;
+    /// Like [`BinBackend::delete_keys`], but in batches the shell can take: reports `(done, total)` items as batches finish and
+    /// stops between batches once `cancel` is true (items already gone stay gone). The default is one call, as before.
+    fn delete_keys_tracked(&self, keys: &[String], progress: &mut dyn FnMut(usize, usize), cancel: &dyn Fn() -> bool) -> anyhow::Result<()> {
+        if cancel() {
+            return Ok(());
+        }
+        progress(0, keys.len());
+        let r = self.delete_keys(keys);
+        if !cancel() {
+            progress(keys.len(), keys.len());
+        }
+        r
+    }
 }
 
 /// What a deletion did, found by listing the bin before and after (the shell's own answer is not trusted alone).
@@ -197,11 +210,14 @@ pub struct DeleteReport {
     /// The deletion was sent and the answer never came (the shell thread did not answer in time, or the bin could not be listed
     /// afterwards): the request may still run, or may have run, so `deleted` and `left` are not claimed.
     pub unknown: bool,
+    /// The user stopped it before it was finished: `deleted` and `left` say what had gone by then. A cancel flag raised just as
+    /// the last item went is not a cancellation (`left` is 0 then and the deletion is complete).
+    pub cancelled: bool,
 }
 
 impl DeleteReport {
     pub fn all_done(&self) -> bool {
-        !self.unknown && self.error.is_none() && self.left == 0 && self.collateral == 0 && self.deleted == self.requested
+        !self.unknown && !self.cancelled && self.error.is_none() && self.left == 0 && self.collateral == 0 && self.deleted == self.requested
     }
 }
 
@@ -220,28 +236,67 @@ impl std::error::Error for TimedOut {}
 /// Deletes `keys` through `backend` and checks the result against the bin's listing before and after.
 /// With no keys nothing is asked of the backend. Keys the bin does not have (gone already) are not counted as requested.
 pub fn delete_through(backend: &dyn BinBackend, keys: &[String]) -> DeleteReport {
+    delete_through_with(backend, keys, &mut |_, _| {}, &|| false)
+}
+
+/// [`delete_through`] with progress `(done, total)` items and a `cancel` check (the backend stops between batches; what had gone
+/// by then is still counted from the bin's listing afterwards).
+pub fn delete_through_with(
+    backend: &dyn BinBackend,
+    keys: &[String],
+    progress: &mut dyn FnMut(usize, usize),
+    cancel: &dyn Fn() -> bool,
+) -> DeleteReport {
     let mut asked: Vec<String> = keys.iter().map(|k| key_of(k)).collect();
     asked.sort();
     asked.dedup();
-    let mut r = DeleteReport::default();
     if asked.is_empty() {
-        return r;
+        return DeleteReport::default();
     }
     let before: HashSet<String> = match backend.list_keys() {
         Ok(v) => v.into_iter().map(|k| key_of(&k)).collect(),
         Err(e) => {
-            r.requested = asked.len();
-            r.left = asked.len();
-            r.error = Some(format!("{e:#}"));
-            return r;
+            return DeleteReport { requested: asked.len(), left: asked.len(), error: Some(format!("{e:#}")), ..Default::default() };
         }
     };
     asked.retain(|k| before.contains(k));
-    r.requested = asked.len();
     if asked.is_empty() {
+        return DeleteReport::default();
+    }
+    delete_listed(backend, &asked, &before, progress, cancel)
+}
+
+/// Empties the bin through `backend`: every key the bin holds when this starts is deleted, in tracked batches with progress and
+/// cancel. Items put into the bin after that listing are not asked for and stay (SF-031-A: "Empty Recycle Bin" on the bin's page
+/// used to delete only the keys the page had listed, missing what came in since).
+pub fn empty_through_with(backend: &dyn BinBackend, progress: &mut dyn FnMut(usize, usize), cancel: &dyn Fn() -> bool) -> DeleteReport {
+    let before: HashSet<String> = match backend.list_keys() {
+        Ok(v) => v.into_iter().map(|k| key_of(&k)).collect(),
+        Err(e) => return DeleteReport { error: Some(format!("{e:#}")), ..Default::default() },
+    };
+    let mut asked: Vec<String> = before.iter().cloned().collect();
+    asked.sort();
+    if asked.is_empty() {
+        return DeleteReport::default();
+    }
+    delete_listed(backend, &asked, &before, progress, cancel)
+}
+
+/// The deletion after the bin's first listing: `asked` are the sorted, unique keys the bin had then; `before` is that listing.
+fn delete_listed(
+    backend: &dyn BinBackend,
+    asked: &[String],
+    before: &HashSet<String>,
+    progress: &mut dyn FnMut(usize, usize),
+    cancel: &dyn Fn() -> bool,
+) -> DeleteReport {
+    let mut r = DeleteReport { requested: asked.len(), ..Default::default() };
+    if cancel() {
+        r.cancelled = true;
+        r.left = r.requested;
         return r;
     }
-    if let Err(e) = backend.delete_keys(&asked) {
+    if let Err(e) = backend.delete_keys_tracked(asked, progress, cancel) {
         r.error = Some(format!("{e:#}"));
         if e.downcast_ref::<TimedOut>().is_some() {
             // The request is still queued on the shell thread, which is the same thread a listing would wait on: do not wait for
@@ -250,6 +305,7 @@ pub fn delete_through(backend: &dyn BinBackend, keys: &[String]) -> DeleteReport
             return r;
         }
     }
+    let asked_cancel = cancel();
     match backend.list_keys() {
         Ok(v) => {
             let after: HashSet<String> = v.into_iter().map(|k| key_of(&k)).collect();
@@ -257,10 +313,15 @@ pub fn delete_through(backend: &dyn BinBackend, keys: &[String]) -> DeleteReport
             r.left = asked.iter().filter(|k| after.contains(*k)).count();
             r.deleted = r.requested - r.left;
             r.collateral = before.iter().filter(|k| !asked_set.contains(k) && !after.contains(*k)).count();
+            // (a cancel raised just as the last item went stopped nothing: the report is not a cancellation then — SF-031-A)
+            if asked_cancel && r.left > 0 {
+                r.cancelled = true;
+            }
         }
         Err(e) => {
             // the outcome is unknown: nothing is claimed
             r.unknown = true;
+            r.cancelled = asked_cancel;
             r.error.get_or_insert(format!("{e:#}"));
         }
     }
@@ -508,11 +569,125 @@ mod tests {
     fn exactly_the_asked_items_are_deleted() {
         let bin = FakeBin::new(&["a", "b", "c", "d"]);
         let r = delete_through(&bin, &s(&["B", "c"]));
-        assert_eq!(r, DeleteReport { requested: 2, deleted: 2, left: 0, collateral: 0, error: None, unknown: false });
+        assert_eq!(r, DeleteReport { requested: 2, deleted: 2, left: 0, collateral: 0, error: None, unknown: false, cancelled: false });
         assert!(r.all_done());
         assert_eq!(*bin.items.borrow(), s(&["a", "d"]));
         // the backend was asked for the two keys, once
         assert_eq!(*bin.calls.borrow(), vec![s(&["b", "c"])]);
+    }
+
+    /// A deletion can be stopped between batches: what had gone is counted, what stayed is left, and it is not a success.
+    #[test]
+    fn a_cancelled_deletion_says_what_went_and_what_stayed() {
+        struct Stoppable {
+            items: RefCell<Vec<String>>,
+            stop: RefCell<bool>,
+            calls: RefCell<Vec<Vec<String>>>,
+        }
+        impl BinBackend for Stoppable {
+            fn list_keys(&self) -> anyhow::Result<Vec<String>> {
+                Ok(self.items.borrow().clone())
+            }
+            fn delete_keys(&self, _: &[String]) -> anyhow::Result<()> {
+                panic!("the tracked route is used")
+            }
+            fn delete_keys_tracked(&self, keys: &[String], progress: &mut dyn FnMut(usize, usize), cancel: &dyn Fn() -> bool) -> anyhow::Result<()> {
+                let mut done = 0;
+                for batch in keys.chunks(2) {
+                    if cancel() {
+                        break;
+                    }
+                    self.calls.borrow_mut().push(batch.to_vec());
+                    self.items.borrow_mut().retain(|i| !batch.contains(i));
+                    done += batch.len();
+                    progress(done, keys.len());
+                    if done >= 2 {
+                        *self.stop.borrow_mut() = true;
+                    }
+                }
+                Ok(())
+            }
+        }
+        let bin = Stoppable { items: RefCell::new(s(&["a", "b", "c", "d"])), stop: RefCell::new(false), calls: RefCell::new(vec![]) };
+        let cancel = || *bin.stop.borrow();
+        let mut seen = Vec::new();
+        let mut progress = |d: usize, t: usize| seen.push((d, t));
+        let r = delete_through_with(&bin, &s(&["a", "b", "c", "d"]), &mut progress, &cancel);
+        assert!(r.cancelled && !r.all_done());
+        assert_eq!((r.requested, r.deleted, r.left, r.collateral), (4, 2, 2, 0));
+        assert_eq!(r.error, None);
+        assert_eq!(seen, vec![(2, 4)]);
+        assert_eq!(*bin.items.borrow(), s(&["c", "d"]));
+    }
+
+    /// A batched backend reports progress and may fail after part of the set was done: the error is kept, the bin says what went.
+    #[test]
+    fn progress_and_an_error_from_a_batched_backend_are_reported_together() {
+        struct Partial;
+        impl BinBackend for Partial {
+            fn list_keys(&self) -> anyhow::Result<Vec<String>> {
+                Ok(s(&["a", "b", "c"]))
+            }
+            fn delete_keys(&self, _: &[String]) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn delete_keys_tracked(&self, keys: &[String], progress: &mut dyn FnMut(usize, usize), _: &dyn Fn() -> bool) -> anyhow::Result<()> {
+                progress(1, keys.len());
+                anyhow::bail!("corrupt record")
+            }
+        }
+        // (the listing is static here, so "a" is still said to be in the bin: the report trusts the listing)
+        let mut seen = Vec::new();
+        let r = delete_through_with(&Partial, &s(&["a", "b"]), &mut |d, t| seen.push((d, t)), &|| false);
+        assert_eq!(seen, vec![(1, 2)]);
+        assert_eq!(r.error.as_deref(), Some("corrupt record"));
+        assert_eq!((r.requested, r.deleted, r.left), (2, 0, 2));
+        assert!(!r.all_done());
+    }
+
+    #[test]
+    fn a_cancel_before_anything_is_asked_deletes_nothing() {
+        let bin = FakeBin::new(&["a", "b"]);
+        let r = delete_through_with(&bin, &s(&["a"]), &mut |_, _| {}, &|| true);
+        assert!(r.cancelled && !r.all_done());
+        assert_eq!((r.requested, r.deleted, r.left), (1, 0, 1));
+        assert!(bin.calls.borrow().is_empty());
+        assert_eq!(*bin.items.borrow(), s(&["a", "b"]));
+    }
+
+    /// A cancel flag raised just as the last item went stopped nothing: the report is a plain success, not a cancellation.
+    #[test]
+    fn a_cancel_raised_after_the_last_item_went_is_not_a_cancellation() {
+        let bin = FakeBin::new(&["a"]);
+        let cancel = || !bin.calls.borrow().is_empty();
+        let r = delete_through_with(&bin, &s(&["a"]), &mut |_, _| {}, &cancel);
+        assert_eq!(r, DeleteReport { requested: 1, deleted: 1, left: 0, collateral: 0, error: None, unknown: false, cancelled: false });
+        assert!(r.all_done());
+    }
+
+    /// Emptying deletes everything the bin holds when it starts, not only what a page listed earlier.
+    #[test]
+    fn emptying_deletes_everything_listed_when_it_starts() {
+        let bin = FakeBin::new(&["a", "b", "c"]);
+        let r = empty_through_with(&bin, &mut |_, _| {}, &|| false);
+        assert_eq!(r, DeleteReport { requested: 3, deleted: 3, left: 0, collateral: 0, error: None, unknown: false, cancelled: false });
+        assert!(bin.items.borrow().is_empty());
+        assert_eq!(*bin.calls.borrow(), vec![s(&["a", "b", "c"])]);
+        // an empty bin: nothing is asked of the backend
+        let empty = FakeBin::new(&[]);
+        assert_eq!(empty_through_with(&empty, &mut |_, _| {}, &|| false), DeleteReport::default());
+        assert!(empty.calls.borrow().is_empty());
+    }
+
+    /// An emptying stopped before it began leaves everything and says so.
+    #[test]
+    fn a_cancelled_emptying_leaves_the_bin_as_it_was() {
+        let bin = FakeBin::new(&["a", "b"]);
+        let r = empty_through_with(&bin, &mut |_, _| {}, &|| true);
+        assert_eq!(r, DeleteReport { requested: 2, deleted: 0, left: 2, collateral: 0, error: None, unknown: false, cancelled: true });
+        assert!(!r.all_done());
+        assert!(bin.calls.borrow().is_empty());
+        assert_eq!(*bin.items.borrow(), s(&["a", "b"]));
     }
 
     #[test]

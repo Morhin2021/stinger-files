@@ -7,6 +7,8 @@
 
 use crate::t;
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::assets::IconName as L;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -41,6 +43,8 @@ struct Band {
 
 pub struct RecycleView {
     items: Vec<RecycleItem>,
+    /// Sum of the items' sizes (kept when the list is read, not added up on every draw — SF-031-A).
+    total: u64,
     /// The rows shown: indices into `items`, filtered and in sort order.
     order: Vec<usize>,
     /// Indices into `items`.
@@ -61,6 +65,15 @@ pub struct RecycleView {
     _search_sub: Option<Subscription>,
     loading: bool,
     busy: bool,
+    /// Restores, deletions and emptyings still running (a count, not a flag: a list read or an operation that finishes meanwhile
+    /// must not re-enable the page or drop another operation's progress and cancel handle — SF-031-A).
+    work_running: usize,
+    /// `(done, total)` items of the deletion running now (SF-031-A).
+    progress: Option<(usize, usize)>,
+    /// Raised by the Cancel button; the deletion stops between batches.
+    cancel: Option<Arc<AtomicBool>>,
+    /// The last list could not be read: the page must not say the bin is empty then.
+    load_failed: bool,
     _task: Option<Task<()>>,
     /// The view takes the keyboard once, so Delete and Shift+Delete reach it (and not the folder list behind it).
     focus: FocusHandle,
@@ -102,6 +115,7 @@ impl RecycleView {
         let _images_sub = cx.observe(&images, |_, _, cx| cx.notify());
         let mut this = Self {
             items: Vec::new(),
+            total: 0,
             order: Vec::new(),
             selected: HashSet::new(),
             anchor: None,
@@ -115,6 +129,10 @@ impl RecycleView {
             _search_sub: None,
             loading: true,
             busy: false,
+            work_running: 0,
+            progress: None,
+            cancel: None,
+            load_failed: false,
             _task: None,
             focus: cx.focus_handle(),
             took_focus: false,
@@ -130,18 +148,45 @@ impl RecycleView {
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.loading = true;
-        let work = cx.background_spawn(async move {
-            rf_win::shell::ensure_com();
-            rf_win::recycle::list().unwrap_or_default()
-        });
+        let work = cx.background_spawn(async move { rf_win::recycle::list() });
         self._task = Some(cx.spawn(async move |this, cx| {
-            let items = work.await;
+            let result = work.await;
             let _ = this.update(cx, |v, cx| {
-                v.items = items;
-                v.rearrange(cx);
-                v.selected.clear();
+                match result {
+                    Ok(items) => {
+                        v.items = items;
+                        v.total = v.items.iter().fold(0u64, |acc, i| acc.saturating_add(i.size));
+                        // (a successful read after a failed one clears the old error from the status line)
+                        if v.load_failed {
+                            v.status = None;
+                        }
+                        v.load_failed = false;
+                        v.rearrange(cx);
+                        v.selected.clear();
+                    }
+                    // (SF-031-A: a failed listing used to become an empty list, so a bin that could not be read looked empty)
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        log::warn!("recycle: {msg}");
+                        // (rows from before a failed reload would claim to be what the bin holds now)
+                        v.items.clear();
+                        v.total = 0;
+                        v.order.clear();
+                        v.selected.clear();
+                        v.anchor = None;
+                        v.sweep = None;
+                        v.load_failed = true;
+                        v.status = Some((recycle_text::load_failed(&msg), true));
+                    }
+                }
                 v.loading = false;
-                v.busy = false;
+                // (a read that finishes while a restore or deletion is still running must not re-enable the buttons or drop the
+                // deletion's progress and cancel handle: the operation's own completion reads the list again and clears them —
+                // SF-031-A)
+                if v.work_running == 0 {
+                    v.busy = false;
+                    v.progress = None;
+                }
                 cx.notify();
             });
         }));
@@ -165,22 +210,32 @@ impl RecycleView {
     }
 
     fn run(&mut self, cx: &mut Context<Self>, f: impl FnOnce() -> anyhow::Result<()> + Send + 'static) {
+        // (one operation at a time: a second click before the next frame must not start a second restore — SF-031-A review)
+        if self.busy {
+            return;
+        }
         self.busy = true;
+        self.work_running += 1;
         let work = cx.background_spawn(async move {
-            rf_win::shell::ensure_com();
             if let Err(e) = f() {
                 log::warn!("recycle: {e:#}");
             }
         });
         cx.spawn(async move |this, cx| {
             work.await;
-            let _ = this.update(cx, |v, cx| v.reload(cx));
+            let _ = this.update(cx, |v, cx| {
+                v.work_running = v.work_running.saturating_sub(1);
+                v.reload(cx);
+            });
         })
         .detach();
         cx.notify();
     }
 
     fn restore_selected(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         // (only rows that are shown: the same rule as the deletion's)
         let items: Vec<RecycleItem> = rf_core::recycle_bin::command_targets(&self.order, &self.selected).into_iter().filter_map(|i| self.items.get(i).cloned()).collect();
         if !items.is_empty() {
@@ -196,8 +251,8 @@ impl RecycleView {
             return;
         }
         self.status = None;
-        // (on the shell thread, where the bin's verbs run)
-        rf_win::sta::run(move |_| {
+        // (on the bin's own STA thread, where the bin's verbs run)
+        rf_win::sta::run_recycle(move |_| {
             if let Err(e) = rf_win::recycle::cut(&items) {
                 log::warn!("recycle bin: cut: {e:#}");
             }
@@ -205,13 +260,28 @@ impl RecycleView {
         cx.notify();
     }
 
-    fn empty_bin(&mut self, cx: &mut Context<Self>) {
-        if self.items.is_empty() || self.busy {
+    /// Empties the whole bin: our own confirmation, then the same batched, tracked, cancellable deletion as "delete permanently"
+    /// (SF-031-A: Windows' `SHEmptyRecycleBin` failed on a huge bin and offered no progress or cancel here).
+    fn empty_bin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.items.is_empty() || self.busy || self.settings.is_some() {
             return;
         }
-        self.status = None;
-        // confirm = true → Windows asks the user first
-        self.run(cx, || rf_win::recycle::empty(true));
+        let facts = rf_core::recycle_bin::delete_facts(self.items.iter().map(|i| (i.is_dir, i.size)));
+        let me = cx.entity().downgrade();
+        crate::prompt::show(
+            recycle_text::empty_title(),
+            Some(recycle_text::delete_message(facts, None)),
+            None,
+            vec![
+                crate::prompt::Button::new(t!("Kutuyu boşalt"), crate::prompt::Kind::Danger, move |_, _, cx| {
+                    let _ = me.update(cx, |v, cx| v.empty_now(cx));
+                    Ok(())
+                }),
+                crate::prompt::Button::cancel(),
+            ],
+            window,
+            cx,
+        );
     }
 
     /// Delete, Shift+Delete and Ctrl+D reach the page also while the search box has the keyboard (the box does not take the
@@ -255,19 +325,101 @@ impl RecycleView {
     }
 
     /// The deletion itself, off the UI thread; the list is read again and the status line says what happened (counted from the
-    /// bin's listing before and after, not from the shell's answer alone).
+    /// bin's listing before and after, not from the shell's answer alone). Runs in batches with progress and a cancel flag
+    /// (SF-031-A).
     fn delete_now(&mut self, keys: Vec<String>, cx: &mut Context<Self>) {
+        let total = keys.len();
+        self.run_deletion(total, cx, move |progress, cancel| {
+            rf_core::recycle_bin::delete_through_with(&rf_win::recycle::ShellBin, &keys, progress, cancel)
+        }, recycle_text::delete_status);
+    }
+
+    /// Empties the bin. The keys are listed when the deletion starts, not taken from the page's last read, so items put into the
+    /// bin since then go too (SF-031-A review finding: "Empty Recycle Bin" must empty the bin, not only the rows the page showed).
+    fn empty_now(&mut self, cx: &mut Context<Self>) {
+        let total = self.items.len();
+        self.run_deletion(total, cx, |progress, cancel| {
+            rf_core::recycle_bin::empty_through_with(&rf_win::recycle::ShellBin, progress, cancel)
+        }, recycle_text::empty_status);
+    }
+
+    /// Runs a deletion of `total` items off the UI thread: the header shows the progress read here, the Cancel button raises the
+    /// flag, and when the report is in the page says what happened (`status_of`), reads the list again and tells other windows'
+    /// bin pages to read it too (SF-031-A).
+    fn run_deletion<F>(&mut self, total: usize, cx: &mut Context<Self>, run: F, status_of: fn(&rf_core::recycle_bin::DeleteReport) -> (String, bool))
+    where
+        F: FnOnce(&mut dyn FnMut(usize, usize), &dyn Fn() -> bool) -> rf_core::recycle_bin::DeleteReport + Send + 'static,
+    {
+        if self.busy {
+            return;
+        }
         self.busy = true;
+        self.work_running += 1;
         self.status = None;
-        let work = cx.background_spawn(async move { rf_core::recycle_bin::delete_through(&rf_win::recycle::ShellBin, &keys) });
+        self.progress = Some((0, total));
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel = Some(cancel.clone());
+        let prog = Arc::new(std::sync::Mutex::new((0usize, total)));
+        let prog_bg = prog.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let work = cx.background_spawn(async move {
+            let mut progress = |d: usize, t: usize| {
+                if let Ok(mut p) = prog_bg.lock() {
+                    *p = (d, t);
+                }
+            };
+            let stopped = || cancel.load(Ordering::Relaxed);
+            run(&mut progress, &stopped)
+        });
+        // (the worker thread cannot touch the UI: its progress is read here while it runs)
+        let prog_ui = prog.clone();
+        let done_ui = done.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                if done_ui.load(Ordering::Relaxed) {
+                    break;
+                }
+                cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
+                // (checked again: the deletion may have ended during the wait, and a late update would bring the line back)
+                if done_ui.load(Ordering::Relaxed) {
+                    break;
+                }
+                let p = prog_ui.lock().map(|p| *p).unwrap_or((0, 0));
+                let _ = this.update(cx, |v, cx| {
+                    if v.progress != Some(p) {
+                        v.progress = Some(p);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
         cx.spawn(async move |this, cx| {
             let report = work.await;
-            if report.error.is_some() || report.collateral > 0 {
-                log::warn!("recycle delete: requested {}, deleted {}, left {}, collateral {}, error {:?}", report.requested, report.deleted, report.left, report.collateral, report.error);
+            done.store(true, Ordering::Relaxed);
+            if report.error.is_some() || report.collateral > 0 || report.cancelled {
+                log::warn!(
+                    "recycle delete: requested {}, deleted {}, left {}, collateral {}, cancelled {}, error {:?}",
+                    report.requested,
+                    report.deleted,
+                    report.left,
+                    report.collateral,
+                    report.cancelled,
+                    report.error
+                );
             }
             let _ = this.update(cx, |v, cx| {
-                v.status = Some(recycle_text::delete_status(&report));
+                v.work_running = v.work_running.saturating_sub(1);
+                if v.work_running == 0 {
+                    v.progress = None;
+                    v.cancel = None;
+                }
+                // (the deletion's own status must survive the reload that follows, even after a failed read in between)
+                v.load_failed = false;
+                v.status = Some(status_of(&report));
                 v.reload(cx);
+                // (other windows' bin pages read the bin again; this page already does)
+                crate::workspace::reload_bins_except(Some(cx.entity_id()), cx);
             });
         })
         .detach();
@@ -452,7 +604,7 @@ impl Render for RecycleView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.row_hit = false;
         let p = Palette::for_window(window);
-        let total: u64 = self.items.iter().map(|i| i.size).sum();
+        let total = self.total;
         let has_sel = !self.selected.is_empty();
         let search = match &self.search {
             Some(s) => s.clone(),
@@ -517,6 +669,28 @@ impl Render for RecycleView {
                     }))
                     .children(self.status.as_ref().map(|(s, problem)| {
                         div().text_xs().text_color(if *problem { p.danger } else { p.text_secondary }).child(s.clone())
+                    }))
+                    // (SF-031-A: a deletion running in batches says how far it is and can be stopped between batches)
+                    .children(self.progress.map(|(done, n)| {
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().text_xs().text_color(p.text_secondary).child(recycle_text::delete_progress(done, n)))
+                            .child(
+                                div()
+                                    .id("rb-cancel")
+                                    .cursor_pointer()
+                                    .rounded(theme::RADIUS_SM)
+                                    .p(px(2.))
+                                    .hover(|s| s.bg(p.hover))
+                                    .child(Icon::new(L::X).size(px(12.)).text_color(p.text_secondary))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(c) = &this.cancel {
+                                            c.store(true, Ordering::Relaxed);
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
                     })),
             )
             .child(
@@ -542,7 +716,7 @@ impl Render for RecycleView {
             .child(
                 // (a greyed button takes no click: an empty bin asked whether to empty it, issue 409)
                 button("rb-empty", L::Trash, t!("Kutuyu boşalt"), !self.items.is_empty() && !self.busy, &p)
-                    .when(!self.items.is_empty() && !self.busy, |b| b.on_click(cx.listener(|this, _, _, cx| this.empty_bin(cx)))),
+                    .when(!self.items.is_empty() && !self.busy, |b| b.on_click(cx.listener(|this, _, window, cx| this.empty_bin(window, cx)))),
             )
             .child(
                 button("rb-settings", L::Settings, t!("Ayarlar"), true, &p).on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
@@ -551,13 +725,18 @@ impl Render for RecycleView {
         let body: AnyElement = if self.loading && self.items.is_empty() {
             div().p_6().text_sm().text_color(p.text_secondary).child(t!("Yükleniyor…")).into_any_element()
         } else if self.items.is_empty() {
+            // (SF-031-A: a bin whose list could not be read must not be drawn as an empty bin)
             v_flex()
                 .flex_1()
                 .items_center()
                 .justify_center()
                 .gap_2()
                 .child(Icon::new(L::Trash).size(px(40.)).text_color(p.text_tertiary))
-                .child(div().text_color(p.text_secondary).child(t!("Geri dönüşüm kutusu boş")))
+                .child(
+                    div()
+                        .text_color(if self.load_failed { p.danger } else { p.text_secondary })
+                        .child(if self.load_failed { t!("Geri Dönüşüm Kutusu okunamadı") } else { t!("Geri dönüşüm kutusu boş") }),
+                )
                 .into_any_element()
         } else if self.order.is_empty() {
             div().p_6().text_sm().text_color(p.text_secondary).child(t!("Eşleşen öğe yok")).into_any_element()

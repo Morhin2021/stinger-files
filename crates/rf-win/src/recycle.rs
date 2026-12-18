@@ -1,7 +1,11 @@
 //! Recycle Bin through the shell namespace (list / restore / empty / info).
 //! Blocking + COM: call off the UI thread.
 
-use windows::Win32::Foundation::{HWND, PROPERTYKEY, S_OK};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{E_UNEXPECTED, HWND, PROPERTYKEY, S_OK};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::Common::{ITEMIDLIST, STRRET};
 use windows::Win32::System::SystemServices::{SFGAO_FOLDER, SFGAO_STREAM};
@@ -156,6 +160,10 @@ pub fn attribute_survey() -> anyhow::Result<(usize, usize, usize, usize, usize)>
 /// The keys ([`rf_core::recycle_bin::key_of`]) of everything in the bin, and nothing else is read from the items (no sizes, dates or
 /// attributes): the deletion lists the bin before and after, and a full listing of a big bin on the shared shell thread is costly.
 pub fn list_keys_only() -> anyhow::Result<Vec<String>> {
+    crate::sta::call_recycle(SHELL_LIMIT, list_keys_here).unwrap_or_else(|| Err(anyhow::Error::new(rf_core::recycle_bin::TimedOut)))
+}
+
+fn list_keys_here() -> anyhow::Result<Vec<String>> {
     let folder = bin_folder()?;
     let mut out = Vec::new();
     for_each_item(&folder, |f, p| out.push(rf_core::recycle_bin::key_of(&display_name(f, p, SHGDN_FORPARSING))))?;
@@ -175,6 +183,10 @@ fn refuse_without_shell(op: crate::engine_guard::Op) -> anyhow::Result<()> {
 
 /// Lists everything in the Recycle Bin (all drives), in shell order.
 pub fn list() -> anyhow::Result<Vec<RecycleItem>> {
+    crate::sta::call_recycle(SHELL_LIMIT, list_here).unwrap_or_else(|| Err(anyhow::Error::new(rf_core::recycle_bin::TimedOut)))
+}
+
+fn list_here() -> anyhow::Result<Vec<RecycleItem>> {
     let folder = bin_folder()?;
     let mut out = Vec::new();
     for_each_item(&folder, |f, p| out.push(read_item(f, p)))?;
@@ -190,7 +202,9 @@ pub fn restore(items: &[RecycleItem]) -> anyhow::Result<()> {
     }
     // the bin's verb runs the shell's file engine: with no shell window it would sit in its own progress window for ever
     refuse_without_shell(crate::engine_guard::Op::RestoreFromBin)?;
-    invoke_on(items, s!("undelete"))
+    let items = items.to_vec();
+    crate::sta::call_recycle(SHELL_LIMIT, move || invoke_on(&items, s!("undelete")))
+        .unwrap_or_else(|| Err(anyhow::Error::new(rf_core::recycle_bin::TimedOut)))
 }
 
 /// What [`restore_moved`] did.
@@ -276,7 +290,9 @@ pub fn cut(items: &[RecycleItem]) -> anyhow::Result<()> {
     if items.is_empty() {
         return Ok(());
     }
-    invoke_on(items, s!("cut"))
+    let items = items.to_vec();
+    crate::sta::call_recycle(SHELL_LIMIT, move || invoke_on(&items, s!("cut")))
+        .unwrap_or_else(|| Err(anyhow::Error::new(rf_core::recycle_bin::TimedOut)))
 }
 
 /// Whether `path` lies inside a Recycle Bin (`X:\$Recycle.Bin\...`): what the bin's "cut" puts on the clipboard.
@@ -287,7 +303,8 @@ pub fn in_bin(path: &std::path::Path) -> bool {
 /// Invokes the bin's verb `verb` on the items of the bin that are `items`.
 fn invoke_on(items: &[RecycleItem], verb: PCSTR) -> anyhow::Result<()> {
     let folder = bin_folder()?;
-    let wanted: Vec<String> = items.iter().map(|i| i.parsing_path.to_lowercase()).collect();
+    // (a set: tens of thousands of items with a linear search took minutes on the shell thread — SF-031-A)
+    let wanted: HashSet<String> = items.iter().map(|i| i.parsing_path.to_lowercase()).collect();
     // Keep the matching pidls alive past enumeration.
     let mut found: Vec<Pidl> = Vec::new();
     unsafe {
@@ -327,49 +344,62 @@ fn invoke_on(items: &[RecycleItem], verb: PCSTR) -> anyhow::Result<()> {
     }
 }
 
-/// The items of the bin whose key (`rf_core::recycle_bin::key_of` of the parsing path) is in `wanted`. Keeps the matching ID lists
-/// alive for the caller; nothing is changed.
-fn find_by_keys(folder: &IShellFolder2, wanted: &[String]) -> anyhow::Result<Vec<Pidl>> {
-    let mut found: Vec<Pidl> = Vec::new();
+/// A bin item found by its key: the key and its ID list in the bin's folder (kept alive while the deletion uses it).
+struct Found {
+    key: String,
+    pidl: Pidl,
+}
+
+/// The items of the bin whose key (`rf_core::recycle_bin::key_of` of the parsing path) is in `wanted`, and whether every item's
+/// name could be read (when not, an item of the bin may be missing from the result without having been deleted). Keeps the
+/// matching ID lists alive for the caller; nothing is changed. A failed enumeration is an error, never "nothing there".
+fn find_by_keys(folder: &IShellFolder2, wanted: &[String]) -> anyhow::Result<(Vec<Found>, bool)> {
+    let wanted: HashSet<&str> = wanted.iter().map(String::as_str).collect();
+    let mut found: Vec<Found> = Vec::new();
+    let mut all_named = true;
     unsafe {
         let mut en: Option<IEnumIDList> = None;
         let flags = (SHCONTF_FOLDERS.0 | SHCONTF_NONFOLDERS.0 | SHCONTF_INCLUDEHIDDEN.0) as u32;
         let hr = folder.EnumObjects(HWND::default(), flags, &mut en);
-        if let (S_OK, Some(en)) = (hr, en) {
-            loop {
-                let mut item = [std::ptr::null_mut::<ITEMIDLIST>()];
-                let mut fetched = 0u32;
-                if en.Next(&mut item, Some(&mut fetched)) != S_OK || fetched == 0 {
-                    break;
-                }
-                let p = Pidl(item[0]);
-                let key = rf_core::recycle_bin::key_of(&display_name(folder, p.0, SHGDN_FORPARSING));
-                if !key.is_empty() && wanted.contains(&key) {
-                    found.push(p);
-                }
+        if hr != S_OK {
+            hr.ok()?; // S_FALSE with no enumerator = empty bin
+            return Ok((found, all_named));
+        }
+        let Some(en) = en else { return Ok((found, all_named)) };
+        loop {
+            let mut item = [std::ptr::null_mut::<ITEMIDLIST>()];
+            let mut fetched = 0u32;
+            if en.Next(&mut item, Some(&mut fetched)) != S_OK || fetched == 0 {
+                break;
+            }
+            let p = Pidl(item[0]);
+            let key = rf_core::recycle_bin::key_of(&display_name(folder, p.0, SHGDN_FORPARSING));
+            if key.is_empty() {
+                all_named = false;
+                continue;
+            }
+            if wanted.contains(key.as_str()) {
+                found.push(Found { key, pidl: p });
             }
         }
     }
-    Ok(found)
+    Ok((found, all_named))
 }
 
-/// Deletes exactly the items whose keys are given, for good: the shell's file engine deletes the bin's own items (built from the
-/// bin's ID list and theirs), so the item's `$R` data and `$I` record go together, and its scope is only the items found by key.
-/// No keys, or none found: an error, nothing is deleted.
-pub fn delete_by_keys(keys: &[String]) -> anyhow::Result<()> {
-    anyhow::ensure!(!keys.is_empty(), "no items to delete");
-    refuse_without_shell(crate::engine_guard::Op::DeleteFromBin)?;
-    let folder = bin_folder()?;
-    let found = find_by_keys(&folder, keys)?;
-    anyhow::ensure!(!found.is_empty(), "Öğeler Geri Dönüşüm Kutusu'nda bulunamadı");
-    anyhow::ensure!(found.len() <= keys.len(), "more items matched than were asked for");
-    // Through the shell's file engine, told not to ask: our own dialog has asked already. The bin's "delete" verb asked again in a
-    // window of its own whatever the flags said (seen 2026-12-03: SEE_MASK_FLAG_NO_UI did not keep it away), with no owner, so it
-    // could open behind rustyfiles and look like an empty, frozen dialog (issue 870). The engine's progress belongs to our window.
+/// How many bin items one shell file-engine call gets. A single `SHCreateShellItemArray` + `DeleteItems` with tens of thousands of
+/// items failed with `E_UNEXPECTED` / `ERROR_FILE_CORRUPT` and deleted nothing (SF-031-A: 49 572 items, 0 deleted). Small sets
+/// keep each call short and let a bad item fail only its own set (which is then retried one by one).
+const DELETE_BATCH: usize = 256;
+
+/// Deletes one set of bin items through the shell's file engine (built from the bin's ID list and theirs), so the item's `$R`
+/// data and `$I` record go together.
+fn delete_pidls(root: &Pidl, pidls: &[&Pidl]) -> anyhow::Result<()> {
     unsafe {
-        let root = Pidl(SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT.0 as u32, None)?);
-        let children: Vec<*const ITEMIDLIST> = found.iter().map(|p| p.0 as *const _).collect();
+        let children: Vec<*const ITEMIDLIST> = pidls.iter().map(|p| p.0 as *const _).collect();
         let items = SHCreateShellItemArray(Some(root.0), None, Some(&children))?;
+        // The bin's "delete" verb asked again in a window of its own whatever the flags said (seen 2026-12-03: SEE_MASK_FLAG_NO_UI
+        // did not keep it away), with no owner, so it could open behind rustyfiles and look like an empty, frozen dialog (issue 870).
+        // The engine's progress belongs to our window.
         let op = crate::fileops::new_op(FOF_NOCONFIRMATION.0 | FOF_NOERRORUI.0)?;
         op.DeleteItems(&items)?;
         op.PerformOperations()?;
@@ -378,20 +408,235 @@ pub fn delete_by_keys(keys: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// [`rf_core::recycle_bin::BinBackend`] on the real bin. Both calls go through the shell thread ([`crate::sta::call`]).
+/// The error of a batched deletion: the first failure, and how many more there were.
+fn delete_error(first: Option<String>, count: usize) -> anyhow::Result<()> {
+    match first {
+        None => Ok(()),
+        Some(first) if count <= 1 => Err(anyhow::anyhow!("{first}")),
+        Some(first) => Err(anyhow::anyhow!("{first} (+{})", count - 1)),
+    }
+}
+
+/// Deletes exactly the items whose keys are given, for good: the shell's file engine deletes the bin's own items (built from the
+/// bin's ID list and theirs), so the item's `$R` data and `$I` record go together, and its scope is only the items found by key.
+/// The items go in batches of [`DELETE_BATCH`]; a batch the engine refuses is retried one item at a time so one bad item does not
+/// keep the rest in the bin, and the errors of what could not go are returned together. No keys, or none found: an error, nothing
+/// is deleted.
+pub fn delete_by_keys(keys: &[String]) -> anyhow::Result<()> {
+    anyhow::ensure!(!keys.is_empty(), "no items to delete");
+    refuse_without_shell(crate::engine_guard::Op::DeleteFromBin)?;
+    let keys = keys.to_vec();
+    crate::sta::call_recycle(SHELL_LIMIT, move || delete_by_keys_here(&keys, &mut |_, _| {}, &|| false))
+        .unwrap_or_else(|| Err(anyhow::Error::new(rf_core::recycle_bin::TimedOut)))
+}
+
+/// The body of [`delete_by_keys`], run on the Recycle Bin's STA thread.
+fn delete_by_keys_here(keys: &[String], progress: &mut dyn FnMut(usize, usize), cancel: &dyn Fn() -> bool) -> anyhow::Result<()> {
+    let folder = bin_folder()?;
+    let (found, _) = find_by_keys(&folder, keys)?;
+    anyhow::ensure!(!found.is_empty(), "Öğeler Geri Dönüşüm Kutusu'nda bulunamadı");
+    let root = Pidl(unsafe { SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT.0 as u32, None)? });
+    let mut delete = |batch: &[Found]| {
+        let pidls: Vec<&Pidl> = batch.iter().map(|f| &f.pidl).collect();
+        delete_pidls(&root, &pidls)
+    };
+    // (a refused set may have lost part of its items before the engine failed: list the bin again for the keys of that set and
+    // retry only the ones still there, so items already deleted are not reported as errors — SF-031-A; the ID lists of the
+    // remaining items are still valid: a bin item's PIDL is its name, not a handle that a sibling's deletion frees)
+    let mut remaining = |batch: &[Found]| -> Vec<usize> {
+        let batch_keys: Vec<String> = batch.iter().map(|f| f.key.clone()).collect();
+        match find_by_keys(&folder, &batch_keys) {
+            Ok((present, true)) => {
+                let present: HashSet<String> = present.into_iter().map(|f| f.key).collect();
+                batch.iter().enumerate().filter(|(_, f)| present.contains(&f.key)).map(|(i, _)| i).collect()
+            }
+            // (a name could not be read: an item of the set may be missing from the listing without being gone — try the whole set)
+            Ok((_, false)) => {
+                log::warn!("recycle: a bin item's name could not be read after a refused set; retrying the whole set");
+                (0..batch.len()).collect()
+            }
+            Err(e) => {
+                log::warn!("recycle: listing the bin after a refused set failed ({e:#}); retrying the whole set");
+                (0..batch.len()).collect()
+            }
+        }
+    };
+    delete_in_batches(&found, progress, cancel, &mut remaining, &mut delete)
+}
+
+/// How many refused sets in a row may have their one-by-one retry delete less than half of what was retried before the engine is
+/// taken as failing as a whole (no tens of thousands of single calls then — SF-031-A).
+const DRY_RETRY_SETS: usize = 2;
+
+/// Deletes `found` in sets of [`DELETE_BATCH`]. A set the engine refuses is retried one item at a time, so one bad item does not
+/// keep the rest in the bin; `remaining` says which items of a refused set are still in the bin, so items the engine already
+/// deleted before it failed are not asked again (nor reported as errors). When [`DRY_RETRY_SETS`] refused sets in a row have
+/// their one-by-one retry delete less than half of what was retried, the engine is failing as a whole and later refused sets are
+/// not retried item by item any more. The errors of what could not go are returned together (the first, and how many more there
+/// were). Stops between sets (and between the single retries of a refused set) once `cancel` says so.
+fn delete_in_batches<T>(
+    found: &[T],
+    progress: &mut dyn FnMut(usize, usize),
+    cancel: &dyn Fn() -> bool,
+    mut remaining: impl FnMut(&[T]) -> Vec<usize>,
+    mut delete: impl FnMut(&[T]) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let total = found.len();
+    progress(0, total);
+    let (mut first_err, mut err_count) = (None::<String>, 0usize);
+    let note = |e: anyhow::Error, first: &mut Option<String>, count: &mut usize| {
+        if first.is_none() {
+            *first = Some(format!("{e:#}"));
+        }
+        *count += 1;
+    };
+    let mut processed = 0usize;
+    let mut dry_sets = 0usize;
+    // (progress counts the items dealt with — gone or failed — so a bad item does not hold the line back; the status line says
+    // afterwards what is left)
+    'outer: while processed < total {
+        if cancel() {
+            break;
+        }
+        let end = (processed + DELETE_BATCH).min(total);
+        let batch = &found[processed..end];
+        match delete(batch) {
+            Ok(()) => {
+                processed = end;
+                progress(processed, total);
+            }
+            Err(e) if batch.len() > 1 && dry_sets < DRY_RETRY_SETS => {
+                log::warn!("recycle: deleting a set of {} failed ({e:#}); retrying the ones still in the bin one by one", batch.len());
+                let still = remaining(batch);
+                let (mut went, mut retried) = (0usize, 0usize);
+                for &i in &still {
+                    if cancel() {
+                        break 'outer;
+                    }
+                    retried += 1;
+                    if let Err(e) = delete(std::slice::from_ref(&batch[i])) {
+                        note(e, &mut first_err, &mut err_count);
+                    } else {
+                        went += 1;
+                    }
+                    processed += 1;
+                    progress(processed, total);
+                }
+                // (the items of the set that were already gone count as done)
+                processed += batch.len() - retried;
+                if retried == 0 || went * 2 >= retried {
+                    dry_sets = 0;
+                } else {
+                    dry_sets += 1;
+                }
+                progress(processed, total);
+            }
+            Err(e) if batch.len() > 1 => {
+                // (the engine refuses set after set and its single calls deleted nothing: do not try each item of this one)
+                log::warn!("recycle: deleting a set of {} failed ({e:#}); not retrying it one by one (the engine keeps failing)", batch.len());
+                note(e, &mut first_err, &mut err_count);
+                processed = end;
+                progress(processed, total);
+            }
+            Err(e) => {
+                note(e, &mut first_err, &mut err_count);
+                processed = end;
+                progress(processed, total);
+            }
+        }
+    }
+    progress(processed, total);
+    delete_error(first_err, err_count)
+}
+
+/// [`rf_core::recycle_bin::BinBackend`] on the real bin. Every call goes through the Recycle Bin's own STA thread
+/// ([`crate::sta::call_recycle`]).
 pub struct ShellBin;
 
 /// How long a listing or a deletion may keep the caller waiting.
-const SHELL_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+const SHELL_LIMIT: Duration = Duration::from_secs(600);
+
+enum DeleteMsg {
+    Progress(usize, usize),
+    Done(Result<(), String>),
+}
 
 impl rf_core::recycle_bin::BinBackend for ShellBin {
     fn list_keys(&self) -> anyhow::Result<Vec<String>> {
-        crate::sta::call(SHELL_LIMIT, list_keys_only).unwrap_or_else(|| Err(anyhow::Error::new(rf_core::recycle_bin::TimedOut)))
+        list_keys_only()
     }
     fn delete_keys(&self, keys: &[String]) -> anyhow::Result<()> {
+        delete_by_keys(keys)
+    }
+    /// Runs the batched deletion on the Recycle Bin's STA thread and forwards its progress to the caller's thread while it waits;
+    /// the cancel flag is passed on to the job (checked between batches).
+    fn delete_keys_tracked(
+        &self,
+        keys: &[String],
+        progress: &mut dyn FnMut(usize, usize),
+        cancel: &dyn Fn() -> bool,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(!keys.is_empty(), "no items to delete");
+        refuse_without_shell(crate::engine_guard::Op::DeleteFromBin)?;
+        // (called from a recycle job already: run here, not on the same thread's queue where waiting would wait for itself)
+        if crate::sta::on_recycle_thread() {
+            return delete_by_keys_here(keys, progress, cancel);
+        }
         let keys = keys.to_vec();
-        // (on a timeout the job is still queued on the shell thread and may run later: the caller is told it is unknown)
-        crate::sta::call(SHELL_LIMIT, move || delete_by_keys(&keys)).unwrap_or_else(|| Err(anyhow::Error::new(rf_core::recycle_bin::TimedOut)))
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<DeleteMsg>();
+        let (job_tx, job_stop) = (tx.clone(), stop.clone());
+        // (only the job holds a sender now: a job that is dropped without an answer shows as Disconnected at once)
+        drop(tx);
+        crate::sta::run_recycle_for(SHELL_LIMIT, move |_| {
+            let mut p = |d: usize, t: usize| {
+                let _ = job_tx.send(DeleteMsg::Progress(d, t));
+            };
+            let c = || job_stop.load(Ordering::Relaxed);
+            let r = delete_by_keys_here(&keys, &mut p, &c).map_err(|e| format!("{e:#}"));
+            let _ = job_tx.send(DeleteMsg::Done(r));
+        });
+        wait_for_delete(&rx, &stop, progress, cancel, SHELL_LIMIT, Duration::from_millis(100))
+    }
+}
+
+/// Waits for the deletion job: passes its progress on and sets `stop` once `cancel` says so — checked on every turn of the loop,
+/// not only when the channel goes quiet, so a job reporting progress faster than `tick` still stops (SF-031-A). The wait is for
+/// silence, not for the whole run: a huge bin deleted in batches keeps reporting progress and may take longer than `limit`; a
+/// batch that does not finish within `limit` is the timeout. `tick` is how often the wait wakes to check the flag.
+fn wait_for_delete(
+    rx: &std::sync::mpsc::Receiver<DeleteMsg>,
+    stop: &AtomicBool,
+    progress: &mut dyn FnMut(usize, usize),
+    cancel: &dyn Fn() -> bool,
+    limit: Duration,
+    tick: Duration,
+) -> anyhow::Result<()> {
+    let mut last = Instant::now();
+    let mut stopped = false;
+    loop {
+        if !stopped && cancel() {
+            stop.store(true, Ordering::Relaxed);
+            stopped = true;
+        }
+        let left = (last + limit).saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            // (the caller stopped waiting: tell the job to stop between batches, if it still runs)
+            stop.store(true, Ordering::Relaxed);
+            return Err(anyhow::Error::new(rf_core::recycle_bin::TimedOut));
+        }
+        match rx.recv_timeout(left.min(tick)) {
+            Ok(DeleteMsg::Progress(d, t)) => {
+                last = Instant::now();
+                progress(d, t);
+            }
+            Ok(DeleteMsg::Done(r)) => return r.map_err(|s| anyhow::anyhow!("{s}")),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            // (the job's sender is gone without an answer: the thread could not be started or dropped the job)
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(anyhow::anyhow!("the Recycle Bin's shell thread did not answer"));
+            }
+        }
     }
 }
 
@@ -400,8 +645,13 @@ impl rf_core::recycle_bin::BinBackend for ShellBin {
 pub fn empty(confirm: bool) -> anyhow::Result<()> {
     ensure_com();
     let flags = if confirm { 0 } else { SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND };
-    unsafe { SHEmptyRecycleBinW(None, PCWSTR::null(), flags)? };
-    Ok(())
+    match unsafe { SHEmptyRecycleBinW(None, PCWSTR::null(), flags) } {
+        Ok(()) => Ok(()),
+        // Windows' call says E_UNEXPECTED for an already empty bin (documented behavior of the shell API, not a failure): say so
+        // only when something is really still there.
+        Err(e) if e.code() == E_UNEXPECTED && info().map(|(n, _)| n == 0).unwrap_or(false) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// `(item_count, total_bytes)` across all drives.
@@ -564,5 +814,241 @@ mod tests {
         assert_eq!(e.downcast_ref::<NoShellEngine>().map(|n| n.op), Some(Op::RestoreFromBin));
         let e = with_no_shell(|| delete_by_keys(&["no-such-key".to_string()])).expect_err("refused");
         assert_eq!(e.downcast_ref::<NoShellEngine>().map(|n| n.op), Some(Op::DeleteFromBin));
+        let e = with_no_shell(|| {
+            rf_core::recycle_bin::BinBackend::delete_keys_tracked(&ShellBin, &["no-such-key".to_string()], &mut |_, _| {}, &|| false)
+        })
+        .expect_err("refused");
+        assert_eq!(e.downcast_ref::<NoShellEngine>().map(|n| n.op), Some(Op::DeleteFromBin));
     }
+
+    /// A batched deletion says the first failure and how many more there were (one line for the status line).
+    #[test]
+    fn a_batched_delete_reports_the_first_error_and_how_many_more() {
+        assert!(delete_error(None, 0).is_ok());
+        assert_eq!(format!("{:#}", delete_error(Some("first".into()), 1).unwrap_err()), "first");
+        assert_eq!(format!("{:#}", delete_error(Some("first".into()), 3).unwrap_err()), "first (+2)");
+    }
+
+    /// SF-031-A: a big set goes to the engine in sets of DELETE_BATCH and progress follows each set.
+    #[test]
+    fn a_large_deletion_goes_in_batches_and_reports_progress() {
+        let found: Vec<usize> = (0..600).collect();
+        let sizes = std::cell::RefCell::new(Vec::new());
+        let mut seen = Vec::new();
+        let r = delete_in_batches(&found, &mut |d, t| seen.push((d, t)), &|| false, |b: &[usize]| (0..b.len()).collect(), |b: &[usize]| {
+            sizes.borrow_mut().push(b.len());
+            Ok(())
+        });
+        assert!(r.is_ok());
+        assert_eq!(*sizes.borrow(), vec![DELETE_BATCH, DELETE_BATCH, 600 - 2 * DELETE_BATCH]);
+        assert_eq!(seen.first(), Some(&(0, 600)));
+        assert_eq!(seen.last(), Some(&(600, 600)));
+        assert!(seen.contains(&(DELETE_BATCH, 600)) && seen.contains(&(2 * DELETE_BATCH, 600)), "{seen:?}");
+    }
+
+    /// A refused set is tried one by one: the good ones go, the bad ones are counted, the error names the first.
+    #[test]
+    fn a_refused_batch_is_retried_one_by_one_and_bad_items_are_counted() {
+        let found = ["a", "bad", "c", "worse"];
+        let gone = std::cell::RefCell::new(Vec::new());
+        let mut seen = Vec::new();
+        let r = delete_in_batches(
+            &found,
+            &mut |d, t| seen.push((d, t)),
+            &|| false,
+            |b: &[&str]| (0..b.len()).collect(),
+            |b: &[&str]| {
+                if let Some(bad) = b.iter().find(|x| x.starts_with("bad") || x.starts_with("worse")) {
+                    anyhow::bail!("locked {bad}");
+                }
+                gone.borrow_mut().extend_from_slice(b);
+                Ok(())
+            },
+        );
+        let e = r.expect_err("two items could not go");
+        assert_eq!(format!("{e:#}"), "locked bad (+1)");
+        assert_eq!(*gone.borrow(), vec!["a", "c"]);
+        assert_eq!(seen.last(), Some(&(4, 4)));
+    }
+
+    /// A refused set that already lost part of its items before the engine failed retries only the ones still in the bin: the
+    /// items already gone are not asked again and not reported as errors.
+    #[test]
+    fn a_partially_deleted_batch_retries_only_what_is_left() {
+        let found = ["a", "b", "bad", "d"];
+        let gone = std::cell::RefCell::new(Vec::new());
+        let tried = std::cell::RefCell::new(Vec::new());
+        let r = delete_in_batches(
+            &found,
+            &mut |_, _| {},
+            &|| false,
+            // (the engine deleted "a" and "b" before it failed: only "bad" and "d" are still there)
+            |b: &[&str]| b.iter().enumerate().filter(|(_, x)| **x != "a" && **x != "b").map(|(i, _)| i).collect(),
+            |b: &[&str]| {
+                tried.borrow_mut().push(b.join(","));
+                if b.len() > 1 {
+                    anyhow::bail!("the set was refused");
+                }
+                if b[0] == "bad" {
+                    anyhow::bail!("locked bad");
+                }
+                gone.borrow_mut().extend_from_slice(b);
+                Ok(())
+            },
+        );
+        assert_eq!(format!("{:#}", r.unwrap_err()), "locked bad");
+        assert_eq!(*gone.borrow(), vec!["d"]);
+        assert_eq!(*tried.borrow(), vec!["a,b,bad,d", "bad", "d"], "the items already gone are not asked again");
+    }
+
+    /// When set after set the engine's single retries delete nothing, later refused sets are not tried item by item any more.
+    #[test]
+    fn after_two_dry_retries_the_engine_is_not_asked_item_by_item_any_more() {
+        let found: Vec<usize> = (0..600).collect();
+        let (singles, sets) = (std::cell::Cell::new(0usize), std::cell::Cell::new(0usize));
+        let r = delete_in_batches(
+            &found,
+            &mut |_, _| {},
+            &|| false,
+            |b: &[usize]| (0..b.len()).collect(),
+            |b: &[usize]| {
+                if b.len() == 1 {
+                    singles.set(singles.get() + 1);
+                } else {
+                    sets.set(sets.get() + 1);
+                }
+                anyhow::bail!("the engine fails");
+            },
+        );
+        assert_eq!(sets.get(), 3, "all three sets were tried");
+        assert_eq!(singles.get(), 2 * DELETE_BATCH, "only the first two refused sets were retried item by item");
+        assert_eq!(format!("{:#}", r.unwrap_err()), "the engine fails (+512)");
+    }
+
+    /// One saved item per refused set is not a working fallback either: after two such sets the engine is not asked item by item.
+    #[test]
+    fn a_fallback_that_saves_one_item_per_set_is_still_dry() {
+        let found: Vec<usize> = (0..600).collect();
+        let (singles, sets) = (std::cell::Cell::new(0usize), std::cell::Cell::new(0usize));
+        let r = delete_in_batches(
+            &found,
+            &mut |_, _| {},
+            &|| false,
+            |b: &[usize]| (0..b.len()).collect(),
+            |b: &[usize]| {
+                if b.len() == 1 {
+                    singles.set(singles.get() + 1);
+                    if singles.get() % DELETE_BATCH == 1 {
+                        return Ok(());
+                    }
+                } else {
+                    sets.set(sets.get() + 1);
+                }
+                anyhow::bail!("the engine fails");
+            },
+        );
+        assert_eq!(sets.get(), 3, "all three sets were tried");
+        assert_eq!(singles.get(), 2 * DELETE_BATCH, "only the first two refused sets were retried item by item");
+        assert_eq!(format!("{:#}", r.unwrap_err()), "the engine fails (+510)");
+    }
+
+    /// Cancel stops between sets: the rest is not asked of the engine.
+    #[test]
+    fn cancel_stops_between_batches() {
+        let found: Vec<usize> = (0..600).collect();
+        let stop = std::cell::Cell::new(false);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut seen = Vec::new();
+        let r = delete_in_batches(
+            &found,
+            &mut |d, t| seen.push((d, t)),
+            &|| stop.get(),
+            |b: &[usize]| (0..b.len()).collect(),
+            |b: &[usize]| {
+                asked.borrow_mut().push(b.len());
+                stop.set(true);
+                Ok(())
+            },
+        );
+        assert!(r.is_ok());
+        assert_eq!(*asked.borrow(), vec![DELETE_BATCH]);
+        assert_eq!(seen.last(), Some(&(DELETE_BATCH, 600)));
+    }
+
+    /// Cancel also stops between the single retries of a refused set.
+    #[test]
+    fn cancel_stops_between_single_retries() {
+        let found = ["bad", "ok", "ok2"];
+        let stop = std::cell::Cell::new(false);
+        let tried = std::cell::RefCell::new(Vec::new());
+        let r = delete_in_batches(
+            &found,
+            &mut |_, _| {},
+            &|| stop.get(),
+            |b: &[&str]| (0..b.len()).collect(),
+            |b: &[&str]| {
+                tried.borrow_mut().push(b.join(","));
+                if b.len() == 1 && b[0] == "bad" {
+                    stop.set(true);
+                    anyhow::bail!("locked bad");
+                }
+                if b.len() > 1 {
+                    anyhow::bail!("the set was refused");
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(format!("{:#}", r.unwrap_err()), "locked bad");
+        assert_eq!(*tried.borrow(), vec!["bad,ok,ok2", "bad"], "nothing after the cancel was tried");
+    }
+
+    /// SF-031-A review finding: cancel is seen even when the job keeps reporting progress faster than the wait's tick.
+    #[test]
+    fn a_cancel_reaches_the_job_while_progress_keeps_arriving() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let job_stop = stop.clone();
+        let producer = std::thread::spawn(move || {
+            for i in 0..300usize {
+                if job_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if tx.send(DeleteMsg::Progress(i, 300)).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let _ = tx.send(DeleteMsg::Done(Ok(())));
+        });
+        let asked = AtomicBool::new(false);
+        let cancel = || asked.load(Ordering::Relaxed);
+        let start = Instant::now();
+        let r = wait_for_delete(
+            &rx,
+            &stop,
+            &mut |_, _| asked.store(true, Ordering::Relaxed),
+            &cancel,
+            Duration::from_secs(60),
+            Duration::from_millis(100),
+        );
+        assert!(r.is_ok());
+        assert!(stop.load(Ordering::Relaxed), "the job was told to stop");
+        assert!(start.elapsed() < Duration::from_secs(10), "stopped promptly, not after the whole progress stream: {:?}", start.elapsed());
+        producer.join().unwrap();
+    }
+
+    /// A job whose sender is gone without an answer fails at once instead of waiting out the limit.
+    #[test]
+    fn a_dropped_job_is_not_waited_for() {
+        let (tx, rx) = std::sync::mpsc::channel::<DeleteMsg>();
+        drop(tx);
+        let stop = AtomicBool::new(false);
+        let start = Instant::now();
+        let e = wait_for_delete(&rx, &stop, &mut |_, _| {}, &|| false, Duration::from_secs(600), Duration::from_millis(100)).expect_err("no answer");
+        assert!(format!("{e:#}").contains("did not answer"), "{e:#}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[path = "../../sf031_probe.rs"]
+    mod sf031_probe;
 }
