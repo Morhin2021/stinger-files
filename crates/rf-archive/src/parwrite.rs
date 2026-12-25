@@ -26,6 +26,19 @@ pub(crate) fn threads() -> usize {
     std::thread::available_parallelism().map_or(8, |n| n.get() * 2).clamp(4, 32)
 }
 
+/// Workers worth starting for a stream of about `bytes` bytes once unpacked (one per 64 KiB, at least one):
+/// extracting thousands of tiny archives should not spawn 32 writer threads for each one (SF-031-C).
+pub(crate) fn threads_for_size(bytes: u64) -> usize {
+    let by_size = (bytes / (64 << 10)).max(1) as usize;
+    threads().min(by_size)
+}
+
+/// Workers worth starting for `small` small members (one per 8 files, at least one, at most the pool):
+/// the pool's gain is per file (create, close, antivirus), not per compressed byte (SF-031-C).
+pub(crate) fn threads_for_small(small: usize) -> usize {
+    threads().min((small / 8).max(1))
+}
+
 /// Bytes waiting in the queue at most.
 const BUDGET: u64 = 64 << 20;
 
@@ -99,17 +112,22 @@ pub(crate) fn write_new(wanted: &Path, data: &[u8], mtime: Option<SystemTime>, m
 }
 
 impl ParWriter {
-    pub(crate) fn new(threads: usize) -> Self {
+    /// SF-031-C: a thread that cannot be started is an extraction error, not a panic (a release
+    /// build aborts on panics and would lose the rest of a batch).
+    pub(crate) fn new(threads: usize) -> Result<Self> {
         let sh = Arc::new(Shared::default());
         let (tx, rx) = sync_channel::<Job>(1024);
         let rx = Arc::new(Mutex::new(rx));
-        let threads = (0..threads.max(1))
-            .map(|i| {
-                let (rx, sh) = (rx.clone(), sh.clone());
-                std::thread::Builder::new().name(format!("rf-unpack-write-{i}")).spawn(move || worker(&rx, &sh)).expect("writer thread")
-            })
-            .collect();
-        Self { tx: Some(tx), threads, sh }
+        let mut pw = Self { tx: Some(tx), threads: Vec::new(), sh };
+        for i in 0..threads.max(1) {
+            let (rx, sh) = (rx.clone(), pw.sh.clone());
+            let t = std::thread::Builder::new()
+                .name(format!("rf-unpack-write-{i}"))
+                .spawn(move || worker(&rx, &sh))
+                .context("Yazıcı iş parçacığı başlatılamadı")?;
+            pw.threads.push(t);
+        }
+        Ok(pw)
     }
 
     /// Queues a file; waits while the queue holds more than the byte budget.
@@ -214,7 +232,7 @@ mod tests {
     #[test]
     fn writes_everything_and_renames_clashes() {
         let d = tmp("ok");
-        let pw = ParWriter::new(8);
+        let pw = ParWriter::new(8).unwrap();
         for i in 0..500u32 {
             pw.submit(d.join(format!("a/b{}/f{i}.txt", i % 7)), format!("içerik {i}").into_bytes(), None).unwrap();
         }
@@ -236,7 +254,7 @@ mod tests {
     fn an_error_reaches_the_reader() {
         let d = tmp("err");
         fs::write(d.join("dosya"), b"x").unwrap();
-        let pw = ParWriter::new(4);
+        let pw = ParWriter::new(4).unwrap();
         // a folder can't be made where a file is
         pw.submit(d.join("dosya/içinde.txt"), b"y".to_vec(), None).unwrap();
         let err = pw.finish().unwrap_err();
@@ -245,9 +263,26 @@ mod tests {
     }
 
     #[test]
+    fn a_tiny_stream_does_not_get_a_full_writer_pool() {
+        assert_eq!(threads_for_size(0), 1);
+        assert_eq!(threads_for_size(1000), 1);
+        assert!(threads_for_size(1 << 30) <= threads());
+        assert_eq!(threads_for_size(1 << 30), threads());
+        // SF-031-C: small-file pools scale with the file count, not with compressed bytes
+        let full = threads();
+        assert_eq!(threads_for_small(0), 1);
+        assert_eq!(threads_for_small(1), 1);
+        assert_eq!(threads_for_small(8), 1);
+        assert_eq!(threads_for_small(32), full.min(4));
+        assert_eq!(threads_for_small(20_000), full);
+        assert_eq!(threads_for_small(64), full.min(8));
+        assert!(threads_for_small(64) <= full);
+    }
+
+    #[test]
     fn abandon_and_drop_do_not_hang() {
         let d = tmp("drop");
-        let pw = ParWriter::new(2);
+        let pw = ParWriter::new(2).unwrap();
         for i in 0..200u32 {
             pw.submit(d.join(format!("f{i}")), vec![0; 1000], None).unwrap();
         }
