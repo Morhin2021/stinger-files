@@ -1,4 +1,4 @@
-# For AI coding agents working on rustyfiles
+# For AI coding agents working on Stinger Files
 
 Short rules for a tool that writes code here (and for the person driving it). The human version is
 [CONTRIBUTING.md](CONTRIBUTING.md); where the two differ, this file is the stricter one.
@@ -6,12 +6,11 @@ Short rules for a tool that writes code here (and for the person driving it). Th
 ## This checkout is the Stinger Files fork
 
 This repository is a **local fork** of rustyfiles called **Stinger Files** (branch `stinger/main`). It builds
-and runs beside the official app and must never be replaced by it. Before changing anything:
-
-1. Read **[CUSTOMIZATIONS.md](CUSTOMIZATIONS.md)** — the index of every fork change (IDs `SF-*`), with the
-   files, tests and commits. A rebase on a newer upstream release must re-apply each one.
-2. Read **[UPSTREAM.md](UPSTREAM.md)** — how upstream is tracked and merged, and how to roll back.
-3. Read **[CHANGELOG_STINGER.md](CHANGELOG_STINGER.md)** and **[BENCHMARKS.md](BENCHMARKS.md)**.
+and runs beside the official app and must never be replaced by it. For a new task, check git status, the applicable project instructions and the current checkpoint in
+[STINGER_PROGRESS.md](STINGER_PROGRESS.md). Search [CUSTOMIZATIONS.md](CUSTOMIZATIONS.md) for the
+affected SF-* entries and consult [UPSTREAM.md](UPSTREAM.md), [CHANGELOG_STINGER.md](CHANGELOG_STINGER.md)
+and [BENCHMARKS.md](BENCHMARKS.md) only where relevant. Read targeted sections rather than entire growing
+histories. After compaction, resume from the checkpoint and reused evidence.
 
 Fork rules that add to the ones below:
 
@@ -21,30 +20,33 @@ Fork rules that add to the ones below:
   notification-only and one request per interval.
 - **Keep the fork's changes modular** and anchored in `CUSTOMIZATIONS.md`; a change without an `SF-*` entry is
   incomplete.
-- **Finish every change the same way** (no exceptions for small fixes):
-  1. run the tests the change needs (`cargo test -p rf-app -p rf-win -p rf-core`, plus the affected
-     crates and any real two-window / integration run the change touches), and write the results in
-     `BENCHMARKS.md` when they are measurements;
-  2. update `CHANGELOG_STINGER.md` and `CUSTOMIZATIONS.md` (the `SF-*` entry with cause, fix, files, tests);
-  3. commit, then `git push origin stinger/main` to the fork on GitHub (branch `stinger/main` here,
-     `origin` = the fork, `upstream` = rustyfiles);
-  4. for a **stable** version, create and push a tag (`v1.1.3-stinger.N`) and a GitHub Release with the built
-     Windows zip (`rustyfiles.exe`, `directlook.exe`, `rustyfiles_dialog.dll`, `rustyfiles-shellguard.exe`,
-     `install-stinger.ps1`, `VERSION`, licence and notes), with the notes from `docs/RELEASE_<tag>.md` and
-     SHA-256 of every asset. Unfinished or experimental work is committed but not released.
-  Do not leave finished work only in the working tree: a change that is not pushed is not done.
+- **Use Stinger Workflow 3.0 risk-based validation.** Documentation/cosmetic changes need self-review
+  and targeted validation. Ordinary changes need affected tests. Architecture, concurrency and
+  performance-sensitive changes need independent review and relevant tests; benchmark performance claims.
+  File deletion, move, overwrite, Undo, recovery, data integrity and security need independent review
+  and independent testing on isolated synthetic data, including relevant failure paths and cancellation.
+  Run full regression before public release or when the scope/risk requires it.
+- Reuse existing test harnesses and valid evidence. Save verbose logs locally; return bounded summaries.
+  Build Release once for an accepted candidate when required; do not rebuild for comments/docs alone.
+- Update the relevant SF-* entry in CUSTOMIZATIONS.md, CHANGELOG_STINGER.md and the current checkpoint
+  in STINGER_PROGRESS.md. Record measurements in BENCHMARKS.md when applicable. Keep updates concise.
+- Commit a completed authorized change locally (one coherent change per commit), unless the user asks
+  for no commit. Do not assume push, tags, releases or installation are authorized.
+- For an explicitly authorized stable release, use the fork tag (`v1.1.3-stinger.N`), release notes
+  in `docs/RELEASE_<tag>.md`, and the Windows package (Stinger executable, DirectLook, dialog DLL,
+  ShellGuard, installer, VERSION, licence and notes). Publish SHA-256 for every asset. Never release
+  unfinished or experimental work. Verify remotes and candidate identity before pushing/publishing.
 - The general rules below (one change per commit, no `cargo fmt`, comments say why, tests for logic) apply
   here too.
 
 ## Before you write anything
 
-1. **Work from today's `main` of `gelenmedya/rustyfiles`.** Fixes land every day. In a fork, `origin`
-   is the fork, and its `main` is usually behind, so name the real repository:
-   `git fetch https://github.com/gelenmedya/rustyfiles main && git rebase FETCH_HEAD`.
-   Read the code as it is there, not the released version the issue was written against.
-2. **Check that the work is still open.** Read the whole issue, its last comments included, and search
-   the open and recently merged pull requests for the same fix (`gh pr list --state all --search "<issue number or words>"`).
-   Several pull requests have repeated a fix that was already on `main`.
+1. **Work from the authorized Stinger fork revision.** Do not automatically fetch, merge, rebase, reset
+   or replace the fork. For an upstream audit or selective port, follow UPSTREAM.md, verify official
+   upstream and inspect relevant commits and existing fork customizations. Any integration of upstream
+   must be explicit and preserve Stinger-specific behavior.
+2. **Check for existing fixes where relevant.** For upstream issues or ports, inspect relevant issue
+   comments, PRs and commits. For local work, search the affected code, tests and SF-* documentation.
 3. **Find the cause before the fix.** Reproduce the problem, or measure it, and say in the pull request
    what the cause was. A change that makes the symptom go away without a named cause is not taken.
 
@@ -69,7 +71,7 @@ Fork rules that add to the ones below:
   if you change a public type in a shared crate, search `crates/rf-mac` for its uses.
 - **Nothing waits on the interface thread.** Disk, shell and network calls run on a background
   executor; a slow or failing part must not freeze or take down another one.
-- **Comments say why**, in plain English, with the issue number, the way the code around them does.
+- **Comments say why**, in plain English, with the applicable SF-* or issue number, the way the code around them does.
 - **Interface texts** are written in Turkish inside `t!("...")`, with the English in
   `crates/rf-app/src/i18n_en.rs`. If you do not know Turkish, put the English in both places and say
   so in the pull request. Do not edit `crates/rf-app/locales/*.json`: the maintainer runs the
@@ -78,18 +80,21 @@ Fork rules that add to the ones below:
 ## Building and trying
 
 ```
-cargo test -p rf-app -p rf-win -p rf-core
-cargo run -p rf-app --bin rustyfiles -- C:\some\folder
+cargo test -p rf-win fileops::
+cargo run -p rf-app --bin stingerfiles -- C:\some\folder
 ```
 
-- **Try it in a copy with its own settings**, never on the user's real ones:
-  `RUSTYFILES_CONFIG_DIR=<empty folder>` and `RUSTYFILES_MULTI_INSTANCE=1`.
+- Commands above are examples; choose the affected crate/test filter and only run a GUI when needed.
+- **Try it in a copy with its own settings**, never on the user's real ones. Confirm the current
+  fork's profile and multi-instance environment flags in the source before launching isolated GUI
+  tests. Check that the isolated profile is effective and close only the test instance.
 - Do not end `explorer.exe`, change the shell in the registry, or do anything that asks for
   administrator rights as part of a test.
 - Add a test for logic that can break (parsing, sorting, file operations). Tests that measure speed
   depend on the machine: if one fails, run it alone before believing it, and never loosen its limit.
-- **A test fails?** Run it on a clean `main` first. If it fails there too it is not yours: say so in
-  the pull request, and do not "fix", skip or delete it on the way.
+- **A test fails?** Investigate the failure. If it may be pre-existing, reuse valid baseline evidence
+  for the same failure and conditions or reproduce on an isolated baseline worktree at the pre-change
+  fork revision. Never reset or clean the user's checkout, and never skip, delete or weaken failing tests.
 - **What CI runs on a pull request:** `cargo test --workspace`, a release build
   (`cargo build --release -p rf-app -p rf-dialog`), and a release build for Windows on ARM with
   `--locked` (`--target aarch64-pc-windows-msvc`). So the code has to compile for ARM64 too (no
@@ -97,10 +102,8 @@ cargo run -p rf-app --bin rustyfiles -- C:\some\folder
 
 ## Commits and the pull request's text
 
-- **Every commit of the branch lands in the history as it is** (branches are merged, not squashed).
-  So each commit title is short, plain English, under 72 characters, and says what changed for the
-  person using the program: "The tab menu has Open in terminal", not "feat: add menu item" or "fix
-  review comments". Squash work-in-progress commits before asking for review.
+- **Commit titles** are short, plain English, under 72 characters, and describe the user-visible change.
+  Do not rewrite existing history or squash commits without explicit authorization.
 - **Title of the pull request:** the same style.
 - **Body:** what was wrong and why, what you changed, and how you tried it (Windows version, the
   steps, a picture for anything visible). Link the issue.
