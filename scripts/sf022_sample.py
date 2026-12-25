@@ -87,7 +87,8 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.count <= 100_000 or not 10 <= args.seconds <= 600:
         parser.error("Expected 0..100000 files and 10..600 seconds")
-    exe = Path(__file__).resolve().parents[1] / "target/debug/rustyfiles.exe"
+    # SF-022-G/SF-033: the fork's binary is stingerfiles.exe; the old rustyfiles.exe name is stale since SF-026.
+    exe = Path(__file__).resolve().parents[1] / "target/debug/stingerfiles.exe"
     with exe.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     base = Path(os.environ["TEMP"]) / "opencode"
