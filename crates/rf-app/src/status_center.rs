@@ -88,6 +88,26 @@ impl Question {
     }
 }
 
+/// SF-031-C: one archive batch waiting for a password. The app has a single prompt, so requests
+/// are queued and shown one at a time; a dropped reply sender means the prompt was cancelled.
+struct PasswordRequest {
+    op_id: u64,
+    path: std::path::PathBuf,
+    wrong: bool,
+    reply: std::sync::mpsc::Sender<String>,
+}
+
+/// SF-031-C: the password prompt on show (or hidden behind another dialog that replaced it).
+struct PasswordActive {
+    op_id: u64,
+    path: std::path::PathBuf,
+    wrong: bool,
+    token: u64,
+    /// Another dialog replaced ours; show ours again when that one closes.
+    overwritten: bool,
+    reply: std::rc::Rc<std::cell::RefCell<Option<std::sync::mpsc::Sender<String>>>>,
+}
+
 impl OpState {
     fn new(id: u64, title: String, cancel: Arc<AtomicBool>, paused: Arc<AtomicBool>, bytes: Arc<ByteProgress>) -> Self {
         Self {
@@ -146,6 +166,12 @@ pub struct Ops {
     done_epoch: u64,
     /// A once-a-second wake-up task is running (see [`keep_ticking`]).
     ticking: bool,
+    /// SF-031-C: password prompts of archive batches, one dialog at a time (a batch worker waits on
+    /// `password_active.reply` or on its request in `password_queue`; a dropped reply means cancel).
+    password_queue: std::collections::VecDeque<PasswordRequest>,
+    password_active: Option<PasswordActive>,
+    /// The watcher task that reconciles queued prompts is running (see [`ensure_password_watch`]).
+    password_watch: bool,
 }
 
 /// What [`Ops::glance`] says.
@@ -178,6 +204,9 @@ enum Ev {
     Ask(Vec<rf_win::fastcopy::Conflict>, crate::conflict_dialog::Reply),
     /// The work thread found items another program holds and waits for the "in use" window's answer (try again or not).
     InUse(Vec<std::path::PathBuf>, rf_win::fileops::Held, std::sync::mpsc::Sender<bool>),
+    /// SF-031-C: an archive batch asks for a protected archive's password and waits; a dropped reply
+    /// sender (dialog cancelled / closed) means cancel. The flag says a remembered password was wrong.
+    Password(std::path::PathBuf, bool, std::sync::mpsc::Sender<String>),
     Done(Result<bool, String>),
 }
 
@@ -236,7 +265,7 @@ impl Ops {
     }
 
     fn blank() -> Self {
-        Self { ops: Vec::new(), next: 1, open: false, unseen_failure: false, owner: None, in_window: false, auto_closed: None, busy_since: None, pulse: None, pulse_count: 0, all_done: None, done_epoch: 0, ticking: false }
+        Self { ops: Vec::new(), next: 1, open: false, unseen_failure: false, owner: None, in_window: false, auto_closed: None, busy_since: None, pulse: None, pulse_count: 0, all_done: None, done_epoch: 0, ticking: false, password_queue: std::collections::VecDeque::new(), password_active: None, password_watch: false }
     }
 
     pub fn toggle(&mut self, owner: AnyWindowHandle, cx: &mut Context<Self>) {
@@ -455,6 +484,19 @@ impl Ops {
         cx.notify();
     }
 
+    /// SF-031-C: a password prompt owned by operation `id` takes its reply away (the worker reads
+    /// that as cancel) and forgets requests of the same operation still queued. Returns the dialog's
+    /// id when it is on show, so the caller can close it.
+    fn cancelled_password(&mut self, id: u64) -> Option<u64> {
+        self.password_queue.retain(|r| r.op_id != id);
+        let a = self.password_active.as_ref()?;
+        if a.op_id != id {
+            return None;
+        }
+        let _ = a.reply.borrow_mut().take();
+        Some(a.token)
+    }
+
     pub(crate) fn cancel_op(&mut self, id: u64, cx: &mut Context<Self>) {
         // Freeing millions of path buffers on the event loop would delay the first stopping frame.
         if let Some(q) = self.ops.iter_mut().find(|o| o.id == id).and_then(|op| op.question.as_mut()) {
@@ -463,9 +505,18 @@ impl Ops {
                 cx.background_spawn(async move { drop(list) }).detach();
             }
         }
+        let password = self.cancelled_password(id);
         if let Some(reply) = self.cancelled(id) {
             // (not now: the click that got us here may be in the window holding the dialog)
             cx.defer(move |cx| crate::conflict_dialog::dismiss_if(&reply, cx));
+        }
+        if password.is_some() {
+            cx.defer(move |cx| {
+                if let Some(token) = password {
+                    crate::prompt::close_id(token, cx);
+                }
+                pump_password_prompts(cx);
+            });
         }
         cx.notify();
     }
@@ -627,6 +678,242 @@ fn keep_ticking(cx: &mut App, ops: &Entity<Ops>) {
     .detach();
 }
 
+/// SF-031-C: how often queued password prompts check whether their dialog is still on show.
+const PASSWORD_POLL_MS: u64 = 100;
+
+/// SF-031-C: shows queued password prompts one at a time (the app has a single prompt) and keeps a
+/// watcher alive while one is shown or queued. Returns true while anything is still pending.
+fn pump_password_prompts(cx: &mut App) -> bool {
+    let more = reconcile_password_prompts(cx);
+    ensure_password_watch(cx);
+    more
+}
+
+/// Keeps one watcher task per pending prompt: detects Escape, a closed window, or a dialog from
+/// elsewhere that replaced ours, without any time-out of the waiting worker.
+fn ensure_password_watch(cx: &mut App) {
+    let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return };
+    let spawn = entity.update(cx, |ops, _| {
+        let needed = ops.password_active.is_some() || !ops.password_queue.is_empty();
+        if needed && !ops.password_watch {
+            ops.password_watch = true;
+            true
+        } else {
+            false
+        }
+    });
+    if !spawn {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(Duration::from_millis(PASSWORD_POLL_MS)).await;
+            let more = cx.update(reconcile_password_prompts);
+            if more {
+                continue;
+            }
+            let still = entity.update(cx, |ops, _| {
+                if ops.password_active.is_some() || !ops.password_queue.is_empty() {
+                    true
+                } else {
+                    ops.password_watch = false;
+                    false
+                }
+            });
+            if !still {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+/// Shows the next prompt or reconciles the one on show. Returns true when a prompt is active or queued.
+fn reconcile_password_prompts(cx: &mut App) -> bool {
+    let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return false };
+    loop {
+        let current = crate::prompt::current_id(cx);
+        let active_token = entity.read(cx).password_active.as_ref().map(|a| a.token);
+        if let Some(token) = active_token {
+            if current == Some(token) {
+                return true;
+            }
+            if current.is_some() {
+                // another dialog from elsewhere replaced ours: show ours again when that one closes
+                entity.update(cx, |ops, _| {
+                    if let Some(a) = ops.password_active.as_mut().filter(|a| a.token == token) {
+                        a.overwritten = true;
+                    }
+                });
+                return true;
+            }
+            // our dialog went away without our button (Escape, its window closed)
+            let overwritten = entity.read(cx).password_active.as_ref().is_some_and(|a| a.overwritten);
+            if overwritten {
+                let again = entity.update(cx, |ops, _| {
+                    let alive = |ops: &Ops, a: &PasswordActive| {
+                        ops.ops.iter().any(|o| o.id == a.op_id && o.phase == OpPhase::Running && !o.cancel.load(Ordering::Relaxed))
+                    };
+                    let Some(a) = ops.password_active.take() else { return None };
+                    if !alive(ops, &a) || a.reply.borrow().is_none() {
+                        return None;
+                    }
+                    Some(a)
+                });
+                let Some(a) = again else { continue };
+                if show_active_password(cx, &entity, a) {
+                    return true;
+                }
+                continue;
+            }
+            entity.update(cx, |ops, _| {
+                if let Some(a) = ops.password_active.take() {
+                    let _ = a.reply.borrow_mut().take(); // dropped reply: the worker reads cancel
+                }
+            });
+            continue;
+        }
+        if current.is_some() {
+            // somebody else's dialog is open: keep our requests queued until it closes
+            return !entity.read(cx).password_queue.is_empty();
+        }
+        let req = entity.update(cx, |ops, _| {
+            while let Some(r) = ops.password_queue.pop_front() {
+                let alive = ops.ops.iter().any(|o| o.id == r.op_id && o.phase == OpPhase::Running && !o.cancel.load(Ordering::Relaxed));
+                if alive {
+                    return Some(r);
+                }
+            }
+            None
+        });
+        let Some(req) = req else { return false };
+        let main = crate::workspace::main_windows(cx);
+        let front = cx.active_window().filter(|a| main.iter().any(|m| m.window_id() == a.window_id())).or_else(|| main.first().copied());
+        let Some(w) = front else {
+            // SF-031-C: no main window at this instant (windows are opening or closing): keep the
+            // request queued and let the watcher try again, instead of cancelling the batch (F1)
+            entity.update(cx, move |ops, _| ops.password_queue.push_front(req));
+            return true;
+        };
+        let reply = std::rc::Rc::new(std::cell::RefCell::new(Some(req.reply)));
+        let Some(token) = show_password_dialog(cx, &entity, w, req.op_id, &req.path, req.wrong, reply.clone()) else {
+            continue;
+        };
+        entity.update(cx, |ops, _| {
+            ops.password_active = Some(PasswordActive { op_id: req.op_id, path: req.path, wrong: req.wrong, token, overwritten: false, reply });
+        });
+        return true;
+    }
+}
+
+/// Puts the active prompt back on show after another dialog had replaced it.
+fn show_active_password(cx: &mut App, entity: &Entity<Ops>, mut a: PasswordActive) -> bool {
+    let main = crate::workspace::main_windows(cx);
+    let front = cx.active_window().filter(|x| main.iter().any(|m| m.window_id() == x.window_id())).or_else(|| main.first().copied());
+    let Some(w) = front else {
+        // SF-031-C: no main window at this instant; keep the prompt active so the watcher retries (F1)
+        entity.update(cx, move |ops, _| ops.password_active = Some(a));
+        return true;
+    };
+    let Some(token) = show_password_dialog(cx, entity, w, a.op_id, &a.path, a.wrong, a.reply.clone()) else { return false };
+    a.token = token;
+    a.overwritten = false;
+    entity.update(cx, |ops, _| {
+        ops.password_active = Some(a);
+    });
+    true
+}
+
+/// SF-031-C: whether a password dialog's button may answer: the dialog is still the one on show,
+/// its request is the active one of a running, not cancelled operation, and has not been answered.
+fn password_reply_allowed(current: Option<u64>, token: u64, active: bool, running: bool, reply_open: bool) -> bool {
+    token != 0 && current == Some(token) && active && running && reply_open
+}
+
+/// The password dialog of an archive batch. Closing it drops the reply, which the worker reads as cancel.
+fn show_password_dialog(
+    cx: &mut App,
+    entity: &Entity<Ops>,
+    window: AnyWindowHandle,
+    op_id: u64,
+    path: &Path,
+    wrong: bool,
+    reply: std::rc::Rc<std::cell::RefCell<Option<std::sync::mpsc::Sender<String>>>>,
+) -> Option<u64> {
+    use crate::prompt::{Button, Kind};
+    let archive = path.to_path_buf();
+    // SF-031-C: the dialog's id, filled once it is on show; a button pressed on a superseded dialog
+    // (same op and reply, older dialog) is ignored instead of answering for the current one (F1)
+    let dialog_token: std::rc::Rc<std::cell::Cell<u64>> = std::rc::Rc::new(std::cell::Cell::new(0));
+    let ok_entity = entity.clone();
+    let ok_reply = reply.clone();
+    let ok_path = archive.clone();
+    let ok_token = dialog_token.clone();
+    let ok = Button::new(t!("Tamam"), Kind::Primary, move |text, _, cx| {
+        let Some(pw) = text else { return Err(t!("Parola boş olamaz").to_string()) };
+        if pw.is_empty() {
+            return Err(t!("Parola boş olamaz").to_string());
+        }
+        // SF-031-C: a late OK after the operation was cancelled must not cache the password (F2)
+        let send = ok_entity.update(cx, |ops, cx| {
+            let current = crate::prompt::current_id(cx);
+            let token = ok_token.get();
+            let active = ops.password_active.as_ref().is_some_and(|a| a.op_id == op_id && std::rc::Rc::ptr_eq(&a.reply, &ok_reply));
+            let running = ops.ops.iter().any(|o| o.id == op_id && o.phase == OpPhase::Running && !o.cancel.load(Ordering::Relaxed));
+            let open = ok_reply.borrow().is_some();
+            let allowed = password_reply_allowed(current, token, active, running, open);
+            if allowed {
+                ops.password_active = None;
+            } else if token != 0 && current == Some(token) {
+                // this dialog is the one on show but its request can no longer be answered (cancelled
+                // meanwhile): drop the reply so the worker stops instead of waiting (F2)
+                let _ = ok_reply.borrow_mut().take();
+            }
+            allowed
+        });
+        if send {
+            crate::archive_view::set_password(&ok_path, Some(pw.clone()));
+            if let Some(tx) = ok_reply.borrow_mut().take() {
+                let _ = tx.send(pw);
+            }
+        }
+        cx.defer(|cx| {
+            pump_password_prompts(cx);
+        });
+        Ok(())
+    });
+    let cancel_entity = entity.clone();
+    let cancel_reply = reply.clone();
+    let cancel_token = dialog_token.clone();
+    let cancel = Button::new(t!("İptal"), Kind::Normal, move |_, _, cx| {
+        // SF-031-C: only the dialog on show may cancel its own request; a superseded dialog's Cancel
+        // must not drop the reply the current dialog is waiting on (F1)
+        let mine = cancel_token.get() != 0 && crate::prompt::current_id(cx) == Some(cancel_token.get());
+        if mine {
+            cancel_entity.update(cx, |ops, _| {
+                if ops.password_active.as_ref().is_some_and(|a| a.op_id == op_id && std::rc::Rc::ptr_eq(&a.reply, &cancel_reply)) {
+                    ops.password_active = None;
+                }
+            });
+            let _ = cancel_reply.borrow_mut().take(); // dropped reply: the worker stops
+            cx.defer(|cx| {
+                pump_password_prompts(cx);
+            });
+        }
+        Ok(())
+    });
+    let msg = if wrong { t!("Parola yanlış. Tekrar deneyin.") } else { t!("Bu arşiv parola ile korunuyor.") };
+    let name = rf_core::history::display_name(&archive);
+    let title = format!("{} — {name}", t!("Parola"));
+    let shown = window
+        .update(cx, |_, window, cx| {
+            crate::prompt::show_secret(title, Some(msg.to_string()), t!("Parola").to_string(), vec![ok, cancel], window, cx)
+        })
+        .ok()?;
+    dialog_token.set(shown);
+    (shown != 0).then_some(shown)
+}
+
 /// Starts a tracked operation. `work` runs on a new thread with COM initialized.
 pub fn start(
     cx: &mut App,
@@ -737,6 +1024,25 @@ pub fn start_with_id(
             }
         }
     }));
+    let pw_tx = tx.clone();
+    let pw_cancel = tracker.cancel.clone();
+    tracker.ask_password = Some(Box::new(move |archive: &std::path::Path, wrong: bool| {
+        if pw_cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let (rtx, rrx) = std::sync::mpsc::channel::<String>();
+        if pw_tx.send(Ev::Password(archive.to_path_buf(), wrong, rtx)).is_err() {
+            return None;
+        }
+        // no reply (prompt cancelled/closed) or the operation cancelled meanwhile = cancel (SF-031-C)
+        loop {
+            match rrx.recv_timeout(Duration::from_millis(200)) {
+                Ok(pw) => return Some(pw),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !pw_cancel.load(Ordering::Relaxed) => {}
+                Err(_) => return None,
+            }
+        }
+    }));
     let htx = tx.clone();
     let held_cancel = tracker.cancel.clone();
     tracker.in_use = Some(Box::new(move |items, held| {
@@ -773,6 +1079,8 @@ pub fn start_with_id(
             let mut asks = Vec::new();
             let mut dialog = false;
             let mut helds = Vec::new();
+            let mut passwords = Vec::new();
+            let mut pw_done: Option<u64> = None;
             let _ = entity.update(cx, |ops, cx| {
                 if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id) {
                     for e in evs {
@@ -797,6 +1105,14 @@ pub fn start_with_id(
                                 if op.cancel.load(Ordering::Relaxed) { let _ = reply.send(false); continue; }
                                 op.current = Some(t!("Kullanımda").to_string());
                                 helds.push((items, held, reply));
+                            }
+                            Ev::Password(path, wrong, reply) => {
+                                if op.cancel.load(Ordering::Relaxed) {
+                                    drop(reply);
+                                    continue;
+                                }
+                                op.current = Some(format!("{} — {}", t!("Parola"), rf_core::history::display_name(&path)));
+                                passwords.push((path, wrong, reply));
                             }
                             Ev::Progress(t, d, cur) => {
                                 if t > 0 {
@@ -824,6 +1140,16 @@ pub fn start_with_id(
                     }
                 }
                 if finished {
+                    // SF-031-C: an operation that ended owns no password prompt anymore; close its
+                    // dialog and drop its queued requests (their worker is done or dying).
+                    ops.password_queue.retain(|r| r.op_id != id);
+                    match ops.password_active.take() {
+                        Some(a) if a.op_id == id => {
+                            let _ = a.reply.borrow_mut().take();
+                            pw_done = Some(a.token);
+                        }
+                        other => ops.password_active = other,
+                    }
                     ops.ended_one();
                     crate::transfer_view::release_retired(cx);
                     if ops.ops.iter().any(|o| o.id == id && matches!(o.phase, OpPhase::Failed(_))) && !ops.open {
@@ -868,6 +1194,24 @@ pub fn start_with_id(
                     }
                 });
             }
+            if !passwords.is_empty() {
+                // SF-031-C: the app has one prompt; queue the request and let the pump show it
+                // when no other password prompt is on show (F1).
+                entity.update(cx, move |ops, _| {
+                    for (path, wrong, reply) in passwords {
+                        ops.password_queue.push_back(PasswordRequest { op_id: id, path, reply, wrong });
+                    }
+                });
+                cx.update(|cx| {
+                    pump_password_prompts(cx);
+                });
+            }
+            if let Some(token) = pw_done {
+                cx.update(|cx| {
+                    crate::prompt::close_id(token, cx);
+                    pump_password_prompts(cx);
+                });
+            }
             if finished {
                 ended = true;
                 // the result card goes away by itself, and the ring and the pulse after the last one: wake the windows up then
@@ -881,16 +1225,32 @@ pub fn start_with_id(
         }
         if !ended {
             // worker died without reporting (panic / spawn failure): don't spin forever
+            let mut pw_done: Option<u64> = None;
             let _ = entity.update(cx, |ops, cx| {
                 if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id) {
                     op.phase = OpPhase::Failed(t!("İşlem beklenmedik şekilde sonlandı").into());
                     op.ended = Some(Instant::now());
                     op.question = None;
                 }
+                // SF-031-C: release a prompt the dead worker was waiting on
+                ops.password_queue.retain(|r| r.op_id != id);
+                match ops.password_active.take() {
+                    Some(a) if a.op_id == id => {
+                        let _ = a.reply.borrow_mut().take();
+                        pw_done = Some(a.token);
+                    }
+                    other => ops.password_active = other,
+                }
                 ops.ended_one();
                 ops.unseen_failure |= !ops.open;
                 cx.notify();
             });
+            if let Some(token) = pw_done {
+                let _ = cx.update(|cx| {
+                    crate::prompt::close_id(token, cx);
+                    pump_password_prompts(cx)
+                });
+            }
         }
         let _ = cx.update(|cx| crate::background::op_finished(&entity, id, cx));
         if let Some(done) = on_done {
@@ -1503,8 +1863,9 @@ pub enum ExtractTo {
     NamedInto(std::path::PathBuf),
 }
 
-/// Extracts each archive as its own job. Protected ones ask for their password one after the
-/// other (probed off the UI thread); the others start at once.
+/// Extracts `archives` (SF-031-C: one operation for the whole selection, one archive after another).
+/// A protected archive asks for its password just before it is extracted; cancelling the prompt or
+/// the operation stops the archives that have not started yet.
 pub fn extract_to(cx: &mut App, archives: Vec<std::path::PathBuf>, to: ExtractTo) {
     extract_to_with(cx, archives, to, None)
 }
@@ -1512,114 +1873,202 @@ pub fn extract_to(cx: &mut App, archives: Vec<std::path::PathBuf>, to: ExtractTo
 /// [`extract_to`] with an explicit "open the folder afterwards" choice (SF-028: the extract dialog's
 /// check box); `None` keeps the setting.
 pub fn extract_to_with(cx: &mut App, archives: Vec<std::path::PathBuf>, to: ExtractTo, open_after: Option<bool>) {
-    let probe = cx.background_spawn({
-        let list = archives.clone();
-        async move { list.iter().map(|a| crate::archive_view::needs_password_now(a)).collect::<Vec<bool>>() }
-    });
-    cx.spawn(async move |cx| {
-        let need = probe.await;
-        cx.update(|cx| {
-            let mut ask = Vec::new();
-            for (a, need) in archives.into_iter().zip(need) {
-                if need { ask.push(a) } else { extract_now(cx, a, to.clone(), open_after) }
-            }
-            ask.reverse();
-            ask_then_extract(cx, ask, to, open_after);
-        });
-    })
-    .detach();
-}
-
-/// Asks for the password of the last archive of `rest`, starts it, and goes on with the others.
-fn ask_then_extract(cx: &mut App, mut rest: Vec<std::path::PathBuf>, to: ExtractTo, open_after: Option<bool>) {
-    let Some(archive) = rest.pop() else { return };
-    // The question goes to a main window. The window in front can be the right-click menu's own, which is closing: the prompt was
-    // drawn there and went with it, so no password was asked and nothing was extracted.
-    let main = crate::workspace::main_windows(cx);
-    let front = cx.active_window().filter(|a| main.iter().any(|m| m.window_id() == a.window_id())).or_else(|| main.first().copied());
-    if let Some(w) = front {
-        let (a, t, r) = (archive.clone(), to.clone(), rest.clone());
-        let asked = w
-            .update(cx, |_, window, cx| {
-                crate::archive_view::ask_password(archive.clone(), false, window, cx, move |cx| {
-                    extract_now(cx, a.clone(), t.clone(), open_after);
-                    // (the prompt is still closing: the next one opens after it)
-                    let (r, t) = (r.clone(), t.clone());
-                    cx.defer(move |cx| ask_then_extract(cx, r, t, open_after));
-                })
-            })
-            .is_ok();
-        if asked {
-            return;
-        }
+    if archives.is_empty() {
+        return;
     }
-    extract_now(cx, archive, to.clone(), open_after);
-    ask_then_extract(cx, rest, to, open_after);
-}
-
-fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo, open_after: Option<bool>) {
-    let title = match &to {
-        ExtractTo::Into(d) | ExtractTo::SmartInto(d) | ExtractTo::NamedInto(d) => format!("{} {} → {}", t!("Çıkarılıyor:"), short(&archive), short(d)),
-        _ => format!("{} {}", t!("Çıkarılıyor:"), short(&archive)),
-    };
-    // the folder holding the result, when it is a new one: opened afterwards if the user wants
-    let made = Arc::new(parking_lot::Mutex::new(None::<std::path::PathBuf>));
-    let made2 = made.clone();
-    let work = move |t: Arc<Tracker>| {
-        let opts = crate::archive_view::options(&archive);
-        let parent = archive.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-        let smart = |into: &std::path::Path| match rf_archive::list_with(&archive, &opts) {
-            Ok(entries) => {
-                let (d, r) = rf_archive::smart_dest(&archive, into, &entries);
-                let r = (r != parent).then_some(r);
-                (d, r)
-            }
-            // (a wrong password and the like: the extraction below reports it)
-            Err(_) => {
-                let d = rf_archive::named_dir(&archive, into);
-                (d.clone(), Some(d))
-            }
-        };
-        let (dest, result) = match &to {
-            ExtractTo::Here => (parent.clone(), None),
-            ExtractTo::Named => {
-                let d = rf_archive::smart_extract_dir(&archive);
-                (d.clone(), Some(d))
-            }
-            ExtractTo::Into(d) => (d.clone(), Some(d.clone())),
-            ExtractTo::Smart => smart(&parent),
-            ExtractTo::SmartInto(d) => smart(d),
-            ExtractTo::NamedInto(d) => {
-                let target = rf_archive::named_dir(&archive, d);
-                (target.clone(), Some(target))
-            }
-        };
-        let mut prog = archive_progress(&t);
-        match rf_archive::extract_with(&archive, &dest, &opts, &mut prog, &|| archive_cancelled(&t)) {
-            Ok(_) => {
-                *made2.lock() = result;
-                Ok(true)
-            }
-            Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => Ok(false),
-            Err(e) => {
-                if crate::archive_view::password_problem(&e) == Some(true) {
-                    // forget it: the next attempt asks again
-                    crate::archive_view::set_password(&archive, None);
-                }
-                Err(e)
-            }
-        }
-    };
-    let done: OnDone = Box::new(move |ok, cx| {
+    let title = extract_title(&archives, &to);
+    // the folder to open afterwards (at most one, never one per archive: SF-031-C)
+    let made: Arc<parking_lot::Mutex<Option<std::path::PathBuf>>> = Arc::new(parking_lot::Mutex::new(None));
+    let any_ok = Arc::new(AtomicBool::new(false));
+    let (work_archives, work_to) = (archives, to);
+    let (made2, any_ok2) = (made.clone(), any_ok.clone());
+    let work = move |t: Arc<Tracker>| extract_batch(&work_archives, &work_to, &t, &made2, &any_ok2);
+    let done: OnDone = Box::new(move |_ok, cx| {
         let dir = made.lock().take();
         let open = open_after.unwrap_or_else(|| cx.global::<crate::settings::Settings>().open_after_extract);
-        if let (true, Some(dir), true) = (ok, dir, open) {
-            if dir.is_dir() {
-                crate::workspace::route_ipc(dir.to_string_lossy().into_owned(), cx);
-            }
+        if any_ok.load(Ordering::Relaxed) && open && let Some(dir) = dir && dir.is_dir() {
+            crate::workspace::route_ipc(dir.to_string_lossy().into_owned(), cx);
         }
     });
     start_with(cx, title, work, Some(done));
+}
+
+/// The status card's title for an extraction (one archive or a selection).
+fn extract_title(archives: &[std::path::PathBuf], to: &ExtractTo) -> String {
+    let explicit = match to {
+        ExtractTo::Into(d) | ExtractTo::SmartInto(d) | ExtractTo::NamedInto(d) => Some(d),
+        _ => None,
+    };
+    let what = if archives.len() == 1 { short(&archives[0]) } else { named(archives) };
+    match explicit {
+        Some(d) => format!("{} {what} → {}", t!("Çıkarılıyor:"), short(d)),
+        None => format!("{} {what}", t!("Çıkarılıyor:")),
+    }
+}
+
+/// Where one archive of a batch goes, and the folder that then holds its result (when it is a new
+/// one). Same rules as the one-archive extraction always had (SF-028).
+fn extract_destination(archive: &Path, to: &ExtractTo, opts: &rf_archive::Options) -> (std::path::PathBuf, Option<std::path::PathBuf>) {
+    let parent = archive.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let smart = |into: &Path| match rf_archive::list_with(archive, opts) {
+        Ok(entries) => {
+            let (d, r) = rf_archive::smart_dest(archive, into, &entries);
+            let r = (r != parent).then_some(r);
+            (d, r)
+        }
+        // (a wrong password and the like: the extraction below reports it)
+        Err(_) => {
+            let d = rf_archive::named_dir(archive, into);
+            (d.clone(), Some(d))
+        }
+    };
+    match to {
+        ExtractTo::Here => (parent.clone(), None),
+        ExtractTo::Named => {
+            let d = rf_archive::smart_extract_dir(archive);
+            (d.clone(), Some(d))
+        }
+        ExtractTo::Into(d) => (d.clone(), Some(d.clone())),
+        ExtractTo::Smart => smart(&parent),
+        ExtractTo::SmartInto(d) => smart(d),
+        ExtractTo::NamedInto(d) => {
+            let target = rf_archive::named_dir(archive, d);
+            (target.clone(), Some(target))
+        }
+    }
+}
+
+/// The folder to open after a batch: only one (a batch of thousands must not open a window per
+/// archive). One archive keeps its own result folder; several open the chosen folder, or the folder
+/// holding them for Named/Smart; "here" opens nothing as before.
+fn batch_open_target(archives: &[std::path::PathBuf], to: &ExtractTo, single: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    if archives.len() == 1 {
+        return single;
+    }
+    match to {
+        ExtractTo::Into(d) | ExtractTo::SmartInto(d) | ExtractTo::NamedInto(d) => Some(d.clone()),
+        ExtractTo::Named | ExtractTo::Smart => archives.first().and_then(|a| a.parent()).map(|p| if p.as_os_str().is_empty() { std::path::PathBuf::from(".") } else { p.to_path_buf() }),
+        ExtractTo::Here => None,
+    }
+}
+
+/// Ends a batch consistently: records partial success, fills the one folder to open only when the
+/// batch was not cancelled (SF-031-C), and builds the failure report naming the first few archives.
+#[allow(clippy::too_many_arguments)]
+fn finish_batch(
+    archives: &[std::path::PathBuf],
+    to: &ExtractTo,
+    any_success: bool,
+    cancelled: bool,
+    single_dir: Option<std::path::PathBuf>,
+    failures: &[String],
+    made: &Arc<parking_lot::Mutex<Option<std::path::PathBuf>>>,
+    any_ok: &Arc<AtomicBool>,
+) -> anyhow::Result<bool> {
+    any_ok.store(any_success, Ordering::Relaxed);
+    let single = if archives.len() == 1 { single_dir } else { None };
+    *made.lock() = if any_success && !cancelled { batch_open_target(archives, to, single) } else { None };
+    if cancelled {
+        return Ok(false);
+    }
+    if failures.is_empty() {
+        return Ok(true);
+    }
+    let shown: Vec<&str> = failures.iter().take(3).map(String::as_str).collect();
+    let more = failures.len().saturating_sub(shown.len());
+    let detail = if more > 0 { format!("{} (+{more})", shown.join("; ")) } else { shown.join("; ") };
+    let text = t!("Çıkarılamayan arşivler ({f}): {detail}")
+        .replace("{f}", &failures.len().to_string())
+        .replace("{detail}", &detail);
+    Err(anyhow::anyhow!(text))
+}
+
+/// Extracts `archives` one after another for one Status Center operation (SF-031-C). One worker
+/// thread runs the loop; each archive keeps its own destination rules, overwrite protection, size
+/// limits and Zip Slip guards inside `rf_archive::extract_with`. A corrupt or failing archive is
+/// recorded and the next one still runs; cancel (or cancelling a password prompt) stops the rest.
+/// Returns `Ok(true)` when every archive was extracted, `Ok(false)` when cancelled, `Err` when some
+/// failed (naming the first few, with the count).
+fn extract_batch(
+    archives: &[std::path::PathBuf],
+    to: &ExtractTo,
+    t: &Tracker,
+    made: &Arc<parking_lot::Mutex<Option<std::path::PathBuf>>>,
+    any_ok: &Arc<AtomicBool>,
+) -> anyhow::Result<bool> {
+    let n = archives.len();
+    let mut failures: Vec<String> = Vec::new();
+    let (mut done_base, mut total_base) = (0u64, 0u64);
+    let mut any_success = false;
+    let mut single_dir = None;
+    for (i, archive) in archives.iter().enumerate() {
+        if archive_cancelled(t) {
+            return finish_batch(archives, to, any_success, true, single_dir, &failures, made, any_ok);
+        }
+        let mut opts = crate::archive_view::options(archive);
+        let mut wrong_cached = false;
+        // SF-031-C: a remembered password that no longer opens the archive is forgotten and asked
+        // again in this operation, as browsing an archive does (F3).
+        if opts.password.is_some() && rf_archive::needs_password(archive).unwrap_or(false) {
+            if let Err(e) = rf_archive::check_password(archive, &opts) {
+                if crate::archive_view::password_problem(&e).is_some() {
+                    crate::archive_view::set_password(archive, None);
+                    opts.password = None;
+                    wrong_cached = true;
+                }
+            }
+        }
+        if opts.password.is_none() && (wrong_cached || rf_archive::needs_password(archive).unwrap_or(false)) {
+            // asked lazily, just before this archive is extracted (probing thousands up front delayed
+            // the whole selection and left the batch waiting without a card: SF-031-C)
+            let Some(pw) = t.ask_password.as_ref().and_then(|ask| ask(archive, wrong_cached)) else {
+                return finish_batch(archives, to, any_success, true, single_dir, &failures, made, any_ok);
+            };
+            crate::archive_view::set_password(archive, Some(pw.clone()));
+            opts.password = Some(pw);
+        }
+        let (dest, result) = extract_destination(archive, to, &opts);
+        let (base_done, base_total, mut cur_total) = (done_base, total_base, 0u64);
+        let mut prog = |p: rf_archive::Progress| {
+            if archive_cancelled(t) {
+                return;
+            }
+            let total = p.total_bytes.max(1);
+            if cur_total == 0 {
+                cur_total = p.total_bytes;
+            }
+            let frac = (p.done_bytes.min(total) * 1000 / total) as u64;
+            let done = ((i as u64 * 1000 + frac) / n as u64) as u32;
+            t.bytes.set(base_done + p.done_bytes, base_total + p.total_bytes);
+            let current = if n > 1 { format!("{} · {}", short(archive), p.current) } else { p.current };
+            (t.on_progress)(1000, done, Some(current));
+        };
+        let res = rf_archive::extract_with(archive, &dest, &opts, &mut prog, &|| archive_cancelled(t));
+        drop(prog);
+        match res {
+            Ok(_) => {
+                any_success = true;
+                done_base = base_done + cur_total;
+                total_base = base_total + cur_total;
+                single_dir = result;
+            }
+            Err(e) if e.downcast_ref::<rf_archive::Cancelled>().is_some() => {
+                return finish_batch(archives, to, any_success, true, single_dir, &failures, made, any_ok);
+            }
+            Err(e) => {
+                if crate::archive_view::password_problem(&e) == Some(true) {
+                    // forget it: the next attempt asks again
+                    crate::archive_view::set_password(archive, None);
+                }
+                let msg = crate::shellless::op_failure_text(&e);
+                failures.push(format!("{}: {}", short(archive), short_name(&msg, 160)));
+                // SF-031-C: keep the batch's byte totals monotonic after a failed archive (F6).
+                done_base = base_done + cur_total;
+                total_base = base_total + cur_total;
+            }
+        }
+    }
+    finish_batch(archives, to, any_success, false, single_dir, &failures, made, any_ok)
 }
 
 /// Creates `archives` independent archives with options: a password, a 7z dictionary size, parts of a given size.
@@ -2307,9 +2756,11 @@ fn fmt_duration_with(secs: f32, (sec, min, hour): (&str, &str, &str)) -> String 
 
 #[cfg(test)]
 mod tests {
+    use super::{Arc, AtomicBool, Ordering, Tracker};
+
     #[test]
     fn archive_pause_holds_progress_until_resume_or_cancel() {
-        use super::{Arc, AtomicBool, Duration, Ordering, Tracker, archive_progress};
+        use super::{Duration, archive_progress};
         for cancel in [true, false] {
             let (tx, rx) = std::sync::mpsc::channel();
             let tracker = Tracker::new(Box::new(move |_, _, _| { let _ = tx.send(()); }), Arc::new(AtomicBool::new(false)));
@@ -2334,11 +2785,240 @@ mod tests {
         }
     }
 
+    fn sf031c_tmp(tag: &str) -> std::path::PathBuf {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let d = std::env::temp_dir().join(format!("sf031c-{tag}-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn sf031c_zip(base: &std::path::Path, name: &str, files: &[(&str, &str)], password: Option<&str>) -> std::path::PathBuf {
+        let src = base.join(format!("{name}-src"));
+        std::fs::create_dir_all(&src).unwrap();
+        let mut sources = Vec::new();
+        for (n, body) in files {
+            let p = src.join(n);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&p, body).unwrap();
+            sources.push(p);
+        }
+        let out = base.join(format!("{name}.zip"));
+        let opts = rf_archive::CompressOptions { password: password.map(str::to_string), ..Default::default() };
+        rf_archive::compress_with(&sources, &out, rf_archive::Format::Zip, 1, &opts, &mut |_| {}, &|| false).unwrap();
+        out
+    }
+
+    fn sf031c_tracker(cancel: Arc<AtomicBool>) -> Tracker {
+        Tracker::new(Box::new(|_, _, _| {}), cancel)
+    }
+
+    #[test]
+    fn extract_batch_continues_past_a_corrupt_archive_and_reports_it() {
+        use super::{ExtractTo, extract_batch};
+        use std::fs;
+        let base = sf031c_tmp("corrupt");
+        let a = sf031c_zip(&base, "first", &[("a.txt", "alpha")], None);
+        let b = sf031c_zip(&base, "last", &[("b.txt", "beta")], None);
+        let bad = base.join("broken.zip");
+        fs::write(&bad, b"not a zip").unwrap();
+        let out = base.join("out");
+        let tracker = sf031c_tracker(Arc::new(AtomicBool::new(false)));
+        let made = Arc::new(parking_lot::Mutex::new(None::<std::path::PathBuf>));
+        let any_ok = Arc::new(AtomicBool::new(false));
+        let res = extract_batch(&[a, bad, b], &ExtractTo::NamedInto(out.clone()), &tracker, &made, &any_ok);
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("broken"), "{err}");
+        assert!(any_ok.load(Ordering::Relaxed));
+        assert_eq!(fs::read_to_string(out.join("first").join("a.txt")).unwrap(), "alpha");
+        assert_eq!(fs::read_to_string(out.join("last").join("b.txt")).unwrap(), "beta");
+        // extract_with makes the destination folder before it opens the archive: the corrupt one may leave an empty folder, no files
+        assert!(fs::read_dir(out.join("broken")).map_or(true, |mut d| d.next().is_none()), "broken archive must not leave files");
+        assert_eq!(*made.lock(), Some(out));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extract_batch_asks_lazily_and_stops_the_rest_when_cancelled() {
+        use super::{ExtractTo, extract_batch};
+        use std::fs;
+        let base = sf031c_tmp("password");
+        let first = sf031c_zip(&base, "first", &[("a.txt", "alpha")], None);
+        let locked = sf031c_zip(&base, "locked", &[("s.txt", "secret")], Some("pw"));
+        let last = sf031c_zip(&base, "last", &[("b.txt", "beta")], None);
+        assert!(rf_archive::needs_password(&locked).unwrap());
+        let out = base.join("out");
+        let tracker = sf031c_tracker(Arc::new(AtomicBool::new(false)));
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let asked2 = asked.clone();
+        let mut tracker2 = tracker;
+        tracker2.ask_password = Some(Box::new(move |_, _| {
+            asked2.fetch_add(1, Ordering::Relaxed);
+            None // the user cancelled the password prompt
+        }));
+        let made = Arc::new(parking_lot::Mutex::new(None::<std::path::PathBuf>));
+        let any_ok = Arc::new(AtomicBool::new(false));
+        let res = extract_batch(&[first.clone(), locked.clone(), last.clone()], &ExtractTo::NamedInto(out.clone()), &tracker2, &made, &any_ok);
+        assert_eq!(res.unwrap(), false);
+        assert_eq!(asked.load(Ordering::Relaxed), 1);
+        assert!(out.join("first").join("a.txt").is_file(), "archives before the cancelled prompt stay extracted");
+        assert!(!out.join("locked").exists());
+        assert!(!out.join("last").exists(), "archives after the cancelled prompt are not started");
+        // SF-031-C (F5): partial success is recorded, but a cancelled batch opens no folder
+        assert!(any_ok.load(Ordering::Relaxed));
+        assert!(made.lock().is_none());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extract_batch_extracts_a_protected_archive_with_the_entered_password() {
+        use super::{ExtractTo, extract_batch};
+        use std::fs;
+        let base = sf031c_tmp("password-ok");
+        let locked = sf031c_zip(&base, "locked", &[("s.txt", "secret")], Some("pw"));
+        let out = base.join("out");
+        let mut tracker = sf031c_tracker(Arc::new(AtomicBool::new(false)));
+        tracker.ask_password = Some(Box::new(|_, _| Some("pw".to_string())));
+        let made = Arc::new(parking_lot::Mutex::new(None::<std::path::PathBuf>));
+        let any_ok = Arc::new(AtomicBool::new(false));
+        let res = extract_batch(&[locked.clone()], &ExtractTo::NamedInto(out.clone()), &tracker, &made, &any_ok);
+        assert_eq!(res.unwrap(), true);
+        assert_eq!(fs::read_to_string(out.join("locked").join("s.txt")).unwrap(), "secret");
+        crate::archive_view::set_password(&locked, None);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extract_batch_reasks_after_a_wrong_remembered_password() {
+        use super::{ExtractTo, extract_batch};
+        use std::fs;
+        let base = sf031c_tmp("password-wrong-cached");
+        let locked = sf031c_zip(&base, "locked", &[("s.txt", "secret")], Some("pw"));
+        crate::archive_view::set_password(&locked, Some("stale-wrong".to_string()));
+        let out = base.join("out");
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let saw_wrong = Arc::new(AtomicBool::new(false));
+        let (asked2, saw2) = (asked.clone(), saw_wrong.clone());
+        let mut tracker = sf031c_tracker(Arc::new(AtomicBool::new(false)));
+        tracker.ask_password = Some(Box::new(move |_, wrong| {
+            asked2.fetch_add(1, Ordering::Relaxed);
+            if wrong {
+                saw2.store(true, Ordering::Relaxed);
+            }
+            Some("pw".to_string())
+        }));
+        let made = Arc::new(parking_lot::Mutex::new(None::<std::path::PathBuf>));
+        let any_ok = Arc::new(AtomicBool::new(false));
+        let res = extract_batch(&[locked.clone()], &ExtractTo::NamedInto(out.clone()), &tracker, &made, &any_ok);
+        assert_eq!(res.unwrap(), true);
+        assert_eq!(asked.load(Ordering::Relaxed), 1, "a wrong remembered password is asked again");
+        assert!(saw_wrong.load(Ordering::Relaxed), "the prompt knows the old password was wrong");
+        assert_eq!(fs::read_to_string(out.join("locked").join("s.txt")).unwrap(), "secret");
+        crate::archive_view::set_password(&locked, None);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extract_batch_cancel_before_start_writes_nothing() {
+        use super::{ExtractTo, extract_batch};
+        let base = sf031c_tmp("cancel");
+        let a = sf031c_zip(&base, "one", &[("a.txt", "alpha")], None);
+        let out = base.join("out");
+        let cancel = Arc::new(AtomicBool::new(true));
+        let tracker = sf031c_tracker(cancel);
+        let made = Arc::new(parking_lot::Mutex::new(None::<std::path::PathBuf>));
+        let any_ok = Arc::new(AtomicBool::new(false));
+        let res = extract_batch(&[a], &ExtractTo::NamedInto(out.clone()), &tracker, &made, &any_ok);
+        assert_eq!(res.unwrap(), false);
+        assert!(!any_ok.load(Ordering::Relaxed));
+        assert!(!out.exists());
+        assert!(made.lock().is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_batch_opens_at_most_one_folder() {
+        use super::{ExtractTo, batch_open_target};
+        use std::path::PathBuf;
+        let two = vec![PathBuf::from(r"C:\dir\a.zip"), PathBuf::from(r"C:\dir\b.zip")];
+        assert_eq!(batch_open_target(&two, &ExtractTo::Named, Some(PathBuf::from("x"))), Some(PathBuf::from(r"C:\dir")));
+        assert_eq!(batch_open_target(&two, &ExtractTo::Here, Some(PathBuf::from("x"))), None);
+        assert_eq!(batch_open_target(&two, &ExtractTo::NamedInto(PathBuf::from(r"D:\out")), None), Some(PathBuf::from(r"D:\out")));
+        assert_eq!(batch_open_target(&two[..1], &ExtractTo::Named, Some(PathBuf::from(r"C:\dir\a"))), Some(PathBuf::from(r"C:\dir\a")));
+    }
+
+    /// SF-031-C (F1/F2): a password dialog's answer counts only for the dialog on show, the active
+    /// request of a running operation, while the reply is still open.
+    #[test]
+    fn a_password_answer_needs_the_dialog_on_show_and_a_running_request() {
+        use super::password_reply_allowed;
+        assert!(password_reply_allowed(Some(7), 7, true, true, true));
+        assert!(!password_reply_allowed(Some(8), 7, true, true, true), "superseded dialog");
+        assert!(!password_reply_allowed(None, 7, true, true, true), "dialog already closed");
+        assert!(!password_reply_allowed(Some(7), 7, false, true, true), "not the active request");
+        assert!(!password_reply_allowed(Some(7), 7, true, false, true), "operation cancelled");
+        assert!(!password_reply_allowed(Some(7), 7, true, true, false), "already answered");
+        assert!(!password_reply_allowed(Some(0), 0, true, true, true), "no dialog id");
+    }
+
+    /// SF-031-C manual measurement: one batch of `SF031C_MASS` tiny archives (default 1000) extracted
+    /// one after another; prints the elapsed time and peak working set/private bytes. Not in the normal run.
+    #[test]
+    #[ignore = "manual SF-031-C mass extraction measurement (set SF031C_MASS, default 1000)"]
+    fn extract_thousands_of_archives_in_one_batch() {
+        use super::{ExtractTo, extract_batch};
+        use std::fs;
+        let n: usize = std::env::var("SF031C_MASS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000);
+        let base = sf031c_tmp("mass");
+        let src = base.join("payload.txt");
+        fs::write(&src, b"sf031c payload").unwrap();
+        let opts = rf_archive::CompressOptions::default();
+        let mut zips = Vec::with_capacity(n);
+        for i in 0..n {
+            let out = base.join(format!("a{i:05}.zip"));
+            rf_archive::compress_with(std::slice::from_ref(&src), &out, rf_archive::Format::Zip, 1, &opts, &mut |_| {}, &|| false).unwrap();
+            zips.push(out);
+        }
+        let out_dir = base.join("out");
+        let tracker = sf031c_tracker(Arc::new(AtomicBool::new(false)));
+        let made = Arc::new(parking_lot::Mutex::new(None::<std::path::PathBuf>));
+        let any_ok = Arc::new(AtomicBool::new(false));
+        let (ws_before, private_before, _) = rf_win::bench::process_memory(std::process::id()).unwrap();
+        let peak = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (peak2, stop2) = (peak.clone(), stop.clone());
+        let sampler = std::thread::spawn(move || {
+            while !stop2.load(Ordering::Relaxed) {
+                if let Some((ws, private, _)) = rf_win::bench::process_memory(std::process::id()) {
+                    peak2.fetch_max(ws.max(private), Ordering::Relaxed);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let t0 = std::time::Instant::now();
+        let res = extract_batch(&zips, &ExtractTo::NamedInto(out_dir.clone()), &tracker, &made, &any_ok);
+        let elapsed = t0.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        let _ = sampler.join();
+        let (ws_after, private_after, _) = rf_win::bench::process_memory(std::process::id()).unwrap();
+        assert_eq!(res.unwrap(), true);
+        assert_eq!(fs::read_to_string(out_dir.join("a00000").join("payload.txt")).unwrap(), "sf031c payload");
+        assert_eq!(fs::read_to_string(out_dir.join(format!("a{:05}", n - 1)).join("payload.txt")).unwrap(), "sf031c payload");
+        assert_eq!(*made.lock(), Some(out_dir.clone()));
+        println!(
+            "SF031C_MASS n={n} elapsed_ms={} ws_before={ws_before} ws_after={ws_after} private_before={private_before} private_after={private_after} peak={}",
+            elapsed.as_millis(),
+            peak.load(Ordering::Relaxed)
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
     // Run each mode alone in a fresh test process so allocator reuse cannot hide the backlog.
     #[test]
     #[ignore = "manual SF-022-C private commit measurement"]
     fn stalled_window_private_commit() {
-        use super::{Arc, Ev, EventSender, mpsc};
+        use super::{Ev, EventSender, mpsc};
         let mode = std::env::var("SF022_QUEUE").expect("set SF022_QUEUE to old or new");
         let private = || rf_win::bench::process_memory(std::process::id()).unwrap().1;
         let event = |i| Ev::Progress(700_000, i, Some(format!("sample-file-{i:06}.txt")));
@@ -2371,7 +3051,7 @@ mod tests {
 
     #[test]
     fn stalled_window_gets_one_progress_event_and_one_wake() {
-        use super::{Arc, Ev, EventSender};
+        use super::{Ev, EventSender};
         let pending = Arc::default();
         let (tx, mut rx) = EventSender::new(&pending);
         std::thread::scope(|s| {
@@ -2399,7 +3079,7 @@ mod tests {
 
     #[test]
     fn progress_preserves_questions_and_releases_waiters_on_close() {
-        use super::{Arc, Ev, EventSender};
+        use super::{Ev, EventSender};
         let pending = Arc::default();
         let (tx, mut rx) = EventSender::new(&pending);
         let (ask, answer) = std::sync::mpsc::channel();
@@ -2439,7 +3119,7 @@ mod tests {
 
     #[test]
     fn replay_restores_a_parent_removed_by_a_merging_move() {
-        use super::{Arc, AtomicBool, Tracker, Transfer, prepare_move_replay};
+        use super::{Transfer, prepare_move_replay};
         use std::fs;
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let base = std::env::temp_dir().join(format!("sf024-replay-{}-{nonce}", std::process::id()));
@@ -2482,7 +3162,7 @@ mod tests {
         assert_eq!(super::title_tooltip("t", &many[..super::NAMES_SHOWN], 25).lines().count(), 1 + super::NAMES_SHOWN + 1);
     }
 
-    use super::{Glance, OpPhase, OpState, Ops, Ordering, Question, fmt_duration_with, glance_of};
+    use super::{Glance, OpPhase, OpState, Ops, Question, fmt_duration_with, glance_of};
     use rf_core::transfer::{self as xfer, Stage};
     use rf_win::fastcopy::Resolve;
     use std::time::{Duration, Instant};

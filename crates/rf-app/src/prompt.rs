@@ -204,9 +204,73 @@ pub struct Rich {
     pub list: Option<(SharedString, Vec<(IconName, SharedString, SharedString)>)>,
 }
 
-/// The dialog on show: the window it belongs to, the dialog, the focus to give back, and its own window when it has one.
-struct Host(Option<(AnyWindowHandle, Entity<DialogView>, Option<FocusHandle>, Option<AnyWindowHandle>)>);
+/// The dialog on show: its id, the window it belongs to, the dialog, the focus to give back, and its own window when it has one.
+/// SF-031-C: the id lets a caller that queues prompts see whether its dialog is still the one on show.
+type HostEntry = (u64, AnyWindowHandle, Entity<DialogView>, Option<FocusHandle>, Option<AnyWindowHandle>);
+struct Host(Option<HostEntry>);
 impl Global for Host {}
+
+static NEXT_HOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_host_id() -> u64 {
+    NEXT_HOST.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// SF-031-C: a dialog that was a window of its own and is replaced by another dialog must not stay
+/// on screen as a ghost: its buttons could no longer close it, and on HyperGlass it would sit over
+/// the owner. Closes that window and refreshes an owner that lost or hid the replaced dialog.
+fn close_replaced(previous: Option<HostEntry>, owner: AnyWindowHandle, cx: &mut App) {
+    let Some((_, old_owner, _, _, popup)) = previous else { return };
+    if let Some(popup) = popup {
+        let _ = popup.update(cx, |_, w, _| w.remove_window());
+    }
+    if old_owner != owner {
+        // (focus belongs to the new dialog; the old owner only needs to stop showing the old one)
+        let _ = old_owner.update(cx, |_, w, _| w.refresh());
+    }
+}
+
+/// SF-031-C: the id of the dialog on show, `None` when there is none.
+pub fn current_id(cx: &App) -> Option<u64> {
+    cx.try_global::<Host>()?.0.as_ref().map(|h| h.0)
+}
+
+/// SF-031-C: takes away the dialog with id `id` (and its window), unless another dialog replaced it.
+pub fn close_id(id: u64, cx: &mut App) -> bool {
+    let Some(Some((hid, owner, _, _, popup))) = cx.try_global::<Host>().map(|h| h.0.clone()) else { return false };
+    if hid != id {
+        return false;
+    }
+    let had_popup = popup.is_some();
+    let target = popup.unwrap_or(owner);
+    if target.update(cx, |_, window, cx| close(window, cx)).is_err() && current_id(cx) == Some(id) {
+        // the window is already gone: drop the dialog so whatever waited on its buttons hears "no"
+        cx.set_global(Host(None));
+        if had_popup {
+            // SF-031-C: the owner may still paint the veil for the popup that is now gone
+            let _ = owner.update(cx, |_, w, _| w.refresh());
+        }
+    }
+    current_id(cx) != Some(id)
+}
+
+/// SF-031-C: the window holding the dialog closed (its own or the one it was drawn in): forget the
+/// dialog so waiting workers do not wait forever.
+pub fn window_closed(id: WindowId, cx: &mut App) {
+    let Some(Some((_, owner, _, _, popup))) = cx.try_global::<Host>().map(|h| h.0.clone()) else { return };
+    let owner_gone = owner.window_id() == id;
+    let popup_gone = popup.is_some_and(|p| p.window_id() == id);
+    if !owner_gone && !popup_gone {
+        return;
+    }
+    cx.set_global(Host(None));
+    if owner_gone && let Some(p) = popup {
+        let _ = p.update(cx, |_, w, _| w.remove_window());
+    }
+    if popup_gone && !owner_gone {
+        let _ = owner.update(cx, |_, w, _| w.refresh());
+    }
+}
 
 /// Shows a dialog. `input = Some(initial)` adds a text box (Enter = first Primary button).
 pub fn show(
@@ -230,7 +294,7 @@ pub fn show_with(
     window: &mut Window,
     cx: &mut App,
 ) {
-    show_inner(title, message, input, false, Rows::Plain(choices), Vec::new(), None, Vec::new(), buttons, None, window, cx)
+    show_inner(title, message, input, false, Rows::Plain(choices), Vec::new(), None, Vec::new(), buttons, None, window, cx);
 }
 
 /// `show_with` plus check boxes and an optional "Browse…" button beside the text box (SF-028: extracting archives).
@@ -246,7 +310,7 @@ pub fn show_extract(
     window: &mut Window,
     cx: &mut App,
 ) {
-    show_inner(title, message, input, false, Rows::Plain(choices), checks, browse, Vec::new(), buttons, None, window, cx)
+    show_inner(title, message, input, false, Rows::Plain(choices), checks, browse, Vec::new(), buttons, None, window, cx);
 }
 
 /// `show_with` plus whole-number rows (an editable value with − / + buttons and quick chips). The caller owns the
@@ -262,7 +326,7 @@ pub fn show_archive(
     window: &mut Window,
     cx: &mut App,
 ) {
-    show_inner(title, message, input, false, Rows::Archive(Box::new(choices)), Vec::new(), None, numbers.into(), buttons, None, window, cx)
+    show_inner(title, message, input, false, Rows::Archive(Box::new(choices)), Vec::new(), None, numbers.into(), buttons, None, window, cx);
 }
 
 /// A plain notice with one button.
@@ -323,8 +387,8 @@ pub fn pick_rich(
     rx
 }
 
-/// A dialog whose text box hides what is typed (passwords).
-pub fn show_secret(title: impl Into<SharedString>, message: Option<String>, placeholder: String, buttons: Vec<Button>, window: &mut Window, cx: &mut App) {
+/// A dialog whose text box hides what is typed (passwords). Returns the dialog's id (SF-031-C).
+pub fn show_secret(title: impl Into<SharedString>, message: Option<String>, placeholder: String, buttons: Vec<Button>, window: &mut Window, cx: &mut App) -> u64 {
     show_inner(title, message, Some((String::new(), placeholder)), true, Rows::Plain(Vec::new()), Vec::new(), None, Vec::new(), buttons, None, window, cx)
 }
 
@@ -342,23 +406,27 @@ fn show_inner(
     rich: Option<Rich>,
     window: &mut Window,
     cx: &mut App,
-) {
+) -> u64 {
     let restore = window.focused(cx);
     let parts = Parts { title: title.into(), message, input, masked, choices, checks, browse, numbers, buttons, rich };
     // on HyperGlass the dialog is a window of its own on the same glass: a dialog drawn inside the window can
     // only be a plain card over it
     let owner_hwnd = crate::look::window::hwnd_of(window);
+    // SF-031-C: the dialog being replaced (if any), so its own window is taken down with it
+    let previous = cx.try_global::<Host>().and_then(|h| h.0.clone());
     // Archive height changes as rows appear. Keep it in the owner's viewport, even
     // on glass, instead of resizing a separate popup past the work area.
     if matches!(parts.choices, Rows::Plain(_)) && crate::settings::glass_available() && crate::glass::shown(owner_hwnd) {
-        show_windowed(parts, restore, owner_hwnd, window, cx);
-        return;
+        return show_windowed(parts, restore, owner_hwnd, previous, window, cx);
     }
+    let id = next_host_id();
     let view = make_view(parts, None, window, cx);
     snap_pointer(&view, window, cx);
     focus_view(&view, window, cx);
-    cx.set_global(Host(Some((window.window_handle(), view, restore, None))));
+    cx.set_global(Host(Some((id, window.window_handle(), view, restore, None))));
     window.refresh();
+    close_replaced(previous, window.window_handle(), cx);
+    id
 }
 
 /// What a dialog is made of (see [`show_inner`]).
@@ -377,7 +445,7 @@ struct Parts {
 
 /// The dialog as a window of its own over `window` (its owner: it stays above it and minimizes with it), centred on it, on
 /// HyperGlass, as tall as its content. The owner shows a dim veil that takes the clicks meanwhile (`current`).
-fn show_windowed(parts: Parts, restore: Option<FocusHandle>, owner_hwnd: isize, window: &mut Window, cx: &mut App) {
+fn show_windowed(parts: Parts, restore: Option<FocusHandle>, owner_hwnd: isize, previous: Option<HostEntry>, window: &mut Window, cx: &mut App) -> u64 {
     let owner = window.window_handle();
     let width = if parts.rich.is_some() { RICH_W } else { PLAIN_W };
     let height = 220.;
@@ -418,13 +486,17 @@ fn show_windowed(parts: Parts, restore: Option<FocusHandle>, owner_hwnd: isize, 
     let view = made.borrow_mut().take();
     match (opened, view) {
         (Ok(handle), Some(view)) => {
-            cx.set_global(Host(Some((owner, view, restore, Some(handle.into())))));
+            let id = next_host_id();
+            cx.set_global(Host(Some((id, owner, view, restore, Some(handle.into())))));
             window.refresh();
+            close_replaced(previous, owner, cx);
+            id
         }
         (r, _) => {
             if let Err(e) = r {
                 log::warn!("dialog window: {e:#}");
             }
+            0
         }
     }
 }
@@ -592,7 +664,7 @@ fn window_hwnd(window: &Window) -> Option<isize> {
 /// What `window` paints over itself for the dialog on show: the dialog, or, when the dialog is a window of its own, a dim veil
 /// that takes the clicks (a click on it brings the dialog forward).
 pub fn current(window: &Window, cx: &App) -> Option<AnyElement> {
-    let (handle, view, _, popup) = cx.try_global::<Host>()?.0.as_ref()?;
+    let (_, handle, view, _, popup) = cx.try_global::<Host>()?.0.as_ref()?;
     if *handle != window.window_handle() {
         return None;
     }
@@ -616,9 +688,14 @@ pub fn current(window: &Window, cx: &App) -> Option<AnyElement> {
 }
 
 pub fn close(window: &mut Window, cx: &mut App) {
-    let Some(Some((owner, _, restore, popup))) = cx.try_global::<Host>().map(|h| h.0.clone()) else { return };
-    cx.set_global(Host(None));
     let here = window.window_handle();
+    let Some(Some((_, owner, _, restore, popup))) = cx.try_global::<Host>().map(|h| h.0.clone()) else { return };
+    // SF-031-C: a dialog whose window is no longer the one on show (it was replaced meanwhile) must
+    // not take the current dialog away or leave its own window behind
+    if owner != here && popup != Some(here) {
+        return;
+    }
+    cx.set_global(Host(None));
     if let Some(popup) = popup {
         if popup == here {
             window.remove_window();

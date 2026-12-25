@@ -471,6 +471,10 @@ pub struct Tracker {
     /// shows its own "in use" window (it may close the programs) and answers whether to try them again. Without it, the shell's own
     /// "File In Use" window comes up as before.
     pub in_use: Option<Box<dyn Fn(&[PathBuf], Held) -> bool + Send + Sync>>,
+    /// SF-031-C: asked (on the worker thread, blocking) for a protected archive's password just
+    /// before extracting it; `None` cancels the batch. Told whether a remembered password had just
+    /// been rejected.
+    pub ask_password: Option<Box<dyn Fn(&std::path::Path, bool) -> Option<String> + Send + Sync>>,
     /// Set by a resumed job when its undo record is not complete (older journal or an
     /// unconfirmed vanished source): the interface says so instead of promising full Undo (SF-027-C).
     pub undo_limited: std::sync::Mutex<Option<crate::fastcopy::UndoLimit>>,
@@ -515,6 +519,7 @@ impl Tracker {
             ask: None,
             failures: Default::default(),
             in_use: None,
+            ask_password: None,
             undo_limited: Default::default(),
         }
     }

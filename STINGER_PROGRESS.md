@@ -2839,3 +2839,128 @@ GUI. В прогоне с остановкой прогресс `(12, 64)` пр�
 `scripts\install-stinger.ps1` после бэкапа, push `origin stinger/main`, для стабильной
 версии — тег `v1.1.3-stinger.N` и GitHub Release по AGENTS.md). Установленная сборка
 остаётся SF-031-A (`e9cd652e`).
+
+## SF-031-C - Массовое извлечение тысяч архивов: одна последовательная операция, ограниченные пулы писателей, пароли по требованию (2026-12-26)
+
+Задача: пользователь сообщил, что извлечение тысяч архивов за один раз (SF-028 и множественное
+«Извлечь в…») зависает. Нужно найти причину и исправить, сохранив Undo/Resume, независимую
+обработку каждого архива, завершение/отмену, лимиты размеров архивов, защиту Zip Slip/path
+traversal/junction/symlink, обработку повреждённых архивов и отсутствие потери данных; без
+маскировки таймаутом. База: ветка `sf031c-mass-extract` от `f47a9e0d` (опубликовано в
+`origin/stinger/main`). Без новых зависимостей, `Cargo.lock`, `cargo fmt`, workflows и
+`locales/*.json`.
+
+Причина (по коду, живое воспроизведение старого кода не запускалось): `status_center::
+extract_to_with` запускал по отдельной операции `extract_now` на каждый незащищённый архив в
+один и тот же ход UI — тысячи потоков `rf-op` (`start_with_id`), тысячи строк/событий и
+запросов. Каждое извлечение вдобавок создавало свой пул писателей: `extract_tar` безусловно
+вызывал `ParWriter::new(parwrite::threads())` (clamp(ядра×2, 4, 32) = 32 потока на
+24-ядерной машине) на каждом tar/tar.*, а `own::extract` — для solid-архивов с мелкими
+файлами. N архивов = N потоков операций + до 32N потоков писателей; `ParWriter::new` делал
+`spawn(..).expect("writer thread")`, а в release `panic = "abort"` (`Cargo.toml:190`) — при
+исчерпании потоков падал бы весь процесс. Кроме того, все архивы заранее (до начала
+извлечения) опрашивались на пароль, а отмена/закрытие запроса пароля бросала остаток пакета;
+каждый готовый архив мог открывать свою папку.
+
+Исправления:
+- `crates/rf-archive/src/parwrite.rs`: `threads_for_size(bytes)` (один писатель на 64 КиБ
+  распакованного объёма, минимум 1, максимум `threads()`) и `threads_for_small(small)` (один
+  на 8 мелких файлов); `ParWriter::new` возвращает `Result`, ошибка запуска потока —
+  ошибка извлечения «Yazıcı iş parçacığı başlatılamadı», не паника. Вызовы обновлены в
+  `own.rs` и `lib.rs::extract_tar` (для сжатого tar длины заголовков — сжатые, оценка
+  `total.saturating_mul(32)`). Тест `a_tiny_stream_does_not_get_a_full_writer_pool`.
+- `crates/rf-win/src/fileops.rs`: поле `Tracker.ask_password` — блокирующий запрос пароля на
+  рабочем потоке прямо перед защищённым архивом (`None` — отмена пакета), с признаком
+  неверного запомненного пароля; `Tracker::new` инициализирует `None`.
+- `crates/rf-app/src/status_center.rs`: `extract_to_with` запускает ОДНУ операцию
+  `start_with`, её рабочий поток последовательно вызывает `extract_batch` по всем архивам
+  (`extract_title`, `extract_destination`, `batch_open_target`, `finish_batch`). Архивы
+  по-прежнему независимы: повреждённый/упавший архив попадает в сводный отчёт, остальные
+  продолжаются; все режимы `ExtractTo` (Here/Named/Into/Smart/SmartInto/NamedInto),
+  `open_after` и настройка `open_after_extract` сохранены; после пакета открывается не более
+  одной папки (общая цель или новая папка единственного архива). Пароли спрашиваются лениво,
+  по архиву, через очередь (`PasswordRequest`/`PasswordActive`, опрос 100 мс,
+  `pump_password_prompts`, `ensure_password_watch`, `reconcile_password_prompts`,
+  `show_active_password`, `show_password_dialog`, чистая `password_reply_allowed`); неверный
+  запомненный пароль переспрашивается (`wrong=true`); отмена/закрытие запроса или отмена
+  операции из полосы Status Center завершает пакет (остальные не начинаются, готовые
+  остаются); устаревший диалог не может ответить или отменить новый (токен диалога и
+  `current_id`); `cancelled_password` подключён к `cancel_op` (отложенные `prompt::close_id`
+  и pump); пути завершения/смерти воркера чистят активный запрос. Неиспользуемый
+  `archive_view::needs_password_now` удалён.
+- `crates/rf-app/src/prompt.rs`: `Host` хранит `Option<HostEntry>` с id; `show_secret`/
+  `show_windowed` возвращают id диалога; добавлены `current_id`, `close_id` (закрытие по id;
+  если окно уже исчезло — сброс `Host` и refresh владельца, если показывалась вуаль popup),
+  `close_replaced` (замена popup другим диалогом убирает старый; фокус остаётся новому),
+  `window_closed(id, cx)` (вызывается из `lib.rs::main` `on_window_closed`); `close`
+  срабатывает только когда окно — владелец диалога или его popup, поэтому старый
+  закрывающийся диалог не закроет новый. `show_secret` сохраняет аргументы; вызывающий
+  `ctx_menu.rs`, игнорирующий результат, не изменён.
+- `crates/rf-app/src/i18n_en.rs`: английские строки для `"Çıkarılamayan arşivler ({f}):
+  {detail}"` и `"Yazıcı iş parçacığı başlatılamadı"` (турецкие литералы в исходниках;
+  `locales/*.json` не правились).
+- Тесты (`status_center::tests`, 7 новых + 1 ручной): `extract_batch_continues_past_a_corrupt_
+  archive_and_reports_it`, `extract_batch_asks_lazily_and_stops_the_rest_when_cancelled`,
+  `extract_batch_extracts_a_protected_archive_with_the_entered_password`,
+  `extract_batch_reasks_after_a_wrong_remembered_password`,
+  `extract_batch_cancel_before_start_writes_nothing`, `a_batch_opens_at_most_one_folder`,
+  `a_password_answer_needs_the_dialog_on_show_and_a_running_request`; ручной ignored
+  `extract_thousands_of_archives_in_one_batch` (`SF031C_MASS`, по умолчанию 1000).
+
+Проверка (логи `%TEMP%\opencode\sf031c-*.log`): `cargo check --offline --locked -j 4 -p
+rf-archive --tests` — 0; `cargo test --offline --locked -j 6 -p rf-archive` — 111 прошло /
+0 упало / 4 ignored; `cargo check --offline --locked -j 6 -p rf-app -p rf-win --tests` — 0
+(18 с; только давние предупреждения, в т.ч. `set_names` в `status_center.rs:1651`; в
+затронутых строках 0); `cargo test -p rf-app status_center::tests -- --test-threads=1` —
+33 прошло / 0 упало / 3 ignored (2 давних + новый ручной тест массового извлечения);
+`cargo test -p rf-app i18n::tests` — 4; `cargo test -p rf-win fileops::tests` — 10 прошло /
+2 ignored; `prompt::tests` тестов не содержит; `git diff --check` чист (только безобидное
+CRLF-предупреждение по `status_center.rs`). Ручное синтетическое измерение `extract_batch`
+(debug-тест, изолированно в `%TEMP%\opencode`, крошечные zip по одному текстовому файлу,
+последовательно в `out\aNNNNN\payload.txt`, память — сэмплер каждые 20 мс): n=1000 —
+1823 мс, рабочий набор 15 593 472 → 16 617 472 Б, private 4 726 784 → 5 058 560 Б, пик
+16 977 920 Б; n=3000 — 5561 мс, рабочий набор 17 801 216 → 18 206 720 Б, private
+6 983 680 → 7 856 128 Б, пик 18 534 400 Б. Таблица — `BENCHMARKS.md` SF-031-C. Это
+измерение последовательного пакетного пути и памяти, а не старого кода «всё сразу»
+(не запускался) и не пулов писателей tar/solid.
+
+Обзор (`stinger-reviewer`, только статика, три раунда; сборку и тесты не запускал). Раунд 1 —
+request changes, семь замечаний (F1–F7), все исправлены. Раунд 2 — блокирующих нет, 1
+мажорное и 2 minor, все исправлены (мажор: второй диалог пароля поверх popup HyperGlass мог
+оставить призрачный диалог или позволить устаревшему диалогу ответить/закрыть новый —
+`HostEntry`/`close_replaced`/возврат id из `show_windowed`/проверки токена в
+`show_password_dialog` и проверка владельца в `prompt::close`; minor: при отсутствии
+главного окна запросы терялись — теперь возвращаются в начало очереди и `password_active`
+восстанавливается; жизненный цикл очереди без тестов — добавлен тест чистой
+`password_reply_allowed`). Раунд 3 — одобрено, блокирующих и мажорных нет. Остаточные
+minor обработаны: fallback `close_id` теперь обновляет владельца при показанной вуали
+popup (применено); `close_replaced` не возвращает фокус старому владельцу (добавлен
+комментарий: фокус у нового диалога, косметика). Ревьюер отметил, что UI-жизненный цикл
+очереди паролей не покрыт автотестом и живой путь HyperGlass не проверялся.
+
+Release: `cargo build --offline --locked --release -p rf-app --bin stingerfiles --bin directlook -j 4` —
+одна сборка на итоговом коде, exit 0, 359 с (предупреждения только давние, в т.ч. `[E0133]`
+в `rf-win/src/dnd.rs` и `set_names` в `status_center.rs:1651`; в затронутых строках 0):
+`target\release\stingerfiles.exe` 59 975 680 Б SHA-256
+`46e9399a1e7c8960fc60106c6aa151813fe2625e42c687be1083896a0910c6f5`, `directlook.exe`
+41 991 168 Б SHA-256 `5cdb7d381db7884e93d2073b291f16c6bd17c604b0fb9cdb33bce2da8285a12e`.
+Не устанавливалось и не пушилось; установленная копия (`C:\Users\aefre\AppData\Local\
+Programs\Stinger Files\stingerfiles.exe`, 59 799 552 Б) и работающее приложение PID 14628
+остаются SF-031-A, не тронуты.
+
+Ограничения: исходное зависание пользователя вживую не воспроизводилось, старый код «всё
+сразу» не запускался — причина установлена по коду (неограниченные операции и пулы
+писателей на архив, `expect` в `ParWriter::new`, предварительный опрос паролей, отмена
+запроса пароля бросала остаток). Живой путь GUI/HyperGlass не проверялся: перекрытие
+popup другим запросом и повторный показ, Escape/крестик popup, отмена из полосы Status
+Center — покрыты юнит-тестами, `password_reply_allowed`, кодом очереди и статическим
+обзором, но не кликом в GUI. Полный UI-жизненный цикл очереди без автотеста; `prompt::tests`
+пуст. Полная регрессия workspace не запускалась (в rf-win lib есть тесты реальной корзины;
+давние не связанные падения `default_fm::tests::enable_disable_in_scratch_key`,
+`dock::island::tests::a_popup_made_from_a_framed_window_has_no_frame_left`,
+`look::pdf::tests::renders_a_page`). Windows 10 и ARM64 не собирались и не запускались;
+измерение — крошечные zip в debug-тесте, не большие tar/solid архивы.
+
+Дальше: не установлено и не пушилось — решение пользователя (установка после бэкапа через
+`scripts\install-stinger.ps1` и push в `origin stinger/main`). Установленная сборка
+остаётся SF-031-A (`e9cd652e`).

@@ -1277,8 +1277,11 @@ fn extract_tar(
     let counter = Rc::new(Cell::new(0u64));
     let mut ex = Extractor::new(dest, total, Some(counter.clone()), progress, cancelled).only(Only::new(&opts.only));
     let mut ar = tar::Archive::new(open_stream(kind, archive, counter)?);
-    // small files are written by a pool while the stream keeps decoding (see parwrite)
-    let pw = parwrite::ParWriter::new(parwrite::threads());
+    // small files are written by a pool while the stream keeps decoding (see parwrite).
+    // SF-031-C: a compressed tar's file length is the *compressed* size, so scale it up before sizing
+    // the pool (a 20 000-file tar.gz must not fall back to one writer thread).
+    let estimate = if kind == Kind::Tar { total } else { total.saturating_mul(32) };
+    let pw = parwrite::ParWriter::new(parwrite::threads_for_size(estimate))?;
     let res = (|| -> Result<()> {
         for e in ar.entries().context("Tar okunamadı")? {
             let mut e = e.context("Tar girdisi okunamadı")?;

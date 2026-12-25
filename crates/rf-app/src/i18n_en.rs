@@ -240,6 +240,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Kopyalanıyor", "Copying"),
     ("Taşınıyor", "Moving"),
     ("Çıkarılıyor:", "Extracting:"),
+    ("Çıkarılamayan arşivler ({f}): {detail}", "Archives that could not be extracted ({f}): {detail}"),
+    ("Yazıcı iş parçacığı başlatılamadı", "Writer thread could not be started"),
     ("Arşivde bulunamadı", "Not found in the archive"),
     ("Arşivden açılıyor:", "Opening from archive:"),
     ("Arşivden kopyalanıyor:", "Copying from archive:"),

@@ -532,3 +532,18 @@ on top.
   Probe: old flags showed the shell's `OperationStatusWindow` for 3.8 s on synthetic folders, new flags 0
   visible windows with the same deletion result; real bin untouched. Docs: `CUSTOMIZATIONS.md` SF-031-A.1,
   `BENCHMARKS.md` SF-031-A.1.
+
+- SF-031-C (local): extracting thousands of archives at once no longer hangs: instead of one status-center
+  operation, one `rf-op` thread and its own writer pool (up to 32 `ParWriter` threads) per archive, all started
+  at once, `extract_to_with` now runs one sequential `extract_batch` operation on a single worker; the writer
+  pools scale with the unpacked size (`threads_for_size`, one per 64 KiB) or small-file count (`threads_for_small`,
+  one per 8 files) and a failed thread spawn is an error (`ParWriter::new -> Result`), not a panic (abort in
+  Release). Archives stay independent (a corrupt one is reported and the rest continue), password prompts are
+  asked lazily per archive through a queue that re-asks after a wrong remembered password and stops the batch on
+  cancel/close/strip-cancel, and at most one folder opens at the end. `prompt.rs` got dialog ids (`close_id`,
+  `current_id`, `close_replaced`, `window_closed`) so an old prompt cannot answer or close a newer one. Synthetic
+  manual run: 1000 tiny zips in 1823 ms (peak working set 16.2 MiB), 3000 in 5561 ms (peak 17.7 MiB).
+  Docs: `CUSTOMIZATIONS.md` SF-031-C, `BENCHMARKS.md` SF-031-C. Release built once (exit 0): `stingerfiles.exe`
+  59 975 680 B SHA-256 `46e9399a1e7c8960fc60106c6aa151813fe2625e42c687be1083896a0910c6f5`,
+  `directlook.exe` 41 991 168 B SHA-256 `5cdb7d381db7884e93d2073b291f16c6bd17c604b0fb9cdb33bce2da8285a12e`.
+  Not installed, not pushed; live GUI/HyperGlass prompt path and the old-code hang are not reproduced in GUI.

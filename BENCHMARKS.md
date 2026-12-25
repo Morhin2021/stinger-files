@@ -1506,3 +1506,28 @@ shell call `PostDeleteItem` for the folder's children: when the sink counted eve
 stop-after-800 ms run showed `(64, 64)` with 51 folders still left; it now counts only the batch's own items
 (matched by absolute parsing name) and showed `(12, 64)` with 53 folders left. Not measured: the user's real
 bin (never modified), a live GUI deletion/emptying, Windows 10, ARM64.
+
+
+## SF-031-C — Mass extraction of thousands of archives in one operation (2026-12-26)
+
+Manual synthetic measurement (`status_center::tests::extract_thousands_of_archives_in_one_batch`,
+`#[ignore]`, env `SF031C_MASS`, run with `cargo test --offline --locked -j 6 -p rf-app
+extract_thousands_of_archives_in_one_batch -- --ignored --nocapture --test-threads=1`; debug test
+profile). Fixture under `%TEMP%\opencode` (`rf-sf031c-mass-<pid>`): `n` tiny zip archives, each one
+text file (`payload.txt`, 14 bytes), created with `rf_archive::compress_with`, extracted sequentially by
+`extract_batch` into `out\aNNNNN\payload.txt`; destination folder `NamedInto`. Working set and
+private bytes from `rf_win::bench::process_memory(std::process::id())`, peak sampled every 20 ms
+during the batch by a background thread; the batch call itself timed with `Instant`. Logs:
+`%TEMP%\opencode\sf031c-mass-1000.log`, `sf031c-mass-3000.log`.
+
+| Archives (n) | Elapsed | Working set before → after | Private bytes before → after | Peak (max of WS/private) |
+|---|---|---|---|---|
+| 1000 | 1823 ms | 15 593 472 → 16 617 472 B | 4 726 784 → 5 058 560 B | 16 977 920 B |
+| 3000 | 5561 ms | 17 801 216 → 18 206 720 B | 6 983 680 → 7 856 128 B | 18 534 400 B |
+
+Notes: the batch opened `out` (`NamedInto`); the first and last archives' `payload.txt` were read back
+with the expected content. This measures the new sequential batch path and its memory (one operation,
+one worker thread, one archive at a time); the old all-at-once code (one `rf-op` thread per archive
+plus up to 32 `ParWriter` writer threads per tar/solid archive) was not run, so there is no before/after
+timing comparison, and the tiny zips do not exercise the tar/solid writer pools or the new password
+queue in a live GUI. Not measured: large archives, Windows 10, ARM64.
