@@ -3109,3 +3109,61 @@ SF-022 (аномалия 16.4 GB RAM) остаётся открытой; мет�
 `603f12db`, `Bilinmiyor` = `f70dcee9` → «Неизвестно» в `ru-RU.json`, английские ключи есть в
 `i18n_en.rs`, `i18n_source.py --check` и `i18n_check.py ru-RU` проходят, `git diff --check` чист.
 После исправления минора 1 `status_center::tests` перезапущены: 33 прошло / 0 упало / 3 ignored.
+
+## SF-039 - Ferry и WinRAR в контекстном меню: исследование остановлено, причина не подтверждена (2026-12-26)
+
+Задача: после включения Ferry в настройках Stinger Files из контекстного меню пропадает WinRAR;
+проверить независимость Ferry, WinRAR, Sublime Text и Text Utils, найти подтверждённую
+первопричину, исправить минимальным diff и добавить регрессионные тесты.
+
+Статус: **остановлено, отложено до живой GUI-диагностики**. Первопричина не подтверждена:
+живое воспроизведение в GUI не выполнялось (GAMING MODE), а код не менялся. Изменений в
+исходниках и тестах нет; Release не пересобирался, приложение не устанавливалось, ветка не
+пушилась.
+
+Что установлено статически (без вывода о первопричине):
+- `shell_exts.rs`: `pin_tools` пинит только уже существующий ключ (`label:winrar`,
+  `open with sublime text`, `label:text utils pack`), очищает `group` и ставит marker-флаг;
+  `pin_winrar_once`/`pin_winrar_entries` при SF-014-verb-строках (`WinRAR.AddOptions`,
+  `ExtractHere`, `ExtractFolder`, `ExtractOptions`) добавляет pinned с группой `"WinRAR"` и
+  требует установленного WinRAR (`archive_view::winrar()`). `apply`/`pinned_and_rest`/`grouped`
+  детерминированно переставляют pinned и собирают submenu; `unique_tools` оставляет первый
+  Tool-вид и не смотрит детей.
+- `ctx_menu.rs`: Ferry-строка добавляется в `items_menu` при `!in_archive && ferry::running(cx)`
+  (после Shelf, перед BulkRename), в `background_menu` её нет. Placeholder «Kabuk uzantıları»
+  появляется только при `has_pinned_exts` (любой pinned в профиле) и стоит перед «Diğer
+  seçenekleri göster». `split_shell_items` вызывает `current` -> `apply` -> `unique_tools` ->
+  `pinned_and_rest` -> `store_pinned_meta`; `load_shell_more`/`show_shell_fluent_menu` эти
+  преобразования не повторяют.
+- `fluent_menu.rs`: `apply_preview`/`resolve_pinned`/`set_pending`/`inline_pending` удаляют и
+  восстанавливают placeholder pinned-блока при разных формах ответа; `layout` ограничивает
+  высоту `max_h`, а `render_level` включает вертикальный скролл при переполнении.
+- `ops.rs`: классическая Ferry-строка (`MENU_FERRY`, `show_native_menu`/`ferry_menu`,
+  `classic_extra_shown` -> `true`) добавляется только при запущенном Ferry; SF-014 и WinRAR
+  этой логикой не управляются.
+- `settings.rs`/`settings_merge.rs`: `note_in_app` при изменениях обновляет `Settings` и через
+  600 мс (serial `SERIAL`) сохраняет snapshot в отдельном потоке; `settings::update` клонирует
+  старые настройки, применяет изменения, запускает поток `s.save()`, затем `ferry::apply` может
+  вызвать `watch_link`, `cx.refresh_windows()` и `settings::update` из `page_seen`.
+  `save_with`/`save_tracked` сливают diff относительно `BASELINE` под файловой блокировкой;
+  при пустом diff ничего не пишут.
+- Живой `settings.toml` (только чтение, профиль от 26.12.2026 ~5:29): 49 `shell_exts`, pinned —
+  `label:text utils pack`, `open with sublime text`, `label:winrar`; `group` пуст;
+  `winrar_menu_pinned=true`, `winrar_pinned` отсутствует; `ferry_enabled=true`,
+  `ferry_visibility="trusted"`.
+
+Остаются непроверенными гипотезы (ни одна не подтверждена):
+- рост высоты root-меню из-за Ferry-строки/`page_seen`-обновления при открытии у нижнего края
+  экрана мог перевести низко расположенный pinned WinRAR за складку/в скролл (`layout`/`render_level`);
+- внеочередные фоновые `save()` после `update`/`note_in_app` и `page_seen` могли гонять
+  snapshot/BASELINE, хотя механика merge выглядит согласованной;
+- сочетание native `label:winrar` (`winrar_menu_pinned=true`, без `winrar_pinned`) и
+  SF-014 verb-строк на разных выборках (папка/zip/rar/несколько архивов).
+- `apply_preview`/`resolve_pinned`/`inline_more`/`hold` при кешированном пустом meta и
+  `shell_submenu=false`.
+
+Дальше (только после снятия GAMING MODE или отдельного разрешения): живая диагностика в
+изолированном профиле — до/после включения Ferry фиксировать фактический список строк меню,
+`shell_exts`/markers в `settings.toml`, размеры/скролл меню и кейсы WinRAR (папка, zip, rar,
+несколько архивов); по полученным доказательствам сформировать минимальный фикс и
+регрессионные тесты независимого отображения Ferry/WinRAR/Sublime Text/Text Utils.
