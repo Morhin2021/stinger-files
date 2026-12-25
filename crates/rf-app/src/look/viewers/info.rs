@@ -68,8 +68,8 @@ pub struct InfoView {
     images: Entity<ImageCache>,
     /// Klasör: (dosya, klasör, bayt, bitti mi).
     folder: Option<(u64, u64, u64, bool)>,
-    /// Sürücü kökü: (boş, toplam, etiket).
-    drive: Option<(u64, u64, String)>,
+    /// A drive root: (free / total when Windows reported them, label; SF-033: unknown sizes are not 0/0).
+    drive: Option<(Option<(u64, u64)>, String)>,
     /// Programs and libraries: version resource and architecture.
     pe: Option<rf_win::pe::PeInfo>,
     /// Certificate files: subject, issuer, validity.
@@ -127,7 +127,8 @@ impl InfoView {
             cx.spawn(async move |this, cx| {
                 if let Some(i) = task.await {
                     let _ = this.update(cx, |v, cx| {
-                        v.drive = Some((i.free, i.total, i.label));
+                        let space = i.space();
+                        v.drive = Some((space, i.label));
                         cx.notify();
                     });
                 }
@@ -252,12 +253,17 @@ impl Render for InfoView {
         if !self.exists && !self.path.to_string_lossy().starts_with("::") {
             lines.push(div().text_sm().text_color(p.danger).child(t!("Dosya bulunamadı")).into_any_element());
         }
-        if let Some((free, total, label)) = &self.drive {
+        if let Some((space, label)) = &self.drive {
             if !label.is_empty() {
                 lines.push(line(&p, t!("Etiket"), label.clone()));
             }
-            // SF-032: the label said "Empty" instead of "Free space" (the value is free / total)
-            lines.push(line(&p, t!("Boş alan"), format!("{} / {}", format::size(*free), format::size(*total))));
+            // SF-032: the label said "Empty" instead of "Free space" (the value is free / total);
+            // SF-033: a drive whose sizes could not be read says unknown, never 0 B / 0 B
+            let value = match space {
+                Some((free, total)) => format!("{} / {}", format::size(*free), format::size(*total)),
+                None => t!("Bilinmiyor").to_string(),
+            };
+            lines.push(line(&p, t!("Boş alan"), value));
         } else if let Some((files, dirs, bytes, done)) = self.folder {
             let more = if done { String::new() } else { format!(" — {}", t!("hesaplanıyor…")) };
             lines.push(line(&p, t!("Boyut"), format!("{}{more}", format::size(bytes))));

@@ -30,6 +30,11 @@ impl VolumeInfo {
     pub fn serial_string(&self) -> String {
         format!("{:04X}-{:04X}", self.serial >> 16, self.serial & 0xFFFF)
     }
+
+    /// Free and total bytes when Windows reported them; None when they are unknown (no media, a failed query; SF-033).
+    pub fn space(&self) -> Option<(u64, u64)> {
+        (self.total > 0).then_some((self.free, self.total))
+    }
 }
 
 /// Turkish name for a `GetDriveTypeW` result.
@@ -45,7 +50,8 @@ pub fn drive_type_name(t: u32) -> &'static str {
     }
 }
 
-/// Details of the volume at `root` (e.g. `C:\`). Size fields stay 0 when the media is missing.
+/// Details of the volume at `root` (e.g. `C:\`). Size fields stay 0 when the media is missing or the query failed; use
+/// [`VolumeInfo::space`] so unknown sizes are not shown as 0 bytes (SF-033).
 pub fn volume_info(root: &Path) -> anyhow::Result<VolumeInfo> {
     let mut r = root.to_string_lossy().to_string();
     if !r.ends_with('\\') {
@@ -61,8 +67,10 @@ pub fn volume_info(root: &Path) -> anyhow::Result<VolumeInfo> {
     };
     let (mut free, mut total) = (0u64, 0u64);
     if has_vol.is_ok() {
-        unsafe {
-            let _ = GetDiskFreeSpaceExW(PCWSTR(w.as_ptr()), Some(&mut free), Some(&mut total), None);
+        let (mut f, mut t) = (0u64, 0u64);
+        // SF-033: keep 0/0 as unknown unless the query succeeded and reported a real total
+        if unsafe { GetDiskFreeSpaceExW(PCWSTR(w.as_ptr()), Some(&mut f), Some(&mut t), None) }.is_ok() && t > 0 {
+            (free, total) = (f, t);
         }
     } else if drive_type != "Optik Sürücü (CD/DVD)" {
         has_vol?; // media-less optical drives are reported with empty details instead of failing
@@ -215,6 +223,17 @@ mod tests {
         assert!(v.total > 0 && v.free <= v.total);
         assert!(!v.filesystem.is_empty());
         assert_eq!(v.serial_string().len(), 9);
+    }
+
+    /// SF-033: a volume whose sizes could not be read reports unknown, not 0 bytes.
+    #[test]
+    fn missing_sizes_are_unknown() {
+        let mut v = volume_info(Path::new("C:\\")).unwrap();
+        assert_eq!(v.space(), Some((v.free, v.total)));
+        v.total = 0;
+        v.free = 0;
+        assert_eq!(v.space(), None);
+        assert!(volume_info(Path::new("?:\\")).is_err(), "an unreadable volume is not reported with 0 sizes");
     }
 
     #[test]

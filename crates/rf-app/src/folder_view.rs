@@ -7633,7 +7633,6 @@ impl FolderView {
                 None
             };
             let frac = d.used_fraction();
-            let bar_color = if frac > 0.9 { p.danger } else { p.accent };
             let menu_root = root.clone();
             drive_cards[slot].push(
                 card(("drive", i).into())
@@ -7664,14 +7663,16 @@ impl FolderView {
                                             .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
                                             .child(full)
                                     })
-                                    .child(
+                                    // SF-033: a drive whose sizes could not be read has no bar (0% would say empty) and says unknown
+                                    .children(frac.map(|frac| {
+                                        let bar_color = if frac > 0.9 { p.danger } else { p.accent };
                                         div()
                                             .h(px(6.))
                                             .w_full()
                                             .rounded_full()
                                             .bg(p.pressed)
-                                            .child(div().h_full().rounded_full().bg(bar_color).w(relative(frac))),
-                                    )
+                                            .child(div().h_full().rounded_full().bg(bar_color).w(relative(frac)))
+                                    }))
                                     // free of total, and how full in per cent at the right (a Discord request: the card had room for it)
                                     .child(
                                         h_flex()
@@ -7682,8 +7683,11 @@ impl FolderView {
                                             .whitespace_nowrap()
                                             .text_xs()
                                             .text_color(p.text_secondary)
-                                            .child(div().min_w_0().overflow_hidden().text_ellipsis().child(if d.total > 0 { format!("{} {} / {}", format::size(d.free), t!("boş"), format::size(d.total)) } else { String::new() }))
-                                            .when(d.total > 0, |r| r.child(div().flex_shrink_0().child(format!("{}%", (frac * 100.).round() as u32)))),
+                                            .child(div().min_w_0().overflow_hidden().text_ellipsis().child(match frac {
+                                                Some(frac) => format!("{} {} / {}", format::size(d.free), t!("boş"), format::size(d.total)),
+                                                None => t!("Bilinmiyor").to_string(),
+                                            }))
+                                            .when_some(frac, |r, frac| r.child(div().flex_shrink_0().child(format!("{}%", (frac * 100.).round() as u32)))),
                                     ),
                             )
                             // where the space goes, as its own tab (the card itself opens the drive)

@@ -45,8 +45,10 @@ impl Drive {
         };
         format!("{label} ({}:)", self.letter)
     }
-    pub fn used_fraction(&self) -> f32 {
-        if self.total == 0 { 0.0 } else { 1.0 - self.free as f32 / self.total as f32 }
+    /// The share of the drive in use, or None when its sizes are unknown (a drive Windows could not read has 0/0, not an empty
+    /// drive; SF-033).
+    pub fn used_fraction(&self) -> Option<f32> {
+        (self.total > 0).then(|| 1.0 - self.free as f32 / self.total as f32)
     }
 }
 
@@ -248,15 +250,16 @@ pub fn is_network_path(p: &std::path::Path) -> bool {
 
 /// The free and the total bytes of the drive at `root`, read alone (no name, no file system): the sidebar reads them again now and
 /// then, as they move without a drive coming or going (issue 2331, SF-032). None when the drive cannot say (no media, a volume that
-/// cannot be read).
+/// cannot be read, or a 0 total that must not replace known sizes with zeros; SF-033).
 pub fn space_of(root: &std::path::Path) -> Option<(u64, u64)> {
     let w = wide(root);
     let (mut free, mut total) = (0u64, 0u64);
-    unsafe { GetDiskFreeSpaceExW(PCWSTR(w.as_ptr()), Some(&mut free), Some(&mut total), None) }.ok()?;
-    Some((free, total))
+    let read = unsafe { GetDiskFreeSpaceExW(PCWSTR(w.as_ptr()), Some(&mut free), Some(&mut total), None) }.is_ok();
+    (read && total > 0).then_some((free, total))
 }
 
-/// A drive with its name, file system and sizes (none for an empty DVD tray or a volume that cannot be read).
+/// A drive with its name, file system and sizes; the sizes stay 0 when the volume cannot be read (unknown, never shown as 0 bytes;
+/// SF-033).
 fn volume_of(letter: char, kind: DriveKind) -> Drive {
     let root = format!("{letter}:\\");
     let w = wide(&root);
@@ -265,8 +268,10 @@ fn volume_of(letter: char, kind: DriveKind) -> Drive {
     let has_vol = unsafe { GetVolumeInformationW(PCWSTR(w.as_ptr()), Some(&mut label), None, None, None, Some(&mut fs)) }.is_ok();
     let (mut free, mut total) = (0u64, 0u64);
     if has_vol {
-        unsafe {
-            let _ = GetDiskFreeSpaceExW(PCWSTR(w.as_ptr()), Some(&mut free), Some(&mut total), None);
+        let (mut f, mut t) = (0u64, 0u64);
+        // SF-033: commit a size only from a complete successful answer, so an API failure cannot leave 0 bytes looking like a fact
+        if unsafe { GetDiskFreeSpaceExW(PCWSTR(w.as_ptr()), Some(&mut f), Some(&mut t), None) }.is_ok() && t > 0 {
+            (free, total) = (f, t);
         }
     }
     let external = kind == DriveKind::Fixed && external_bus(letter);
@@ -320,6 +325,18 @@ mod tests {
         assert!(super::slow_to_read(Path::new(r"\\?\UNC\nas\share\film.mkv")));
         assert!(!super::slow_to_read(&std::env::temp_dir()));
         assert!(!super::slow_to_read(Path::new(r"C:\Windows\notepad.exe")));
+    }
+
+    /// SF-032/SF-033: a drive that cannot be read reports no space (unknown), never 0 bytes; a real volume reports its sizes.
+    #[test]
+    fn space_is_unknown_when_a_drive_cannot_be_read() {
+        use std::path::Path;
+        assert_eq!(super::space_of(Path::new("?:\\")), None);
+        let bogus = super::volume_of('?', super::DriveKind::Unknown);
+        assert_eq!((bogus.total, bogus.free), (0, 0), "a failed query leaves 0/0, the unknown marker");
+        assert_eq!(bogus.used_fraction(), None, "unknown is not an empty drive");
+        let (free, total) = super::space_of(Path::new("C:\\")).expect("C: reports its space");
+        assert!(total > 0 && free <= total);
     }
 
     #[test]

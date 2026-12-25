@@ -1279,11 +1279,12 @@ impl PropsView {
             _ => t!("Yerel Disk"),
         };
         let used = d.total.saturating_sub(d.free);
-        let frac = d.used_fraction().clamp(0.0, 1.0);
+        let frac = d.used_fraction();
         let bytes = |n: u64| crate::preview::size_and_bytes(n);
         let swatch = |c: Hsla| div().size(px(12.)).rounded(px(3.)).bg(c).flex_shrink_0();
-        let full = frac > 0.9;
-        let used_color = if full { p.danger } else { p.accent };
+        let used_color = if frac.is_some_and(|f| f > 0.9) { p.danger } else { p.accent };
+        // SF-033: an unreadable drive reports unknown sizes, not 0 bytes and an empty bar
+        let size_or_unknown = |n: u64| if frac.is_some() { bytes(n) } else { t!("Bilinmiyor").to_string() };
         let mut out = vec![card(
             p,
             vec![
@@ -1303,14 +1304,16 @@ impl PropsView {
                 },
             ],
         )];
-        out.push(card(
-            p,
-            vec![
-                h_flex().gap_3().py(px(7.)).text_sm().items_center().child(swatch(used_color)).child(div().w(px(120.)).text_color(p.text_secondary).child(t!("Kullanılan alan"))).child(bytes(used)).into_any_element(),
-                h_flex().gap_3().py(px(7.)).text_sm().items_center().child(swatch(p.hover)).child(div().w(px(120.)).text_color(p.text_secondary).child(t!("Boş alan"))).child(bytes(d.free)).into_any_element(),
-                div().h(px(1.)).my_1().bg(p.divider).into_any_element(),
-                h_flex().gap_3().py(px(7.)).text_sm().items_center().child(div().size(px(12.))).child(div().w(px(120.)).text_color(p.text_secondary).child(t!("Kapasite"))).child(bytes(d.total)).into_any_element(),
-                // how full: a bar like the sidebar's, larger
+        let mut usage: Vec<AnyElement> = vec![
+            h_flex().gap_3().py(px(7.)).text_sm().items_center().child(swatch(used_color)).child(div().w(px(120.)).text_color(p.text_secondary).child(t!("Kullanılan alan"))).child(size_or_unknown(used)).into_any_element(),
+            h_flex().gap_3().py(px(7.)).text_sm().items_center().child(swatch(p.hover)).child(div().w(px(120.)).text_color(p.text_secondary).child(t!("Boş alan"))).child(size_or_unknown(d.free)).into_any_element(),
+            div().h(px(1.)).my_1().bg(p.divider).into_any_element(),
+            h_flex().gap_3().py(px(7.)).text_sm().items_center().child(div().size(px(12.))).child(div().w(px(120.)).text_color(p.text_secondary).child(t!("Kapasite"))).child(size_or_unknown(d.total)).into_any_element(),
+        ];
+        if let Some(frac) = frac {
+            let frac = frac.clamp(0.0, 1.0);
+            // how full: a bar like the sidebar's, larger
+            usage.push(
                 div()
                     .mt_2()
                     .mb_1()
@@ -1322,9 +1325,10 @@ impl PropsView {
                     .border_color(p.border)
                     .child(div().h_full().rounded(px(7.)).bg(used_color).w(relative(frac)))
                     .into_any_element(),
-                div().text_xs().text_color(p.text_secondary).child(format!("{} {}", t!("Dolu:"), crate::i18n::pct(frac * 100.0))).into_any_element(),
-            ],
-        ));
+            );
+            usage.push(div().text_xs().text_color(p.text_secondary).child(format!("{} {}", t!("Dolu:"), crate::i18n::pct(frac * 100.0))).into_any_element());
+        }
+        out.push(card(p, usage));
         if d.kind != DriveKind::Network && d.kind != DriveKind::Optical {
             let letter = d.letter;
             out.push(

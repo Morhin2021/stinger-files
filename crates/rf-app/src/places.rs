@@ -997,6 +997,10 @@ fn space_due(front: bool, was_front: bool, since: Option<std::time::Duration>) -
 fn put_space(drives: &mut [Drive], read: &[(char, u64, u64)]) -> bool {
     let mut changed = false;
     for &(letter, free, total) in read {
+        // SF-033: a 0 total means unknown; never replace real sizes with zeros
+        if total == 0 {
+            continue;
+        }
         if let Some(d) = drives.iter_mut().find(|d| d.letter == letter)
             && (d.free, d.total) != (free, total)
         {
@@ -1026,6 +1030,10 @@ mod space_tests {
         assert!(!put_space(&mut drives, &[('C', 80, 500), ('D', 7, 9)]));
         // (a drive that left the list meanwhile is skipped)
         assert!(!put_space(&mut drives, &[('E', 1, 2)]));
+        // SF-033: a failed read is left out by the caller, and 0/0 never zeroes what is known
+        assert!(!put_space(&mut drives, &[]));
+        assert!(!put_space(&mut drives, &[('C', 0, 0)]));
+        assert_eq!((drives[0].free, drives[0].total), (80, 500));
     }
 
     /// Issue 2331 (SF-032): the space is read when a window comes in front (it was most likely changed in another app), then every 10 s;

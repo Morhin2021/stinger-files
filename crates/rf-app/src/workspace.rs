@@ -5298,8 +5298,7 @@ impl Workspace {
         for (i, d) in drives.into_iter().enumerate() {
             let loc = Location::Path(d.root.clone());
             let active = cur == loc;
-            let frac = d.used_fraction();
-            let bar = (d.total > 0).then(|| {
+            let bar = d.used_fraction().map(|frac| {
                 let line = div()
                     .mt(px(5.))
                     .h(px(2.))

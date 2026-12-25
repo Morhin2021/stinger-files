@@ -138,7 +138,8 @@ fn look_at_disk(list: &[Entry]) -> (Vec<bool>, Option<u64>) {
     let there = list.iter().map(|e| e.path.exists()).collect();
     let free = dirs::download_dir().and_then(|d| {
         let root: PathBuf = d.components().take(1).collect::<PathBuf>().join("\\");
-        rf_win::volume::volume_info(&root).ok().map(|v| v.free)
+        // SF-033: a drive whose sizes could not be read has no free-space figure to show (not 0 B)
+        rf_win::volume::volume_info(&root).ok().and_then(|v| v.space()).map(|(free, _)| free)
     });
     (there, free)
 }
