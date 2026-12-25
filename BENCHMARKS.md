@@ -1531,3 +1531,12 @@ one worker thread, one archive at a time); the old all-at-once code (one `rf-op`
 plus up to 32 `ParWriter` writer threads per tar/solid archive) was not run, so there is no before/after
 timing comparison, and the tiny zips do not exercise the tar/solid writer pools or the new password
 queue in a live GUI. Not measured: large archives, Windows 10, ARM64.
+
+
+## SF-033 — no new benchmark (2026-12-26)
+
+No heavy disk/tar/solid benchmark and no Release build were run in GAMING MODE on the
+`sf033-integration` branch. The ParWriter pool limits (`threads_for_size`, `threads_for_small`)
+were checked statically only; the SF-031-C synthetic batch numbers above remain the latest
+measurement. The SF-022 diagnostic procedure (SF-022-G) was prepared but not run; no memory
+numbers are claimed for it.

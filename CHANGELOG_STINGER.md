@@ -554,3 +554,21 @@ on top.
   line `Boş alan` ("Free space") instead of `Boş` ("Empty"). Tests: `places::space_tests` 2 passed,
   `drives::tests` 4 passed; `cargo check -p rf-app -p rf-win --tests` exit 0. Not pushed, no Release rebuild,
   not installed.
+
+- SF-033 (local integration branch `sf033-integration`): merged SF-031-C and SF-032 into a branch from
+  `stinger/main` (`f47a9e0d`) preserving history (merges `e9ec1bd0`, `73d514fa`; docs-only conflicts
+  resolved by keeping SF-031-C text then appending SF-032). Closed SF-032's residual "unknown space shown as
+  0 B": an unreadable drive stays 0/0 as an unknown marker, `space_of`/`volume_info` accept sizes only after a
+  successful query with `total > 0`, `used_fraction` becomes `Option`, and Info, Home cards, Properties,
+  sidebar, downloads and `put_space` show unknown/omit bar or ignore a 0/0 read instead of drawing 0 B or 0%.
+  Localized the new SF-031-C/SF-031-A texts (writer thread error, batch failure, four recycle lines) into
+  Russian through `scripts/i18n_source.py` + `i18n_merge.py ru-RU` (6 taken, 0 refused; 46 other locales still
+  missing them); English already in `i18n_en.rs` and now asserted. ParWriter pool sizing and the password
+  queue/close/cancel paths were checked statically (no code change; no heavy tar/solid benchmark, no GUI
+  launch). One static review minor was fixed (a password dialog that failed to show now requeues/restores
+  the request for retry instead of silently ending the batch as cancelled; the same-owner inline close
+  guard remains a documented latent minor). `status_center::tests` 33 passed / 0 failed / 3 ignored.
+  Context menu unchanged (no «Send to»). SF-022 stays open; its probe now uses `stingerfiles.exe` and
+  the diagnostic procedure is documented (SF-022-G). Tests: `drives::` 9, `volume::` 12 (+1 ignored),
+  `places::space_tests` 2, `i18n` 4, `recycle_text` 5 — all passed, 0 failed. No Release rebuild, no GUI
+  acceptance, not installed. Docs: `CUSTOMIZATIONS.md` SF-033 / SF-022-G.

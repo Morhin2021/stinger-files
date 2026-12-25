@@ -3008,3 +3008,104 @@ drives::tests -- --test-threads=1` — 4 прошло / 0 упало. Логи
 
 Дальше: закоммичено в ветке `p2-disk-space` (от `f47a9e0d`); не пушилось, Release не
 пересобирался, не устанавливалось.
+
+
+## SF-033 - интеграция SF-031-C и SF-032, неизвестное место не как 0 байт, локализация, статические проверки (2026-12-26)
+
+Интеграция: ветка `sf033-integration` создана от опубликованной `stinger/main` (`f47a9e0d`),
+затем в неё влиты `sf031c-mass-extract` (`57c04458`) и `p2-disk-space` (`38bbe413`) через
+`--no-ff` (коммиты слияния `e9ec1bd0`, `73d514fa`), история обеих веток сохранена. Конфликты
+были только в документации (`CUSTOMIZATIONS.md`, `CHANGELOG_STINGER.md`, `STINGER_PROGRESS.md`,
+`BENCHMARKS.md`): брали текст SF-031-C и дописывали SF-032, маркеров конфликтов нет. `stinger/main`
+не менялась; первым шагом `cargo check --offline --locked -j 1 -p rf-win -p rf-app -p rf-archive`
+— exit 0 (только давние предупреждения, лог `%TEMP%\opencode\sf033-check.log`).
+
+Остаточный дефект SF-032 («неизвестное место показывается как 0 байт»): раньше
+`space_of` возвращал `Some((0, 0))` при сбое `GetDiskFreeSpaceExW`, и диск с 0/0 рисовался как
+«0 B / 0 B» с пустой полосой и 0%. Теперь неизвестные размеры — единый маркер `(total = 0,
+free = 0)`, который никогда не показывается как размер:
+- `crates/rf-win/src/drives.rs`: `space_of` возвращает `Some` только при успешном вызове и
+  `total > 0`; `volume_of` записывает размеры только после успешного запроса с `total > 0`;
+  `Drive::used_fraction() -> Option<f32>` (`None` при `total == 0`).
+- `crates/rf-win/src/volume.rs`: `VolumeInfo::space() -> Option<(u64, u64)>`; `volume_info`
+  также фиксирует размеры только при успехе и `total > 0`.
+- UI: `look/viewers/info.rs` показывает `t!("Bilinmiyor")` («Unknown» / «Неизвестно») вместо
+  `0 B / 0 B`; `folder_view.rs` (карточка Home) убирает полосу и процент, показывает «Неизвестно»;
+  `properties_view.rs` показывает «Неизвестно» для занято/свободно/ёмкость, убирает полосу и
+  «Dolu:»; `workspace.rs` полоса сайдбара только для `Some(frac)`; `downloads_view.rs` свободное
+  место — `Option`; `places.rs` `put_space` пропускает `total == 0`, чтобы фоновый сбой не затёр
+  известные размеры нулями.
+- Тесты: `drives::tests::space_is_unknown_when_a_drive_cannot_be_read`,
+  `volume::tests::missing_sizes_are_unknown`, расширен
+  `places::space_tests::a_drive_takes_its_new_free_space` (пустое чтение и 0/0 не меняют известные).
+
+Локализация (русский и английский): `python scripts/i18n_source.py` — 2668 -> 2674 текстов
+(6 новых, 0 удалённых/переформулированных/сменённых id). Новые тексты SF-031-C/SF-031-A:
+`5dd26b05` «Çıkarılamayan arşivler ({f}): {detail}» / EN "Archives that could not be extracted
+({f}): {detail}", `1c6d1740` «Yazıcı iş parçacığı başlatılamadı» / EN "Writer thread could not be
+started", плюс корзина: `a6c892c3` «Geri Dönüşüm Kutusu boşaltılsın mı?», `33dfa8f8`
+«Geri Dönüşüm Kutusu okunamadı», `8a5fe394` «Geri Dönüşüm Kutusu'nda kaldı», `c2e6b9fe`
+«Geri Dönüşüm Kutusu zaten boş». Записан `target/i18n/ru-RU.sf033.json` (не в git) и выполнен
+`python scripts/i18n_merge.py ru-RU target/i18n/ru-RU.sf033.json` (6 taken, 0 refused, 0 warnings,
+0 missing): «Не удалось извлечь архивы ({f}): {detail}», «Не удалось запустить поток записи»,
+«Очистить корзину?», «Не удалось прочитать корзину», «осталось в корзине», «Корзина уже пуста».
+`python scripts/i18n_check.py ru-RU` — ok; `python scripts/i18n_source.py --check` — exit 0 (46
+других локалей пока без новых текстов; сгенерированные файлы правились только скриптами).
+Английский уже был в `crates/rf-app/src/i18n_en.rs` (SF-031-C) и теперь проверяется тестами
+`i18n.rs` вместе с русским (`t` и `td("Yazıcı iş parçacığı başlatılamadı: boom")` →
+«Не удалось запустить поток записи: boom»).
+
+ParWriter (статическая проверка, без правок кода): `parwrite.rs` —
+`threads() = available_parallelism * 2` с зажимом 4..32; `threads_for_size(bytes) =
+threads().min(max(1, bytes / 64 KiB))`; `threads_for_small(small) = threads().min(max(1, small / 8))`.
+`lib.rs` оценивает объём tar (`total * 32` для сжатого tar, `total` для обычного) и создаёт
+`ParWriter::new(threads_for_size(estimate))`; большой обычный tar (>= 64 KiB × threads) и большой
+сжатый tar (>= 64 KiB сжатых) получают полный пул. `own.rs` использует `threads_for_small(small)`
+только для solid-архивов с более чем одним малым файлом (нужно `small >= 8 × threads`, до 256
+малых файлов, для полного пула); несolid RAR/ZIP идут через `rarchive::extract_parallel(rarchive::threads(), ...)`
+независимо от `ParWriter`. Крошечные архивы получают 1 писателя. Код не менялся, тяжёлый бенчмарк
+на tar/solid не запускался; ручной синтетический замер SF-031-C покрывает только последовательный
+batch-путь.
+
+Очередь паролей, отмена, закрытие и повторное открытие (статический разбор): проверены
+`status_center.rs` и `prompt.rs` — `PasswordRequest` в очереди привязан к `op_id`;
+`cancelled_password` убирает очередь операции, сбрасывает активный ответ и возвращает токен;
+`cancel_op` откладывает `close_id` и pump; `reconcile_password_prompts` обрабатывает
+перекрытый диалог, устаревший диалог, другой открытый диалог, мёртвые/отменённые операции и
+отсутствие главного окна (возвращает запрос в начало очереди, не теряет);
+`password_reply_allowed` требует ненулевой токен == текущий активный, запущенную операцию и
+открытый ответ, поэтому позднее OK не может закэшировать пароль отменённого/заменённого
+запроса; завершённая/мёртвая операция очищает очередь и закрывает диалог; воркер
+`ask_password` трактует разрыв/отмену как `None`; `prompt::close` игнорирует чужое окно;
+`close_id` — no-op при несовпадении id; `close_replaced` закрывает прежний popup и обновляет
+старого владельца; `window_closed` очищает запись; ошибка `show_windowed` возвращает id 0.
+Живой GUI/HyperGlass не проверялся (GAMING MODE, GUI не запускался).
+
+Прочее: контекстное меню не менялось (`ctx_menu.rs` не тронут; «Отправить» не возвращался).
+SF-022 (аномалия 16.4 GB RAM) остаётся открытой; методика диагностики записана в SF-022-G,
+проба теперь использует `stingerfiles.exe` форка, а не устаревший `rustyfiles.exe` (снимок Dec 13,
+до переименования SF-026). Release не пересобирался, тяжёлые дисковые бенчмарки, GUI-приёмка и
+установка не выполнялись; установленное приложение и его PID не тронуты. Интеграция WinRust не
+начиналась.
+
+Тесты (фактические, `-j 1`, логи `%TEMP%\opencode\sf033-*.log`):
+`cargo test --offline --locked -j 1 -p rf-win drives::` — 9 прошло / 0 упало;
+`-p rf-win volume::` — 12 прошло / 0 упало / 1 ignored; `-p rf-app --lib places::space_tests` —
+2 прошло / 0 упало; `-p rf-app --lib i18n` — 4 прошло / 0 упало; `-p rf-app --lib recycle_text` —
+5 прошло / 0 упало; `-p rf-app --lib status_center::tests -- --test-threads=1` — 33 прошло / 0
+упало / 3 ignored; `git diff --check` чист. Полная регрессия workspace, Windows 10, ARM64 и
+живой GUI не запускались.
+
+Независимый статический разбор: один проход `stinger-reviewer` по ветке (без сборок/тестов/GUI),
+вердикт «approve с минорными замечаниями», блокеров и мажоров нет. Минор 1: при отказе
+`show_password_dialog` запрос/ответ терялись и batch молча завершался как отменённый — исправлено
+на ветке: запрос возвращается в начало очереди (а при отказе повторного показа
+восстанавливается `password_active`), watcher повторяет попытку; отказ показа больше не равен
+отмене пользователем. Минор 2: `prompt::close` проверяет владельца/окно, но не id диалога, поэтому
+заменённый inline-диалог в том же окне-владельце теоретически мог бы закрыть новый — признано
+латентным/недостижимым (заменённый view не рендерится и не получает ввод), оставлено как
+задокументированный остаточный минор. Ревьюер не смог выполнить `git diff stinger/main..HEAD`;
+здесь этот diff проверен: изменены только файлы SF-031-C и SF-032, `ctx_menu.rs` не менялся с
+`603f12db`, `Bilinmiyor` = `f70dcee9` → «Неизвестно» в `ru-RU.json`, английские ключи есть в
+`i18n_en.rs`, `i18n_source.py --check` и `i18n_check.py ru-RU` проходят, `git diff --check` чист.
+После исправления минора 1 `status_center::tests` перезапущены: 33 прошло / 0 упало / 3 ignored.
