@@ -163,6 +163,8 @@ pub struct Number {
 }
 
 pub struct DialogView {
+    /// SF-040: the dialog's own id, so a callback or Escape from a superseded dialog cannot close a newer one.
+    id: u64,
     archive_scroll: Option<ScrollHandle>,
     title: SharedString,
     message: Option<SharedString>,
@@ -243,7 +245,7 @@ pub fn close_id(id: u64, cx: &mut App) -> bool {
     }
     let had_popup = popup.is_some();
     let target = popup.unwrap_or(owner);
-    if target.update(cx, |_, window, cx| close(window, cx)).is_err() && current_id(cx) == Some(id) {
+    if target.update(cx, |_, window, cx| close(id, window, cx)).is_err() && current_id(cx) == Some(id) {
         // the window is already gone: drop the dialog so whatever waited on its buttons hears "no"
         cx.set_global(Host(None));
         if had_popup {
@@ -420,7 +422,7 @@ fn show_inner(
         return show_windowed(parts, restore, owner_hwnd, previous, window, cx);
     }
     let id = next_host_id();
-    let view = make_view(parts, None, window, cx);
+    let view = make_view(parts, None, id, window, cx);
     snap_pointer(&view, window, cx);
     focus_view(&view, window, cx);
     cx.set_global(Host(Some((id, window.window_handle(), view, restore, None))));
@@ -465,6 +467,7 @@ fn show_windowed(parts: Parts, restore: Option<FocusHandle>, owner_hwnd: isize, 
         window_background: theme::popup_material(true),
         ..Default::default()
     };
+    let id = next_host_id();
     let made: Rc<std::cell::RefCell<Option<Entity<DialogView>>>> = Rc::default();
     let got = made.clone();
     let opened = cx.open_window(opts, move |w, cx| {
@@ -472,7 +475,7 @@ fn show_windowed(parts: Parts, restore: Option<FocusHandle>, owner_hwnd: isize, 
         rf_win::window::set_dark_mode(hwnd, dark);
         rf_win::window::set_owner(hwnd, owner_hwnd);
         crate::glass::keep_out_of_capture(hwnd);
-        let view = make_view(parts, Some(owner), w, cx);
+        let view = make_view(parts, Some(owner), id, w, cx);
         view.update(cx, |v, cx| {
             v.glass = Some(crate::glass_watch::PopupGlass::start_panel(hwnd, dark));
             v._glass_watch = Some(crate::glass_watch::watch(cx, |t: &mut DialogView| t.glass.as_mut()));
@@ -486,7 +489,6 @@ fn show_windowed(parts: Parts, restore: Option<FocusHandle>, owner_hwnd: isize, 
     let view = made.borrow_mut().take();
     match (opened, view) {
         (Ok(handle), Some(view)) => {
-            let id = next_host_id();
             cx.set_global(Host(Some((id, owner, view, restore, Some(handle.into())))));
             window.refresh();
             close_replaced(previous, owner, cx);
@@ -591,7 +593,7 @@ mod archive_tests {
     }
 }
 
-fn make_view(parts: Parts, owner: Option<AnyWindowHandle>, window: &mut Window, cx: &mut App) -> Entity<DialogView> {
+fn make_view(parts: Parts, owner: Option<AnyWindowHandle>, id: u64, window: &mut Window, cx: &mut App) -> Entity<DialogView> {
     let Parts { title, message, input, masked, choices, checks, browse, numbers, buttons, rich } = parts;
     cx.new(|cx| {
         let input = input.map(|(initial, placeholder)| {
@@ -629,6 +631,7 @@ fn make_view(parts: Parts, owner: Option<AnyWindowHandle>, window: &mut Window, 
         let keyed = if input.is_some() || !numbers.is_empty() { None } else { main.or(Some(0)) };
         let snap_ix = main.or(if buttons.is_empty() { None } else { Some(0) });
         DialogView {
+            id,
             archive_scroll: matches!(choices, Rows::Archive(_)).then(ScrollHandle::new),
             title: title.into(),
             message: message.map(Into::into),
@@ -687,12 +690,18 @@ pub fn current(window: &Window, cx: &App) -> Option<AnyElement> {
     })
 }
 
-pub fn close(window: &mut Window, cx: &mut App) {
+/// SF-040: a dialog may close only itself, and only from its own window while it is still the host entry.
+fn close_allowed(host_id: u64, dialog_id: u64, owner_here: bool, popup_here: bool, has_popup: bool) -> bool {
+    let own_window = if has_popup { popup_here } else { owner_here };
+    host_id == dialog_id && own_window
+}
+
+pub fn close(dialog_id: u64, window: &mut Window, cx: &mut App) {
     let here = window.window_handle();
-    let Some(Some((_, owner, _, restore, popup))) = cx.try_global::<Host>().map(|h| h.0.clone()) else { return };
-    // SF-031-C: a dialog whose window is no longer the one on show (it was replaced meanwhile) must
-    // not take the current dialog away or leave its own window behind
-    if owner != here && popup != Some(here) {
+    let Some(Some((host_id, owner, _, restore, popup))) = cx.try_global::<Host>().map(|h| h.0.clone()) else { return };
+    // SF-031-C/SF-040: a dialog whose id or window is no longer the one on show (it was replaced
+    // meanwhile) must not take the current dialog away or leave its own window behind
+    if !close_allowed(host_id, dialog_id, owner == here, popup == Some(here), popup.is_some()) {
         return;
     }
     cx.set_global(Host(None));
@@ -733,7 +742,7 @@ impl DialogView {
             None => run(value, window, cx),
         };
         match r {
-            Ok(()) => close(window, cx),
+            Ok(()) => close(self.id, window, cx),
             Err(e) => {
                 self.error = Some(e.into());
                 if let Some(scroll) = &self.archive_scroll {
@@ -1043,7 +1052,7 @@ impl Render for DialogView {
                     || this.numbers.iter().any(|n| n.input.read(cx).focus_handle(cx).is_focused(window));
                 match ev.keystroke.key.as_str() {
                     "escape" => {
-                        close(window, cx);
+                        close(this.id, window, cx);
                         cx.stop_propagation();
                     }
                     "left" | "up" if !in_box => {
@@ -1257,7 +1266,7 @@ fn main_button(kinds: &[Kind]) -> Option<usize> {
 
 #[cfg(test)]
 mod main_button_tests {
-    use super::{Kind, main_button};
+    use super::{Kind, close_allowed, main_button};
 
     #[test]
     fn the_keyboard_goes_round_the_buttons() {
@@ -1272,5 +1281,15 @@ mod main_button_tests {
         assert_eq!(main_button(&[Kind::Danger, Kind::Normal]), Some(0), "a permanent delete: Enter confirms it (issue 42)");
         assert_eq!(main_button(&[Kind::Danger, Kind::Primary]), Some(1), "a primary button wins over a danger one");
         assert_eq!(main_button(&[Kind::Normal]), None);
+    }
+
+    #[test]
+    fn only_the_dialog_on_show_in_its_own_window_may_close_it() {
+        assert!(close_allowed(7, 7, true, false, false), "inline dialog closes itself");
+        assert!(close_allowed(7, 7, false, true, true), "popup dialog closes itself");
+        assert!(!close_allowed(7, 8, true, false, false), "an old inline dialog must not close its replacement");
+        assert!(!close_allowed(7, 8, false, true, true), "an old popup must not close its replacement");
+        assert!(!close_allowed(7, 7, false, false, false), "another window cannot close it");
+        assert!(!close_allowed(7, 7, true, false, true), "the owner window cannot close its popup dialog");
     }
 }
