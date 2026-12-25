@@ -256,7 +256,8 @@ impl Render for InfoView {
             if !label.is_empty() {
                 lines.push(line(&p, t!("Etiket"), label.clone()));
             }
-            lines.push(line(&p, t!("Boş"), format!("{} / {}", format::size(*free), format::size(*total))));
+            // SF-032: the label said "Empty" instead of "Free space" (the value is free / total)
+            lines.push(line(&p, t!("Boş alan"), format!("{} / {}", format::size(*free), format::size(*total))));
         } else if let Some((files, dirs, bytes, done)) = self.folder {
             let more = if done { String::new() } else { format!(" — {}", t!("hesaplanıyor…")) };
             lines.push(line(&p, t!("Boyut"), format!("{}{more}", format::size(bytes))));

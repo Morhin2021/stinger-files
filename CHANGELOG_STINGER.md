@@ -547,3 +547,10 @@ on top.
   59 975 680 B SHA-256 `46e9399a1e7c8960fc60106c6aa151813fe2625e42c687be1083896a0910c6f5`,
   `directlook.exe` 41 991 168 B SHA-256 `5cdb7d381db7884e93d2073b291f16c6bd17c604b0fb9cdb33bce2da8285a12e`.
   Not installed, not pushed; live GUI/HyperGlass prompt path and the old-code hang are not reproduced in GUI.
+
+- SF-032 (local): the sidebar drive bars and Home cards refresh the free space when a Stinger Files window
+  comes to the front and every 10 s while one stays there (non-network drives only, off the UI thread; port
+  of upstream `3dfe572a` adapted to the fork's `Drive`), and the Info viewer for a drive labels its free/total
+  line `Boş alan` ("Free space") instead of `Boş` ("Empty"). Tests: `places::space_tests` 2 passed,
+  `drives::tests` 4 passed; `cargo check -p rf-app -p rf-win --tests` exit 0. Not pushed, no Release rebuild,
+  not installed.

@@ -2964,3 +2964,47 @@ Center — покрыты юнит-тестами, `password_reply_allowed`, к�
 Дальше: не установлено и не пушилось — решение пользователя (установка после бэкапа через
 `scripts\install-stinger.ps1` и push в `origin stinger/main`). Установленная сборка
 остаётся SF-031-A (`e9cd652e`).
+
+## SF-032 - Свободное место дисков обновляется, а Info показывает «Boş alan» (2026-12-26)
+
+Задача: пользователь сообщил, что свободное место дисков отображается неверно/устаревает, а
+в окне сведений о диске подпись выглядит неверно. Ветка `p2-disk-space` от `f47a9e0d`
+(опубликованный `stinger/main`), отдельно от SF-031-C. Без новых зависимостей, `Cargo.lock`,
+`cargo fmt`, workflows и `locales/*.json`.
+
+Причина: арифметика места корректна — все чтения идут через `GetDiskFreeSpaceExW(dir,
+&free_available, &total, None)`, полосы занятости используют `used = total - free`
+(`drives.rs`, `volume.rs`, `properties_view.rs`, `drive_space_text`). Ошибки две: (1) в
+`look/viewers/info.rs` строка `free / total` подписана `t!("Boş")` («Пусто») вместо
+`t!("Boş alan")` («Свободно»); (2) в `places.rs` список дисков читался только в `refresh()`
+(при появлении/исчезновении диска или F5 в Home), поэтому после установки/удаления/загрузки
+в другом приложении полосы в боковой панели и карточки Home держали старые числа до
+перезапуска/обновления (upstream issue 2331).
+
+Исправления (порт upstream `3dfe572a`, адаптированный к `Drive` форка — без `no_media`,
+сетевые диски отсекаются `kind != DriveKind::Network`, без `remember_read`/`LAST_READ`):
+- `crates/rf-win/src/drives.rs`: `space_of(root) -> Option<(u64, u64)>` (free, total) через
+  `GetDiskFreeSpaceExW`; `None`, если диск не отвечает.
+- `crates/rf-app/src/places.rs`: цикл раз в 1 с в `Places::new` спрашивает `space_due(front,
+  was_front, since)` — чтение нужно, когда окно Stinger Files только вышло вперёд или
+  прошло 10 с с последнего чтения, пока окно впереди; `space_of` для всех несетевых дисков
+  читается вне UI-потока (`background_spawn`), затем `put_space(&mut p.drives, &read)`
+  обновляет изменившиеся диски и `cx.notify()` перерисовывает; без окна впереди чтения нет;
+  цикл завершается со смертью сущности. Чистые функции и тесты
+  `space_tests::a_drive_takes_its_new_free_space`,
+  `space_tests::the_space_is_read_on_coming_in_front_and_then_every_ten_seconds`.
+- `crates/rf-app/src/look/viewers/info.rs`: подпись `t!("Boş")` → `t!("Boş alan")`
+  («Free space» / «Свободно»; ключ уже есть в `i18n_en.rs:1396`; `locales/*.json` не
+  правились).
+
+Проверка: `cargo check --offline --locked -j 6 -p rf-app -p rf-win --tests` — exit 0 (12 с,
+только давние предупреждения, в затронутых файлах 0); `cargo test -p rf-app
+places::space_tests -- --test-threads=1` — 2 прошло / 0 упало; `cargo test -p rf-win
+drives::tests -- --test-threads=1` — 4 прошло / 0 упало. Логи
+`%TEMP%\opencode\sf032-*.log`.
+
+Ограничения: живое обновление боковой панели/Home в GUI после изменения свободного места на
+реальном диске не проверялось; Windows 10, ARM64 и полная регрессия workspace не запускались.
+
+Дальше: закоммичено в ветке `p2-disk-space` (от `f47a9e0d`); не пушилось, Release не
+пересобирался, не устанавливалось.

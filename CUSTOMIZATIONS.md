@@ -2380,3 +2380,17 @@ Report (user, 2026-12-19): emptying about 40 579 items showed about 50 standard 
 - Full workspace regression was not run (rf-win lib contains tests touching the real Recycle Bin; known unrelated env failures `default_fm::tests::enable_disable_in_scratch_key`, `dock::island::tests::a_popup_made_from_a_framed_window_has_no_frame_left`, `look::pdf::tests::renders_a_page`). Windows 10 and ARM64 were not built or run; the measurement used tiny zip archives in a debug test build, not large tar/solid archives.
 
 **Next step.** Not installed and not pushed: the user's decision (install after a backup via `scripts\install-stinger.ps1` and push to `origin stinger/main`). The installed build remains SF-031-A (`e9cd652e`).
+
+
+## SF-032 - Drive free space stays current and the Info viewer calls it "Free space" (local)
+
+**Problem.** (1) The Info viewer for a drive (`look/viewers/info.rs`) labelled the `free / total` line with `t!("Boş")` ("Empty") instead of `t!("Boş alan")` ("Free space"). (2) The sidebar's drive bars and Home cards kept the free space read when the window opened and refreshed it only when a drive appeared/disappeared or on Home F5: an install, download or delete in another app left stale numbers until a restart or refresh (upstream issue 2331). The arithmetic itself was correct: all reads use `GetDiskFreeSpaceExW(dir, &free_available, &total, None)` and the usage bars use `used = total - free` (`drives.rs`, `volume.rs`, `properties_view.rs`, `drive_space_text`).
+
+**Fix.** Port of upstream `3dfe572a` adapted to the fork's `Drive` (no `no_media` field: network drives filtered by `kind != DriveKind::Network`; no `remember_read`/`LAST_READ` because the fork has no such refresh bookkeeping):
+- `crates/rf-win/src/drives.rs`: `space_of(root) -> Option<(u64, u64)>` (free, total) via `GetDiskFreeSpaceExW`; `None` when the drive cannot answer (no media, unreadable volume).
+- `crates/rf-app/src/places.rs`: a 1 s loop in `Places::new` asks `space_due(front, was_front, since)` - due when a Stinger Files window has just come in front or 10 s after the last read while one stays in front; reads `space_of` for all non-network drives off the UI thread (`background_spawn`), then `put_space(&mut p.drives, &read)` updates changed drives and `cx.notify()` redraws; nothing is read while no window is in front; the loop stops when the entity is gone. Pure functions with tests `space_tests::a_drive_takes_its_new_free_space` and `space_tests::the_space_is_read_on_coming_in_front_and_then_every_ten_seconds`.
+- `crates/rf-app/src/look/viewers/info.rs`: label `t!("Boş")` -> `t!("Boş alan")` ("Free space" / «Свободно»; the key already exists at `i18n_en.rs:1396`; `locales/*.json` not touched).
+
+**Verification.** `cargo check --offline --locked -j 6 -p rf-app -p rf-win --tests` exit 0 (12 s, only pre-existing warnings, none in the touched files); `cargo test -p rf-app places::space_tests -- --test-threads=1` 2 passed / 0 failed; `cargo test -p rf-win drives::tests -- --test-threads=1` 4 passed / 0 failed. Logs `%TEMP%\opencode\sf032-*.log`. Not verified: live GUI refresh of the sidebar/Home after free space changes on a real drive, Windows 10, ARM64, full workspace regression.
+
+**Next step.** Committed on branch `p2-disk-space` (based on `f47a9e0d`, published `stinger/main`); not pushed, no Release build, not installed.
