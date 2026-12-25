@@ -532,3 +532,10 @@ on top.
   Probe: old flags showed the shell's `OperationStatusWindow` for 3.8 s on synthetic folders, new flags 0
   visible windows with the same deletion result; real bin untouched. Docs: `CUSTOMIZATIONS.md` SF-031-A.1,
   `BENCHMARKS.md` SF-031-A.1.
+
+- SF-032 (local): the sidebar drive bars and Home cards refresh the free space when a Stinger Files window
+  comes to the front and every 10 s while one stays there (non-network drives only, off the UI thread; port
+  of upstream `3dfe572a` adapted to the fork's `Drive`), and the Info viewer for a drive labels its free/total
+  line `Boş alan` ("Free space") instead of `Boş` ("Empty"). Tests: `places::space_tests` 2 passed,
+  `drives::tests` 4 passed; `cargo check -p rf-app -p rf-win --tests` exit 0. Not pushed, no Release rebuild,
+  not installed.
