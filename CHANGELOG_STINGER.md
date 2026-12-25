@@ -567,8 +567,18 @@ on top.
   queue/close/cancel paths were checked statically (no code change; no heavy tar/solid benchmark, no GUI
   launch). One static review minor was fixed (a password dialog that failed to show now requeues/restores
   the request for retry instead of silently ending the batch as cancelled; the same-owner inline close
-  guard remains a documented latent minor). `status_center::tests` 33 passed / 0 failed / 3 ignored.
+  guard remains a documented latent minor, closed in SF-040). `status_center::tests` 33 passed / 0
+  failed / 3 ignored.
   Context menu unchanged (no «Send to»). SF-022 stays open; its probe now uses `stingerfiles.exe` and
   the diagnostic procedure is documented (SF-022-G). Tests: `drives::` 9, `volume::` 12 (+1 ignored),
   `places::space_tests` 2, `i18n` 4, `recycle_text` 5 — all passed, 0 failed. No Release rebuild, no GUI
   acceptance, not installed. Docs: `CUSTOMIZATIONS.md` SF-033 / SF-022-G.
+
+- SF-040 (local): stable release candidate on `sf033-integration`. `prompt::close` now checks the dialog's
+  own id as well as its own window (inline vs popup), closing SF-033's residual minor: a superseded dialog
+  in the same owner cannot close the newer one, and the owner window cannot close its popup dialog.
+  `prompt::main_button_tests` 3 passed, `status_center::tests` 33 passed / 0 failed / 3 ignored; targeted
+  static review approved after the popup-window guard was hardened. Backup/install/rollback procedure and
+  manual GUI acceptance checklist for Recycle Bin, mass extraction, protected archives, free space and
+  context menu are in `STINGER_PROGRESS.md` SF-040. No Release rebuild, no GUI, no installation/profile
+  backup (active file move); SF-039 deferred, SF-022/WinRust next cycle. Docs: `CUSTOMIZATIONS.md` SF-040.
