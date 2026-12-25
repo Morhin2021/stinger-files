@@ -16137,5 +16137,41 @@
   "key": "{name} kendi içine ya da kendi alt klasörüne kopyalanamaz ya da taşınamaz. Hiçbir şey değiştirilmedi.",
   "tr": "{name} kendi içine ya da kendi alt klasörüne kopyalanamaz ya da taşınamaz. Hiçbir şey değiştirilmedi.",
   "en": "{name} cannot be copied or moved into itself or into one of its own subfolders. Nothing was changed."
+ },
+ {
+  "id": "5dd26b05",
+  "key": "Çıkarılamayan arşivler ({f}): {detail}",
+  "tr": "Çıkarılamayan arşivler ({f}): {detail}",
+  "en": "Archives that could not be extracted ({f}): {detail}"
+ },
+ {
+  "id": "1c6d1740",
+  "key": "Yazıcı iş parçacığı başlatılamadı",
+  "tr": "Yazıcı iş parçacığı başlatılamadı",
+  "en": "Writer thread could not be started"
+ },
+ {
+  "id": "a6c892c3",
+  "key": "Geri Dönüşüm Kutusu boşaltılsın mı?",
+  "tr": "Geri Dönüşüm Kutusu boşaltılsın mı?",
+  "en": "Empty the Recycle Bin?"
+ },
+ {
+  "id": "33dfa8f8",
+  "key": "Geri Dönüşüm Kutusu okunamadı",
+  "tr": "Geri Dönüşüm Kutusu okunamadı",
+  "en": "Could not read the Recycle Bin"
+ },
+ {
+  "id": "8a5fe394",
+  "key": "Geri Dönüşüm Kutusu'nda kaldı",
+  "tr": "Geri Dönüşüm Kutusu'nda kaldı",
+  "en": "left in the Recycle Bin"
+ },
+ {
+  "id": "c2e6b9fe",
+  "key": "Geri Dönüşüm Kutusu zaten boş",
+  "tr": "Geri Dönüşüm Kutusu zaten boş",
+  "en": "The Recycle Bin is already empty"
  }
 ]

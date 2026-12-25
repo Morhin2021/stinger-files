@@ -523,6 +523,9 @@ mod tests {
         assert!(t("rustyfiles'ı aç").contains("Stinger Files"));
         assert!(t("HyperDownload ile indir").contains("Stinger Download"));
         assert_eq!(t("Yeni klasör"), "New folder");
+        // SF-031-C/SF-033: the writer-pool failure reaches the Status Center through `td`; English has it too
+        assert_eq!(t("Yazıcı iş parçacığı başlatılamadı"), "Writer thread could not be started");
+        assert_eq!(t("Çıkarılamayan arşivler ({f}): {detail}"), "Archives that could not be extracted ({f}): {detail}");
         assert_eq!(items(1), "1 item");
         assert_eq!(items(3), "3 items");
         assert_eq!(items_selected(2), "2 items selected");
@@ -560,6 +563,10 @@ mod tests {
                 assert_eq!(t("Arşiv başına en çok dosya"), "Максимум файлов на архив");
                 assert_eq!(t("Arşiv başına en çok boyut"), "Максимальный размер архива");
                 assert_eq!(t("0 = sınırsız"), "0 — без ограничений");
+                // SF-031-C/SF-033: Russian for the new writer-thread error and batch failure report
+                assert_eq!(t("Yazıcı iş parçacığı başlatılamadı"), "Не удалось запустить поток записи");
+                assert_eq!(td("Yazıcı iş parçacığı başlatılamadı: boom"), "Не удалось запустить поток записи: boom");
+                assert_eq!(t("Çıkarılamayan arşivler ({f}): {detail}"), "Не удалось извлечь архивы ({f}): {detail}");
                 assert_eq!(td("Bu dosya arşiv sınırına sığmıyor: a ({max}).txt (123 bayt; sınır 43 bayt)"),
                     "Файл не помещается в архив: a ({max}).txt (размер: 123 байт, лимит: 43 байт)");
             }
