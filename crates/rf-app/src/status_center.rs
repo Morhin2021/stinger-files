@@ -797,7 +797,15 @@ fn reconcile_password_prompts(cx: &mut App) -> bool {
         };
         let reply = std::rc::Rc::new(std::cell::RefCell::new(Some(req.reply)));
         let Some(token) = show_password_dialog(cx, &entity, w, req.op_id, &req.path, req.wrong, reply.clone()) else {
-            continue;
+            // SF-033: a dialog that could not be shown (window update/open failure) is not a user
+            // cancel: keep the request queued so the watcher retries, as when no main window exists
+            let sender = reply.borrow_mut().take();
+            entity.update(cx, move |ops, _| {
+                if let Some(reply) = sender {
+                    ops.password_queue.push_front(PasswordRequest { op_id: req.op_id, path: req.path, wrong: req.wrong, reply });
+                }
+            });
+            return true;
         };
         entity.update(cx, |ops, _| {
             ops.password_active = Some(PasswordActive { op_id: req.op_id, path: req.path, wrong: req.wrong, token, overwritten: false, reply });
@@ -815,7 +823,11 @@ fn show_active_password(cx: &mut App, entity: &Entity<Ops>, mut a: PasswordActiv
         entity.update(cx, move |ops, _| ops.password_active = Some(a));
         return true;
     };
-    let Some(token) = show_password_dialog(cx, entity, w, a.op_id, &a.path, a.wrong, a.reply.clone()) else { return false };
+    let Some(token) = show_password_dialog(cx, entity, w, a.op_id, &a.path, a.wrong, a.reply.clone()) else {
+        // SF-033: failing to re-show is not a cancel; keep the prompt active for the watcher to retry
+        entity.update(cx, move |ops, _| ops.password_active = Some(a));
+        return true;
+    };
     a.token = token;
     a.overwritten = false;
     entity.update(cx, |ops, _| {
