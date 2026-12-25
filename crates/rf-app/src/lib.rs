@@ -1313,6 +1313,7 @@ pub fn main() {
         cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
         cx.on_window_closed(move |cx, id| {
             conflict_dialog::window_closed(id, cx);
+            prompt::window_closed(id, cx);
             workspace::save_closed_placement(id, cx);
             last_window::settle(cx, switcher_preview);
         })

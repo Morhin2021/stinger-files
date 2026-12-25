@@ -120,11 +120,6 @@ pub fn password_gate(archive: &Path) -> Option<bool> {
     }
 }
 
-/// Needs a password that we don't have yet? (cheap probe; disk access)
-pub fn needs_password_now(archive: &Path) -> bool {
-    options(archive).password.is_none() && rf_archive::needs_password(archive).unwrap_or(false)
-}
-
 /// An operation of ours is rewriting `archive` right now (how many: a paste and a delete of one archive can run at once). A change
 /// notice in the middle of one says nothing about what the archive will hold — the file can even be unreadable while it is written —
 /// so the folder view's watcher waits for the end of it: [`finish_write`] reads the panes again itself.
