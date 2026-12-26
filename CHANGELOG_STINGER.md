@@ -582,3 +582,6 @@ on top.
   manual GUI acceptance checklist for Recycle Bin, mass extraction, protected archives, free space and
   context menu are in `STINGER_PROGRESS.md` SF-040. No Release rebuild, no GUI, no installation/profile
   backup (active file move); SF-039 deferred, SF-022/WinRust next cycle. Docs: `CUSTOMIZATIONS.md` SF-040.
+
+- SF-041 (`sf033-integration`): the isolation check now verifies the fork's default
+  `%APPDATA%\stingerfiles` profile instead of the pre-SF-026 location. No runtime changes.

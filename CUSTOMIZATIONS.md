@@ -2459,3 +2459,10 @@ Report (user, 2026-12-19): emptying about 40 579 items showed about 50 standard 
 **Review.** Targeted static review by `stinger-reviewer` (DeepSeek, read-only): round 1 no blockers/majors, one minor (owner window could pass the popup guard) fixed by choosing the window by popup presence plus a test; round 2 approved, no blockers/majors. Non-blocking notes left out of scope: unreachable `popup != here` branch in `close`; hypothetical `open_window` `Ok` with no view. `scripts/check-stinger-isolation.py` has one pre-existing stale failure expecting `%APPDATA%\rustyfiles` (SF-026 intentionally moved the fork profile to `%APPDATA%\stingerfiles`); the other nine checks pass.
 
 **Release preparation.** Candidate branch `sf033-integration` (base `stinger/main` `f47a9e0d`; SF-031-C/SF-032 merges, SF-033, SF-039 docs, SF-040 fix `50c1af9f` and docs). Backup/install/rollback procedure and manual GUI acceptance checklist (Recycle Bin, mass extraction, protected archives, free space, context menu, dialogs) are recorded in `STINGER_PROGRESS.md` SF-040; they run only after the active file move finishes, with Stinger Files closed. SF-039 remains deferred to live GUI diagnosis; SF-022/WinRust wait for the next cycle. Candidate is published to `origin/sf033-integration` by ordinary push after secret scan; `stinger/main` is untouched.
+
+## SF-041 — Check the fork's actual default profile
+
+`scripts/check-stinger-isolation.py` checks the roaming fallback in `settings::app_dir`,
+which SF-026 intentionally changed to `%APPDATA%\stingerfiles`. A matching local-cache path
+or comment cannot satisfy the check. The other nine checks are unchanged. No runtime or
+installer code changes. See `STINGER_PROGRESS.md` SF-041 for candidate verification.

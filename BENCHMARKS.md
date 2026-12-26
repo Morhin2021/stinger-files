@@ -1540,3 +1540,11 @@ No heavy disk/tar/solid benchmark and no Release build were run in GAMING MODE o
 were checked statically only; the SF-031-C synthetic batch numbers above remain the latest
 measurement. The SF-022 diagnostic procedure (SF-022-G) was prepared but not run; no memory
 numbers are claimed for it.
+
+## SF-041 — synthetic batch regression (2026-12-26)
+
+`rf-app::status_center::tests::extract_thousands_of_archives_in_one_batch`, Debug test
+binary, `SF031C_MASS=1000`, isolated temp directory: **1,855 ms** inside `extract_batch`;
+peak sampled max(working set, private bytes) **16,175,104 B**. Test passed: first and last
+payloads matched, and one destination folder was selected. This is a regression check,
+not a performance comparison; the old high-thread scenario was not run.

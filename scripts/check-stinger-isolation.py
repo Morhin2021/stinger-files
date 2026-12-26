@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
-"""Checks that the fork stays a fork: same settings file as the official app (so the user's settings and the
-fork's customizations survive), and no official update can replace this build.
+"""Checks that the fork stays a fork: its own default settings folder and no automatic
+replacement by an official update.
 
     python scripts/check-stinger-isolation.py
 
@@ -19,8 +19,14 @@ stinger = (root / "crates/rf-app/src/stinger.rs").read_text(encoding="utf-8")
 
 # only the code, not the comments that mention downloading and installing
 stinger_code = re.sub(r"//[^\n]*", "", stinger)
+# SF-026: check the actual roaming-profile fallback, not a local cache or a comment.
+app_dir = re.search(r"^pub fn app_dir\([^\n]*\{\n(.*?)^\}", settings, re.M | re.S)
+roaming_fallback = app_dir is not None and re.search(
+    r'^\s*dirs::config_dir\(\)\.map\(\|d\| d\.join\("stingerfiles"\)\)\s*\Z',
+    app_dir.group(1), re.M,
+) is not None
 checks = [
-    ("settings folder is %APPDATA%\\rustyfiles", 'join("rustyfiles")' in settings),
+    ("default settings folder is %APPDATA%\\stingerfiles", roaming_fallback),
     ("settings file is settings.toml", 'join("settings.toml")' in settings),
     ("a test copy can keep its own folder", "RUSTYFILES_CONFIG_DIR" in settings),
     ("SF-006 arrangement lives in the same settings file (menu.shell_exts)", "shell_exts" in settings),
